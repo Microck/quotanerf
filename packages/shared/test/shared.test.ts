@@ -345,15 +345,39 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     expect(verbosity).toHaveLength(1);
     expect(verbosity[0]?.median_output_per_turn).toBe(Math.round(14_200 / 12));
 
-    const msg = canonicalCanaryMessage(
+    const payloadWithCacheWrite = makePayload({ delta_cache_write_tokens: 18_500 });
+    const reorderedPayload: TelemetryPayload = {
+      delta_cache_write_tokens: 18_500,
+      ...makePayload(),
+    };
+    const msgA = canonicalCanaryMessage(
       "2026-12-15T15:00:00Z",
       "0123456789abcdef0123456789abcdef",
       "deterministic-ts-refactor-v1",
       "cold",
-      JSON.stringify(makePayload()),
+      payloadWithCacheWrite,
     );
-    const sig = await signCanaryMessage("test-secret", msg);
-    expect(await verifyCanarySignature("test-secret", msg, sig)).toBe(true);
-    expect(await verifyCanarySignature("wrong-secret", msg, sig)).toBe(false);
+    const msgB = canonicalCanaryMessage(
+      "2026-12-15T15:00:00Z",
+      "0123456789abcdef0123456789abcdef",
+      "deterministic-ts-refactor-v1",
+      "cold",
+      reorderedPayload,
+    );
+    expect(msgA).toBe(msgB);
+    const sig = await signCanaryMessage("test-secret", msgA);
+    expect(await verifyCanarySignature("test-secret", msgB, sig)).toBe(true);
+    expect(await verifyCanarySignature("wrong-secret", msgA, sig)).toBe(false);
+
+    // Non-canonical bucket_utc that disagrees with end_ts hour must be rejected.
+    const mismatchedBucket = classifyIncomingBurst(
+      makePayload({
+        bucket_utc: "2026-12-15T13:00:00Z",
+        start_ts: "2026-12-15T14:05:00Z",
+        end_ts: "2026-12-15T14:25:00Z",
+      }),
+      [],
+    );
+    expect(mismatchedBucket.status).toBe("monotonicity_rejected");
   });
 });

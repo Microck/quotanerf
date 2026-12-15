@@ -1,10 +1,11 @@
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
 /**
  * Credential files that QuotaNerf is structurally prohibited from ever opening.
- * Checked on every file read in the CLI so an accidental bug or symlink cannot
- * violate the zero-credential-access privacy rule.
+ * Checked on both lexical paths and symlink-resolved targets on every CLI read/write
+ * so an accidental bug or symlink cannot violate the zero-credential-access guarantee.
  */
 const FORBIDDEN_CREDENTIAL_PATTERNS: ReadonlyArray<RegExp> = [
   /(?:^|[\\/])auth\.json$/i,
@@ -97,11 +98,58 @@ export function resolveCliPaths(overrides?: PathOverrides): CliPaths {
   };
 }
 
+function checkForbiddenPath(candidate: string): void {
+  for (const pattern of FORBIDDEN_CREDENTIAL_PATTERNS) {
+    if (pattern.test(candidate)) {
+      throw new Error(`Privacy violation blocked: QuotaNerf never opens credential file ${candidate}`);
+    }
+  }
+}
+
+/**
+ * Resolve symlinks on the target path (including dangling symlinks and symlinked
+ * parent directories) so a symlink like settings.json -> .credentials.json is rejected.
+ */
+function resolveRealTargets(normalized: string): ReadonlyArray<string> {
+  const targets: Array<string> = [normalized];
+
+  // If the leaf itself is a symlink (even a dangling one), inspect its resolved link target.
+  try {
+    const lst = lstatSync(normalized);
+    if (lst.isSymbolicLink()) {
+      const linkTarget = readlinkSync(normalized);
+      targets.push(path.resolve(path.dirname(normalized), linkTarget));
+    }
+  } catch {
+    // Path does not exist yet; parent resolution below still inspects symlinked parents.
+  }
+
+  // Walk up until an existing ancestor is found and resolve it through realpathSync.
+  const trailingSegments: Array<string> = [];
+  let cursor = normalized;
+  for (let depth = 0; depth < 32; depth++) {
+    try {
+      const resolvedAncestor = realpathSync(cursor);
+      const rejoined =
+        trailingSegments.length > 0
+          ? path.join(resolvedAncestor, ...[...trailingSegments].reverse())
+          : resolvedAncestor;
+      targets.push(rejoined);
+      break;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      trailingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+
+  return targets;
+}
+
 export function assertPathNotCredential(filePath: string): void {
   const normalized = path.resolve(filePath);
-  for (const pattern of FORBIDDEN_CREDENTIAL_PATTERNS) {
-    if (pattern.test(normalized)) {
-      throw new Error(`Privacy violation blocked: QuotaNerf never opens credential file ${normalized}`);
-    }
+  for (const candidate of resolveRealTargets(normalized)) {
+    checkForbiddenPath(candidate);
   }
 }

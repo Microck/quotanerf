@@ -363,18 +363,28 @@ function SliceControlStrip({
   );
 }
 
+interface KeyedSlice<T> {
+  readonly key: string;
+  readonly value: T;
+}
+
 function useDashboardData(
   provider: Provider,
   planTier: PlanTier,
   windowType: WindowType,
   range: TimeRange,
 ) {
+  const tsKey = `${provider}|${planTier}|${windowType}|${range}`;
+  const hmKey = `${provider}|${planTier}|${windowType}`;
+
   const [summary, setSummary] = useState<DashboardSummaryResponse | null>(null);
-  const [timeseries, setTimeseries] = useState<TimeseriesResponse | null>(null);
-  const [heatmap, setHeatmap] = useState<HeatmapResponse | null>(null);
+  const [timeseriesEntry, setTimeseriesEntry] = useState<KeyedSlice<TimeseriesResponse> | null>(null);
+  const [heatmapEntry, setHeatmapEntry] = useState<KeyedSlice<HeatmapResponse> | null>(null);
   const [snapshots, setSnapshots] = useState<ReadonlyArray<SnapshotMetadata>>([]);
   const [methodology, setMethodology] = useState<MethodologyResponse | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [tsError, setTsError] = useState<KeyedSlice<string> | null>(null);
+  const [hmError, setHmError] = useState<KeyedSlice<string> | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -386,9 +396,11 @@ function useDashboardData(
       if (controller.signal.aborted) return;
       if (sumRes.status === "fulfilled") {
         setSummary(sumRes.value);
-        setErrorMsg(null);
+        setSummaryError(null);
       } else {
-        setErrorMsg(sumRes.reason instanceof Error ? sumRes.reason.message : "Failed to load dashboard summary.");
+        setSummaryError(
+          sumRes.reason instanceof Error ? sumRes.reason.message : "Failed to load dashboard summary.",
+        );
       }
       if (snapsRes.status === "fulfilled") setSnapshots(snapsRes.value);
       if (methRes.status === "fulfilled") setMethodology(methRes.value);
@@ -400,32 +412,57 @@ function useDashboardData(
     const controller = new AbortController();
     void fetchTimeseries({ provider, planTier, windowType, range }, controller.signal)
       .then((ts) => {
-        setTimeseries(ts);
-        setErrorMsg(null);
+        if (controller.signal.aborted) return;
+        setTimeseriesEntry({ key: tsKey, value: ts });
+        setTsError(null);
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
-          setErrorMsg(err instanceof Error ? err.message : "Failed to load timeseries.");
+          setTsError({
+            key: tsKey,
+            value: err instanceof Error ? err.message : "Failed to load timeseries.",
+          });
         }
       });
     return () => controller.abort();
-  }, [provider, planTier, windowType, range]);
+  }, [provider, planTier, windowType, range, tsKey]);
 
   useEffect(() => {
     const controller = new AbortController();
     void fetchHeatmap({ provider, planTier, windowType }, controller.signal)
       .then((hm) => {
-        setHeatmap(hm);
+        if (controller.signal.aborted) return;
+        setHeatmapEntry({ key: hmKey, value: hm });
+        setHmError(null);
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
-          setErrorMsg(err instanceof Error ? err.message : "Failed to load heatmap.");
+          setHmError({
+            key: hmKey,
+            value: err instanceof Error ? err.message : "Failed to load heatmap.",
+          });
         }
       });
     return () => controller.abort();
-  }, [provider, planTier, windowType]);
+  }, [provider, planTier, windowType, hmKey]);
 
-  return { summary, timeseries, heatmap, snapshots, methodology, errorMsg };
+  const timeseries = timeseriesEntry?.key === tsKey ? timeseriesEntry.value : null;
+  const heatmap = heatmapEntry?.key === hmKey ? heatmapEntry.value : null;
+  const activeTsError = tsError?.key === tsKey ? tsError.value : null;
+  const activeHmError = hmError?.key === hmKey ? hmError.value : null;
+  const errorMsg = summaryError ?? activeTsError ?? activeHmError;
+
+  return {
+    summary,
+    timeseries,
+    heatmap,
+    snapshots,
+    methodology,
+    errorMsg,
+    tsLoading: timeseries === null && activeTsError === null,
+    tsHasError: activeTsError !== null,
+    hmHasError: activeHmError !== null,
+  };
 }
 
 function deriveSliceView(
@@ -460,7 +497,17 @@ export function App() {
   const [windowType, setWindowType] = useState<WindowType>("5h");
   const [range, setRange] = useState<TimeRange>("30d");
 
-  const { summary, timeseries, heatmap, snapshots, methodology, errorMsg } = useDashboardData(
+  const {
+    summary,
+    timeseries,
+    heatmap,
+    snapshots,
+    methodology,
+    errorMsg,
+    tsLoading,
+    tsHasError,
+    hmHasError,
+  } = useDashboardData(
     provider,
     planTier,
     windowType,
@@ -570,6 +617,8 @@ export function App() {
           <ImpliedValueChart
             points={chartPoints}
             baseline7dUsd={baselineUsd}
+            isLoading={tsLoading}
+            hasError={tsHasError}
           />
         </div>
       </section>
@@ -584,7 +633,7 @@ export function App() {
 
       <section className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div id="peak-hours" className="surface-panel p-5 lg:col-span-7">
-          <PeakHeatmap heatmap={heatmap} />
+          <PeakHeatmap heatmap={heatmap} hasError={hmHasError} />
         </div>
         <div id="weights" className="surface-panel p-5 lg:col-span-5">
           <WeightsPanel current={currentBeta} baseline={baselineBeta} />

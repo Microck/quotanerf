@@ -3,16 +3,25 @@
 
 CREATE TABLE IF NOT EXISTS contributors (
   contributor_hash TEXT PRIMARY KEY,
-  token_hash TEXT NOT NULL UNIQUE,
   account_age_days INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS contributor_tokens (
+  token_hash TEXT PRIMARY KEY,
+  contributor_hash TEXT NOT NULL REFERENCES contributors(contributor_hash) ON DELETE CASCADE,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_contributor_tokens_contributor
+  ON contributor_tokens (contributor_hash);
 
 CREATE TABLE IF NOT EXISTS raw_bursts (
   id TEXT PRIMARY KEY,
   contributor_hash TEXT NOT NULL,
   machine_id TEXT NOT NULL,
   is_canary INTEGER NOT NULL DEFAULT 0,
+  canary_nonce TEXT,
   status TEXT NOT NULL,
   schema_version INTEGER NOT NULL DEFAULT 1,
   provider TEXT NOT NULL,
@@ -43,6 +52,16 @@ CREATE INDEX IF NOT EXISTS idx_raw_bursts_sybil
 
 CREATE INDEX IF NOT EXISTS idx_raw_bursts_overlap
   ON raw_bursts (contributor_hash, provider, window_type, end_ts);
+
+-- Atomic Sybil cap: at most 1 accepted community vote per contributor per (provider, plan_tier, window_type, hour).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_raw_bursts_hourly_vote
+  ON raw_bursts (contributor_hash, provider, plan_tier, window_type, bucket_utc)
+  WHERE status = 'accepted' AND is_canary = 0;
+
+-- Atomic Canary replay protection: each signed nonce can be ingested at most once.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_raw_bursts_canary_nonce
+  ON raw_bursts (canary_nonce)
+  WHERE canary_nonce IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS hourly_aggregates (
   provider TEXT NOT NULL,

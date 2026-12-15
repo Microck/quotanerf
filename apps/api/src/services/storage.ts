@@ -69,7 +69,10 @@ export interface BurstStoreInterface {
     readonly windowType: WindowType;
     readonly sinceIso: string;
   }) => Effect.Effect<ReadonlyArray<ExistingBurstInterval>, StorageError>;
-  readonly insertBurst: (burst: StoredBurst) => Effect.Effect<void, StorageError>;
+  readonly insertBurst: (
+    burst: StoredBurst,
+    options?: { readonly canaryNonce?: string },
+  ) => Effect.Effect<"inserted" | "hourly_vote_conflict" | "canary_nonce_conflict", StorageError>;
   readonly queryBursts: (slice: BurstQuerySlice) => Effect.Effect<ReadonlyArray<StoredBurst>, StorageError>;
   readonly upsertHourlyAggregate: (row: HourlyAggregateRow) => Effect.Effect<void, StorageError>;
   readonly queryHourlyAggregates: (params: {

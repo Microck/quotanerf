@@ -130,9 +130,11 @@ export const TelemetryPayload = Schema.Struct({
 });
 export interface TelemetryPayload extends Schema.Schema.Type<typeof TelemetryPayload> {}
 
+export const MAX_INGEST_BATCH_SIZE = 32;
+
 export const TelemetryBatchRequest = Schema.Struct({
   bursts: Schema.Array(TelemetryPayload).check(
-    Schema.isBetweenLength(1, 32),
+    Schema.isBetweenLength(1, MAX_INGEST_BATCH_SIZE),
   ),
 });
 export interface TelemetryBatchRequest extends Schema.Schema.Type<typeof TelemetryBatchRequest> {}

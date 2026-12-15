@@ -66,7 +66,10 @@ export function d1BurstStoreLayer(
             .prepare(sql)
             .bind(...binds)
             .run()
-            .pipe(Effect.provide(runtime), Effect.asVoid),
+            .pipe(
+              Effect.provide(runtime),
+              Effect.map((res) => Number(res.meta.changes ?? 0)),
+            ),
       };
 
       return createSqlBurstStore(executor);

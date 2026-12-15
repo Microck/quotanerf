@@ -96,44 +96,87 @@ interface MutableCodexFileState {
   lastTotalReasoning: number;
 }
 
+interface RawTokenCounts {
+  readonly input: number;
+  readonly cached: number;
+  readonly output: number;
+  readonly reasoning: number;
+}
+
+function readTokenCounts(usage: typeof CodexTokenUsage.Type): RawTokenCounts {
+  return {
+    input: Math.max(0, Math.round(usage.input_tokens ?? 0)),
+    cached: Math.max(0, Math.round(usage.cached_input_tokens ?? 0)),
+    output: Math.max(0, Math.round(usage.output_tokens ?? 0)),
+    reasoning: Math.max(0, Math.round(usage.reasoning_output_tokens ?? 0)),
+  };
+}
+
+function isUnchangedCumulativeTotal(total: RawTokenCounts, fileState: MutableCodexFileState): boolean {
+  const hasPrior = fileState.lastTotalInput > 0 || fileState.lastTotalOutput > 0;
+  return (
+    hasPrior &&
+    total.input === fileState.lastTotalInput &&
+    total.cached === fileState.lastTotalCached &&
+    total.output === fileState.lastTotalOutput &&
+    total.reasoning === fileState.lastTotalReasoning
+  );
+}
+
+function advanceCumulativeWatermarks(total: RawTokenCounts, fileState: MutableCodexFileState): void {
+  fileState.lastTotalInput = Math.max(fileState.lastTotalInput, total.input);
+  fileState.lastTotalCached = Math.max(fileState.lastTotalCached, total.cached);
+  fileState.lastTotalOutput = Math.max(fileState.lastTotalOutput, total.output);
+  fileState.lastTotalReasoning = Math.max(fileState.lastTotalReasoning, total.reasoning);
+}
+
+function resolveRawDelta(
+  info: typeof CodexTokenInfo.Type,
+  fileState: MutableCodexFileState,
+): RawTokenCounts | null {
+  const totalCounts =
+    info.total_token_usage !== null && info.total_token_usage !== undefined
+      ? readTokenCounts(info.total_token_usage)
+      : null;
+
+  let delta: RawTokenCounts | null = null;
+  if (info.last_token_usage !== null && info.last_token_usage !== undefined) {
+    if (totalCounts !== null && isUnchangedCumulativeTotal(totalCounts, fileState)) {
+      return null;
+    }
+    delta = readTokenCounts(info.last_token_usage);
+  } else if (totalCounts !== null) {
+    delta = {
+      input: Math.max(0, totalCounts.input - fileState.lastTotalInput),
+      cached: Math.max(0, totalCounts.cached - fileState.lastTotalCached),
+      output: Math.max(0, totalCounts.output - fileState.lastTotalOutput),
+      reasoning: Math.max(0, totalCounts.reasoning - fileState.lastTotalReasoning),
+    };
+  }
+
+  // Always update cumulative watermarks when total_token_usage is present so a
+  // subsequent total-only line never recounts tokens already emitted via last_token_usage.
+  if (totalCounts !== null) {
+    advanceCumulativeWatermarks(totalCounts, fileState);
+  }
+  return delta;
+}
+
 function extractTurnFromInfo(
   info: typeof CodexTokenInfo.Type,
   fileState: MutableCodexFileState,
   timestampIso: string,
   timestampMs: number,
 ): TokenTurnEvent | null {
-  let rawInput = 0;
-  let cached = 0;
-  let rawOutput = 0;
-  let reasoning = 0;
-
-  const last = info.last_token_usage;
-  const total = info.total_token_usage;
-
-  if (last !== null && last !== undefined) {
-    rawInput = Math.max(0, Math.round(last.input_tokens ?? 0));
-    cached = Math.max(0, Math.round(last.cached_input_tokens ?? 0));
-    rawOutput = Math.max(0, Math.round(last.output_tokens ?? 0));
-    reasoning = Math.max(0, Math.round(last.reasoning_output_tokens ?? 0));
-  } else if (total !== null && total !== undefined) {
-    const tIn = Math.max(0, Math.round(total.input_tokens ?? 0));
-    const tCached = Math.max(0, Math.round(total.cached_input_tokens ?? 0));
-    const tOut = Math.max(0, Math.round(total.output_tokens ?? 0));
-    const tReason = Math.max(0, Math.round(total.reasoning_output_tokens ?? 0));
-    rawInput = Math.max(0, tIn - fileState.lastTotalInput);
-    cached = Math.max(0, tCached - fileState.lastTotalCached);
-    rawOutput = Math.max(0, tOut - fileState.lastTotalOutput);
-    reasoning = Math.max(0, tReason - fileState.lastTotalReasoning);
-    fileState.lastTotalInput = tIn;
-    fileState.lastTotalCached = tCached;
-    fileState.lastTotalOutput = tOut;
-    fileState.lastTotalReasoning = tReason;
-  }
+  const delta = resolveRawDelta(info, fileState);
+  if (delta === null) return null;
 
   // Codex reports input_tokens inclusive of cached_input_tokens and output_tokens
   // inclusive of reasoning_output_tokens; convert to mutually exclusive counts.
-  const uncachedInput = Math.max(0, rawInput - cached);
-  const nonReasoningOutput = Math.max(0, rawOutput - reasoning);
+  const uncachedInput = Math.max(0, delta.input - delta.cached);
+  const nonReasoningOutput = Math.max(0, delta.output - delta.reasoning);
+  const cached = delta.cached;
+  const reasoning = delta.reasoning;
   if (uncachedInput + cached + nonReasoningOutput + reasoning <= 0) {
     return null;
   }

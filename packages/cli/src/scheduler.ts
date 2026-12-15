@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { accessSync, constants as fsConstants } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -7,6 +8,11 @@ import type { CliPaths } from "./paths.ts";
 const execFileAsync = promisify(execFile);
 
 export type SchedulerPlatform = "darwin" | "linux" | "win32";
+
+export interface SchedulerInvocation {
+  readonly argv: ReadonlyArray<string>;
+  readonly envPath: string;
+}
 
 export interface SchedulerArtifact {
   readonly platform: SchedulerPlatform;
@@ -19,18 +25,103 @@ const LAUNCHD_LABEL = "dev.micr.quotanerf.sync";
 const SYSTEMD_UNIT = "quotanerf-sync";
 const WINDOWS_TASK_NAME = "QuotaNerfSync";
 
+function isReadableFile(candidate: string): boolean {
+  try {
+    accessSync(candidate, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isEphemeralNpxPath(candidate: string): boolean {
+  const normalized = candidate.replaceAll("\\", "/").toLowerCase();
+  return normalized.includes("/_npx/") || normalized.includes("/npm-cache/");
+}
+
+function findExecutableOnPath(binary: string, envPath: string): string | null {
+  const sep = process.platform === "win32" ? ";" : ":";
+  const exts = process.platform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
+  for (const dir of envPath.split(sep)) {
+    if (dir.trim().length === 0) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, binary + ext);
+      if (isReadableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a self-contained runnable command for OS schedulers (launchd, systemd --user,
+ * Windows Task Scheduler) that do not inherit interactive shell profiles or temporary npx PATHs.
+ */
+export function resolveSchedulerInvocation(): SchedulerInvocation {
+  const envPath =
+    process.env["PATH"] ??
+    (process.platform === "win32"
+      ? "C:\\Windows\\System32"
+      : "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+
+  const entryScript = process.argv[1];
+  if (
+    entryScript !== undefined &&
+    entryScript.length > 0 &&
+    !isEphemeralNpxPath(entryScript) &&
+    isReadableFile(entryScript)
+  ) {
+    return {
+      argv: [process.execPath, path.resolve(entryScript), "sync"],
+      envPath,
+    };
+  }
+
+  const globalBin = findExecutableOnPath("quotanerf", envPath);
+  if (globalBin !== null) {
+    return { argv: [globalBin, "sync"], envPath };
+  }
+
+  const npxBin = findExecutableOnPath("npx", envPath);
+  if (npxBin !== null) {
+    return { argv: [npxBin, "--yes", "quotanerf", "sync"], envPath };
+  }
+
+  return { argv: [process.execPath, "quotanerf", "sync"], envPath };
+}
+
+function xmlEscape(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function quoteSystemdArg(value: string): string {
+  if (/^[a-zA-Z0-9_./:-]+$/.test(value)) return value;
+  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+function quoteWindowsArg(value: string): string {
+  if (/^[a-zA-Z0-9_./:\\-]+$/.test(value)) return value;
+  return `"${value.replaceAll('"', '""')}"`;
+}
+
 /**
  * Generate zero-idle-RAM OS scheduled runner artifacts (wakes every 15 minutes,
- * runs `quotanerf sync`, and exits immediately).
+ * runs `quotanerf sync`, and exits immediately) with explicit executable paths and PATH.
  */
 export function buildSchedulerArtifacts(
   platform: SchedulerPlatform,
   paths: CliPaths,
-  executableCommand = "quotanerf",
+  invocation?: SchedulerInvocation,
 ): SchedulerArtifact {
+  const resolved = invocation ?? resolveSchedulerInvocation();
+
   if (platform === "darwin") {
     const plistPath = path.join(paths.homeDir, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
     const logPath = path.join(paths.dataDir, "scheduler.log");
+    const argXml = resolved.argv.map((arg) => `    <string>${xmlEscape(arg)}</string>`).join("\n");
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -39,18 +130,21 @@ export function buildSchedulerArtifacts(
   <string>${LAUNCHD_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/env</string>
-    <string>${executableCommand}</string>
-    <string>sync</string>
+${argXml}
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${xmlEscape(resolved.envPath)}</string>
+  </dict>
   <key>StartInterval</key>
   <integer>900</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${logPath}</string>
+  <string>${xmlEscape(logPath)}</string>
   <key>StandardErrorPath</key>
-  <string>${logPath}</string>
+  <string>${xmlEscape(logPath)}</string>
 </dict>
 </plist>
 `;
@@ -64,9 +158,11 @@ export function buildSchedulerArtifacts(
 
   if (platform === "win32") {
     const scriptPath = path.join(paths.dataDir, "quotanerf-sync.cmd");
+    const cmdLine = resolved.argv.map(quoteWindowsArg).join(" ");
+    const content = `@echo off\r\nset "PATH=${resolved.envPath}"\r\n${cmdLine}\r\n`;
     return {
       platform,
-      files: [{ path: scriptPath, content: `@echo off\r\n${executableCommand} sync\r\n` }],
+      files: [{ path: scriptPath, content }],
       enableCommand: [
         "schtasks",
         "/Create",
@@ -87,13 +183,15 @@ export function buildSchedulerArtifacts(
   const systemdDir = path.join(paths.homeDir, ".config", "systemd", "user");
   const servicePath = path.join(systemdDir, `${SYSTEMD_UNIT}.service`);
   const timerPath = path.join(systemdDir, `${SYSTEMD_UNIT}.timer`);
+  const execStart = resolved.argv.map(quoteSystemdArg).join(" ");
 
   const service = `[Unit]
 Description=QuotaNerf 15-minute quota sync
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env ${executableCommand} sync
+Environment=${quoteSystemdArg(`PATH=${resolved.envPath}`)}
+ExecStart=${execStart}
 `;
 
   const timer = `[Unit]
@@ -127,10 +225,14 @@ export function detectSchedulerPlatform(): SchedulerPlatform {
 
 export async function installScheduledRunner(
   paths: CliPaths,
-  options?: { readonly dryRun?: boolean; readonly platform?: SchedulerPlatform },
+  options?: {
+    readonly dryRun?: boolean;
+    readonly platform?: SchedulerPlatform;
+    readonly invocation?: SchedulerInvocation;
+  },
 ): Promise<{ readonly artifact: SchedulerArtifact; readonly activated: boolean }> {
   const platform = options?.platform ?? detectSchedulerPlatform();
-  const artifact = buildSchedulerArtifacts(platform, paths);
+  const artifact = buildSchedulerArtifacts(platform, paths, options?.invocation);
 
   if (options?.dryRun === true) {
     return { artifact, activated: false };
@@ -148,7 +250,6 @@ export async function installScheduledRunner(
     await execFileAsync(cmd, args, { timeout: 5_000 });
     return { artifact, activated: true };
   } catch {
-    // Headless or container environments without systemd/launchd still get the unit files on disk.
     return { artifact, activated: false };
   }
 }

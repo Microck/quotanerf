@@ -2,7 +2,14 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Option, Schema } from "effect";
-import { PlanTier, type Provider } from "@quotanerf/shared";
+import {
+  PlanTier,
+  Provider,
+  ReasoningEffort,
+  TelemetryPayload,
+  WindowType,
+  type Provider as ProviderType,
+} from "@quotanerf/shared";
 import { assertPathNotCredential, type CliPaths } from "./paths.ts";
 
 export const DEFAULT_API_BASE_URL = "https://quotanerf.micr.dev";
@@ -48,11 +55,49 @@ export const ClaudeMessageWatermark = Schema.Struct({
 });
 export interface ClaudeMessageWatermark extends Schema.Schema.Type<typeof ClaudeMessageWatermark> {}
 
+export const StoredQuotaAnchor = Schema.Struct({
+  provider: Provider,
+  timestamp_ms: Schema.Finite,
+  timestamp_iso: Schema.String,
+  window_type: WindowType,
+  used_percent: Schema.Finite,
+  resets_at_iso: Schema.String,
+  detected_plan_tier: Schema.optionalKey(PlanTier),
+  model: Schema.optionalKey(Schema.String),
+  cli_version: Schema.optionalKey(Schema.String),
+});
+export interface StoredQuotaAnchor extends Schema.Schema.Type<typeof StoredQuotaAnchor> {}
+
+export const StoredTurnEvent = Schema.Struct({
+  provider: Provider,
+  timestamp_ms: Schema.Finite,
+  timestamp_iso: Schema.String,
+  model: Schema.String,
+  reasoning_effort: ReasoningEffort,
+  cli_version: Schema.String,
+  input_tokens: Schema.Int,
+  cached_tokens: Schema.Int,
+  cache_write_tokens: Schema.Int,
+  output_tokens: Schema.Int,
+  reasoning_tokens: Schema.Int,
+  turns: Schema.Int,
+});
+export interface StoredTurnEvent extends Schema.Schema.Type<typeof StoredTurnEvent> {}
+
+export const PendingUploadEntry = Schema.Struct({
+  key: Schema.NonEmptyString,
+  payload: TelemetryPayload,
+});
+export interface PendingUploadEntry extends Schema.Schema.Type<typeof PendingUploadEntry> {}
+
 export const CliState = Schema.Struct({
   version: Schema.Literal(1),
   cursors: Schema.Array(FileCursor),
   claude_watermarks: Schema.Array(ClaudeMessageWatermark),
   emitted_burst_keys: Schema.Array(Schema.String),
+  pending_anchors: Schema.Array(StoredQuotaAnchor),
+  pending_turns: Schema.Array(StoredTurnEvent),
+  pending_uploads: Schema.Array(PendingUploadEntry),
   last_sync_at: Schema.optionalKey(Schema.String),
 });
 export interface CliState extends Schema.Schema.Type<typeof CliState> {}
@@ -77,6 +122,9 @@ export function createEmptyState(): CliState {
     cursors: [],
     claude_watermarks: [],
     emitted_burst_keys: [],
+    pending_anchors: [],
+    pending_turns: [],
+    pending_uploads: [],
   };
 }
 
@@ -134,15 +182,16 @@ export async function readState(paths: CliPaths): Promise<CliState> {
 export async function writeState(paths: CliPaths, state: CliState): Promise<void> {
   assertPathNotCredential(paths.stateFile);
   await mkdir(path.dirname(paths.stateFile), { recursive: true });
-  // Keep emitted_burst_keys and claude_watermarks bounded so state stays small.
   const trimmed: CliState = {
     ...state,
     claude_watermarks: state.claude_watermarks.slice(-500),
     emitted_burst_keys: state.emitted_burst_keys.slice(-2_000),
+    pending_turns: state.pending_turns.slice(-2_000),
+    pending_uploads: state.pending_uploads.slice(-500),
   };
   await writeFile(paths.stateFile, JSON.stringify(trimmed, null, 2) + "\n", "utf8");
 }
 
-export function getConfiguredPlanTier(config: CliConfig, provider: Provider): PlanTier | undefined {
+export function getConfiguredPlanTier(config: CliConfig, provider: ProviderType): PlanTier | undefined {
   return config.plan_tiers[provider];
 }

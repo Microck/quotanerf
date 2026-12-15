@@ -20,6 +20,7 @@ import {
 import {
   ApiSecrets,
   createSqliteBurstStore,
+  getTimeseries,
   handleApiRequest,
   httpAlertWebhookLayer,
   liveGitHubAuthLayer,
@@ -260,7 +261,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
         nonce,
         "deterministic-ts-refactor-v1",
         "cold",
-        JSON.stringify(canaryPayload),
+        canaryPayload,
       );
       const validSig = await signCanaryMessage("unit-test-canary-secret", msg);
 
@@ -295,6 +296,124 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(goodCanary.status).toBe(200);
       const goodCanaryJson = await decodeResponse(goodCanary, IngestResponse);
       expect(goodCanaryJson.accepted).toBe(1);
+
+      // Replaying the same signed Canary nonce must be rejected with HTTP 403
+      const replayedCanary = await call(
+        new Request("http://local/api/v1/canary/ingest", {
+          method: "POST",
+          body: JSON.stringify({
+            payload: canaryPayload,
+            prompt_id: "deterministic-ts-refactor-v1",
+            cache_state: "cold",
+            signed_at: nowIso,
+            nonce,
+            signature: validSig,
+          }),
+        }),
+      );
+      expect(replayedCanary.status).toBe(403);
+
+      // Signed Canary payload with delta_cache_write_tokens must verify cleanly after Schema decode
+      const cwPayload = makeBurstPayload({
+        provider: "claude",
+        plan_tier: "claude_max_200",
+        model: "claude-sonnet-4-6",
+        bucket_utc: nowIso.slice(0, 13) + ":00:00Z",
+        start_ts: nowIso,
+        end_ts: nowIso,
+        delta_cache_write_tokens: 12_500,
+      });
+      const cwNonce = "fedcba9876543210fedcba9876543210";
+      const cwSig = await signCanaryMessage(
+        "unit-test-canary-secret",
+        canonicalCanaryMessage(nowIso, cwNonce, "deterministic-ts-refactor-v1", "warm", cwPayload),
+      );
+      const cwCanaryRes = await call(
+        new Request("http://local/api/v1/canary/ingest", {
+          method: "POST",
+          body: JSON.stringify({
+            payload: cwPayload,
+            prompt_id: "deterministic-ts-refactor-v1",
+            cache_state: "warm",
+            signed_at: nowIso,
+            nonce: cwNonce,
+            signature: cwSig,
+          }),
+        }),
+      );
+      expect(cwCanaryRes.status).toBe(200);
+
+      // Multi-machine contributor auth: authorizing a second device preserves the first device token
+      const secondDeviceRes = await call(
+        new Request("http://local/api/v1/auth/github/poll", {
+          method: "POST",
+          body: JSON.stringify({ device_code: startJson.device_code }),
+        }),
+      );
+      const secondDeviceJson = await decodeResponse(secondDeviceRes, GitHubDevicePollResponse);
+      expect(secondDeviceJson.status).toBe("authorized");
+      const token2 = secondDeviceJson.contributor_token ?? "";
+      expect(token2).not.toBe(token);
+
+      // Both tokens remain valid and share the same contributor identity (concurrent same-hour cap = 1 accepted)
+      const [concA, concB] = await Promise.all([
+        call(
+          new Request("http://local/api/v1/ingest", {
+            method: "POST",
+            headers: { authorization: "Bearer " + token },
+            body: JSON.stringify({
+              bursts: [
+                makeBurstPayload({
+                  bucket_utc: "2026-12-15T17:00:00Z",
+                  start_ts: "2026-12-15T17:05:00Z",
+                  end_ts: "2026-12-15T17:20:00Z",
+                }),
+              ],
+            }),
+          }),
+        ),
+        call(
+          new Request("http://local/api/v1/ingest", {
+            method: "POST",
+            headers: { authorization: "Bearer " + token2 },
+            body: JSON.stringify({
+              bursts: [
+                makeBurstPayload({
+                  machine_id: "33333333-3333-4333-8333-333333333333",
+                  bucket_utc: "2026-12-15T17:00:00Z",
+                  start_ts: "2026-12-15T17:25:00Z",
+                  end_ts: "2026-12-15T17:40:00Z",
+                }),
+              ],
+            }),
+          }),
+        ),
+      ]);
+      expect(concA.status).toBe(200);
+      expect(concB.status).toBe(200);
+      const concJsonA = await decodeResponse(concA, IngestResponse);
+      const concJsonB = await decodeResponse(concB, IngestResponse);
+      expect(concJsonA.accepted + concJsonB.accepted).toBe(1);
+
+      // Forged bucket_utc that does not match end_ts UTC hour is excluded
+      const forgedBucketRes = await call(
+        new Request("http://local/api/v1/ingest", {
+          method: "POST",
+          headers: { authorization: "Bearer " + token },
+          body: JSON.stringify({
+            bursts: [
+              makeBurstPayload({
+                bucket_utc: "2026-12-15T18:00:00Z",
+                start_ts: "2026-12-15T17:45:00Z",
+                end_ts: "2026-12-15T17:55:00Z",
+              }),
+            ],
+          }),
+        }),
+      );
+      const forgedJson = await decodeResponse(forgedBucketRes, IngestResponse);
+      expect(forgedJson.accepted).toBe(0);
+      expect(forgedJson.excluded).toBe(1);
 
       // 7. Verify HTTP 308 redirect preservation across a real local redirect server
       const targetServer = createServer(async (req, res) => {
@@ -399,6 +518,26 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(tsJson.points.length).toBeGreaterThan(20);
       expect(tsJson.beta_current).not.toBeNull();
       expect(tsJson.verbosity.length).toBeGreaterThan(0);
+
+      // Uncached 90d cache-miss timeseries at the same timestamp must report identical 7d baseline and 6h current betas
+      const ts90AtSameTime = await Effect.runPromise(
+        getTimeseries({
+          provider: "claude",
+          planTier: "claude_max_200",
+          windowType: "5h",
+          range: "90d",
+          nowIso,
+        }).pipe(Effect.provide(appLayer)),
+      );
+      expect(ts90AtSameTime.beta_baseline_7d).toEqual(tsJson.beta_baseline_7d);
+      expect(ts90AtSameTime.beta_current).toEqual(tsJson.beta_current);
+
+      const ts90Res = await call(
+        new Request(
+          "http://local/api/v1/dashboard/timeseries?provider=claude&plan_tier=claude_max_200&window_type=5h&range=90d",
+        ),
+      );
+      expect(ts90Res.status).toBe(200);
 
       const heatRes = await call(
         new Request(

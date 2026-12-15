@@ -67,9 +67,7 @@ function makeSqliteExecutor(db: DatabaseSync): SqlExecutor {
       }),
     run: (sql: string, binds: ReadonlyArray<SqlPrimitive>) =>
       Effect.try({
-        try: () => {
-          getStmt(sql).run(...binds);
-        },
+        try: () => Number(getStmt(sql).run(...binds).changes),
         catch: (cause) =>
           new StorageError({
             operation: "sqlite.run",

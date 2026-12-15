@@ -42,16 +42,25 @@ export default Cloudflare.Worker(
     const kv = yield* Cloudflare.KV.ReadWriteNamespace(QuotaNerfCache);
     const bucket = yield* Cloudflare.R2.ReadWriteBucket(QuotaNerfSnapshots);
 
-    // Resolve secrets in Construction phase so Alchemy binds them as Cloudflare secret_text.
+    // Require production cryptographic secrets so deployment fails fast if unconfigured.
+    // Development fallbacks live strictly in apps/api/src/dev-server.ts.
     const githubClientId = yield* optionalRedacted("GITHUB_CLIENT_ID", "");
-    const githubTokenSalt = yield* optionalRedacted("GITHUB_TOKEN_SALT", "quotanerf-dev-salt");
-    const canarySigningSecret = yield* optionalRedacted("CANARY_SIGNING_SECRET", "quotanerf-dev-canary-secret");
+    const githubTokenSalt = yield* Config.Redacted("GITHUB_TOKEN_SALT");
+    const canarySigningSecret = yield* Config.Redacted("CANARY_SIGNING_SECRET");
     const alertWebhookUrl = yield* optionalRedacted("ALERT_WEBHOOK_URL", "");
+
+    const resolvedSalt = Redacted.value(githubTokenSalt).trim();
+    const resolvedCanarySecret = Redacted.value(canarySigningSecret).trim();
+    if (resolvedSalt.length < 8 || resolvedCanarySecret.length < 8) {
+      return yield* Effect.die(
+        new Error("GITHUB_TOKEN_SALT and CANARY_SIGNING_SECRET must be non-empty secrets (>= 8 chars)."),
+      );
+    }
 
     // Build the immutable Layer descriptor once; each Effect.provide binds it to that invocation's RuntimeContext.
     const secretsLayer = Layer.succeed(ApiSecrets, {
-      githubTokenSalt: Redacted.value(githubTokenSalt),
-      canarySigningSecret: Redacted.value(canarySigningSecret),
+      githubTokenSalt: resolvedSalt,
+      canarySigningSecret: resolvedCanarySecret,
       minGitHubAccountAgeDays: 30,
     });
     const burstLayer = d1BurstStoreLayer(db);

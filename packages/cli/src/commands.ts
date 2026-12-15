@@ -37,7 +37,12 @@ import {
   removeClaudeStatusLineHook,
 } from "./parsers/claude.ts";
 import { resolveCliPaths, type CliPaths } from "./paths.ts";
-import { detectInstalledClis, scanLocalProviders, summarizeLocalStats } from "./scanner.ts";
+import {
+  acknowledgePendingUploads,
+  detectInstalledClis,
+  scanLocalProviders,
+  summarizeLocalStats,
+} from "./scanner.ts";
 import { installScheduledRunner, uninstallScheduledRunner } from "./scheduler.ts";
 
 export interface CliIo {
@@ -241,7 +246,10 @@ async function runSyncCommand(
     dryRun: options.dryRun,
     pollAgy: options.pollAgy,
   });
-  const payloads = scan.bursts.map((b) => b.payload);
+  const pendingEntries = options.dryRun
+    ? scan.bursts.map((b) => ({ key: b.key, payload: b.payload }))
+    : scan.state.pending_uploads;
+  const payloads = pendingEntries.map((entry) => entry.payload);
 
   if (options.dryRun || !scan.config.sharing_enabled) {
     if (options.json) {
@@ -261,12 +269,14 @@ async function runSyncCommand(
     } else if (options.dryRun) {
       io.stdout(JSON.stringify({ dry_run: true, payloads }, null, 2));
     } else {
-      io.stdout(`Local scan complete (${payloads.length} settled bursts). Sharing is disabled; nothing uploaded.`);
+      io.stdout(
+        `Local scan complete (${scan.bursts.length} new, ${payloads.length} queued). Sharing is disabled; nothing uploaded.`,
+      );
     }
     return;
   }
 
-  if (payloads.length === 0) {
+  if (pendingEntries.length === 0) {
     if (options.json) {
       io.stdout(JSON.stringify({ uploaded: false, payload_count: 0 }));
     } else {
@@ -288,6 +298,12 @@ async function runSyncCommand(
       contributorToken: token,
       payloads,
       sentLogFile: paths.sentLogFile,
+      onChunkUploaded: async (startIndex, count) => {
+        const delivered = new Set(
+          pendingEntries.slice(startIndex, startIndex + count).map((e) => e.key),
+        );
+        await acknowledgePendingUploads(paths, delivered);
+      },
     }),
   );
 
@@ -562,13 +578,15 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     description: "Read newly appended log bytes and upload settled bursts if sharing is enabled",
     args: {
       "dry-run": { type: "boolean", description: "Do not persist cursors or upload" },
-      "poll-agy": { type: "boolean", description: "Run `agy usage --json` before scanning Antigravity logs" },
+      "no-poll-agy": { type: "boolean", description: "Skip running `agy usage --json` during sync" },
       json: { type: "boolean", description: "Output machine-readable JSON" },
     },
     run: async (ctx) => {
+      const dryRun = ctx.values["dry-run"] === true;
       await runSyncCommand(paths, io, {
-        dryRun: ctx.values["dry-run"] === true,
-        pollAgy: ctx.values["poll-agy"] === true,
+        dryRun,
+        // Real scheduled syncs automatically collect Antigravity usage snapshots; dry-run stays non-polling.
+        pollAgy: !dryRun && ctx.values["no-poll-agy"] !== true,
         json: ctx.values.json === true,
       });
     },

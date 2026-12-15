@@ -1,6 +1,6 @@
 import { estimateBurstImpliedUsd, median, type QuotaObservation } from "./estimator.ts";
 import { totalTokensOf } from "./pricing.ts";
-import type { BurstStatus, Provider, TelemetryPayload } from "./schemas.ts";
+import { floorToUtcHourIso, type BurstStatus, type Provider, type TelemetryPayload } from "./schemas.ts";
 
 export interface ExistingBurstInterval {
   readonly machine_id: string;
@@ -64,6 +64,14 @@ export function classifyIncomingBurst(
   const maxSpan = incoming.window_type === "5h" ? MAX_5H_BURST_MS : MAX_7D_BURST_MS;
   if (endMs - startMs > maxSpan) {
     return { status: "monotonicity_rejected", reason: "burst interval exceeds window span" };
+  }
+
+  const canonicalBucket = floorToUtcHourIso(new Date(endMs));
+  if (incoming.bucket_utc !== canonicalBucket) {
+    return {
+      status: "monotonicity_rejected",
+      reason: `bucket_utc must equal canonical UTC hour ${canonicalBucket}`,
+    };
   }
 
   const totalTokens = totalTokensOf(incoming);

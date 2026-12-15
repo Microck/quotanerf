@@ -36,7 +36,7 @@ export interface SqlExecutor {
     schema: Schema.Codec<T, unknown, never, never>,
   ) => Effect.Effect<T | null, StorageError>;
   readonly exists: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<boolean, StorageError>;
-  readonly run: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<void, StorageError>;
+  readonly run: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<number, StorageError>;
 }
 
 export function decodeSqlRows<T>(
@@ -120,18 +120,29 @@ const HourlyAggregateRowSchema = Schema.Struct({
 export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
   return {
     upsertContributor: (record: ContributorRecord) =>
-      sql.run(
-        `INSERT INTO contributors (contributor_hash, token_hash, account_age_days, created_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(contributor_hash) DO UPDATE SET
-           token_hash = excluded.token_hash,
-           account_age_days = excluded.account_age_days`,
-        [record.contributor_hash, record.token_hash, record.account_age_days, record.created_at],
-      ),
+      Effect.gen(function* () {
+        yield* sql.run(
+          `INSERT INTO contributors (contributor_hash, account_age_days, created_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(contributor_hash) DO UPDATE SET
+             account_age_days = excluded.account_age_days`,
+          [record.contributor_hash, record.account_age_days, record.created_at],
+        );
+        // Append device token without revoking tokens belonging to other machines of the same GitHub account.
+        yield* sql.run(
+          `INSERT OR IGNORE INTO contributor_tokens (token_hash, contributor_hash, created_at)
+           VALUES (?, ?, ?)`,
+          [record.token_hash, record.contributor_hash, record.created_at],
+        );
+      }),
 
     findContributorByTokenHash: (tokenHash: string) =>
       sql.first(
-        "SELECT contributor_hash, token_hash, account_age_days, created_at FROM contributors WHERE token_hash = ? LIMIT 1",
+        `SELECT c.contributor_hash, t.token_hash, c.account_age_days, c.created_at
+         FROM contributor_tokens t
+         JOIN contributors c ON c.contributor_hash = t.contributor_hash
+         WHERE t.token_hash = ?
+         LIMIT 1`,
         [tokenHash],
         ContributorRowSchema,
       ),
@@ -169,21 +180,22 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
         ExistingIntervalRowSchema,
       ),
 
-    insertBurst: (burst: StoredBurst) =>
-      sql.run(
-        `INSERT INTO raw_bursts (
-           id, contributor_hash, machine_id, is_canary, status, schema_version,
+    insertBurst: (burst: StoredBurst, options?: { readonly canaryNonce?: string }) =>
+      Effect.gen(function* () {
+        const insertSql = `INSERT OR IGNORE INTO raw_bursts (
+           id, contributor_hash, machine_id, is_canary, canary_nonce, status, schema_version,
            provider, plan_tier, model, reasoning_effort, cli_version, window_type,
            window_resets_at_bucket, bucket_utc, start_ts, end_ts,
            delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
            delta_output_tokens, delta_reasoning_tokens, turns, received_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+        const makeBinds = (status: StoredBurst["status"], nonce: string | null): ReadonlyArray<SqlPrimitive> => [
           burst.id,
           burst.contributor_hash,
           burst.machine_id,
           burst.is_canary ? 1 : 0,
-          burst.status,
+          nonce,
+          status,
           burst.schema_version,
           burst.provider,
           burst.plan_tier,
@@ -203,8 +215,22 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
           burst.delta_reasoning_tokens,
           burst.turns,
           burst.received_at,
-        ],
-      ),
+        ];
+
+        const nonce = options?.canaryNonce ?? null;
+        const changes = yield* sql.run(insertSql, makeBinds(burst.status, nonce));
+        if (changes > 0) return "inserted";
+
+        if (nonce !== null) {
+          return "canary_nonce_conflict";
+        }
+        if (!burst.is_canary && burst.status === "accepted") {
+          // Concurrent request won the atomic hourly vote slot; persist this burst as excluded.
+          yield* sql.run(insertSql, makeBinds("outlier_excluded", null));
+          return "hourly_vote_conflict";
+        }
+        return "inserted";
+      }),
 
     queryBursts: (slice: BurstQuerySlice) => {
       const clauses: Array<string> = [];
@@ -287,7 +313,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
           row.beta_q25_json,
           row.updated_at,
         ],
-      ),
+      ).pipe(Effect.asVoid),
 
     queryHourlyAggregates: (params) =>
       sql.all(
@@ -366,7 +392,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
            canary_count = excluded.canary_count,
            created_at = excluded.created_at`,
         [meta.date_utc, meta.json_key, meta.csv_key, meta.burst_count, meta.canary_count, meta.created_at],
-      ),
+      ).pipe(Effect.asVoid),
 
     listSnapshots: (limit: number) =>
       sql.all(

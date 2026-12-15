@@ -12,7 +12,7 @@ import {
   type TelemetryPayload,
   type WindowType,
 } from "@quotanerf/shared";
-import { buildSettledBursts, type BuiltBurstEntry } from "./burst-builder.ts";
+import { buildSettledBurstsWithCarryover, type BuiltBurstEntry } from "./burst-builder.ts";
 import {
   getConfiguredPlanTier,
   readConfig,
@@ -22,11 +22,19 @@ import {
   type CliConfig,
   type CliState,
   type FileCursor,
+  type PendingUploadEntry,
+  type StoredQuotaAnchor,
+  type StoredTurnEvent,
 } from "./config.ts";
 import { pollAgyUsageCli, scanAntigravityLogs } from "./parsers/antigravity.ts";
 import { scanClaudeLogs } from "./parsers/claude.ts";
 import { scanCodexLogs } from "./parsers/codex.ts";
-import { latestQuotaForWindow, type ProviderScanResult } from "./parsers/types.ts";
+import {
+  latestQuotaForWindow,
+  type ProviderScanResult,
+  type QuotaSnapshotEvent,
+  type TokenTurnEvent,
+} from "./parsers/types.ts";
 import type { CliPaths } from "./paths.ts";
 
 const execFileAsync = promisify(execFile);
@@ -124,6 +132,57 @@ export async function scanSingleProvider(
   });
 }
 
+function dedupeQuotas(
+  prior: ReadonlyArray<QuotaSnapshotEvent>,
+  fresh: ReadonlyArray<QuotaSnapshotEvent>,
+): ReadonlyArray<QuotaSnapshotEvent> {
+  const seen = new Set<string>();
+  const out: Array<QuotaSnapshotEvent> = [];
+  for (const q of [...prior, ...fresh]) {
+    const k = `${q.window_type}|${q.timestamp_ms}|${q.used_percent}|${q.resets_at_iso}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(q);
+  }
+  return out;
+}
+
+function dedupeTurns(
+  prior: ReadonlyArray<TokenTurnEvent>,
+  fresh: ReadonlyArray<TokenTurnEvent>,
+): ReadonlyArray<TokenTurnEvent> {
+  const seen = new Set<string>();
+  const out: Array<TokenTurnEvent> = [];
+  for (const t of [...prior, ...fresh]) {
+    const k = `${t.timestamp_ms}|${t.model}|${t.input_tokens}|${t.cached_tokens}|${t.cache_write_tokens}|${t.output_tokens}|${t.reasoning_tokens}|${t.turns}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(t);
+  }
+  return out;
+}
+
+function toStoredAnchor(q: QuotaSnapshotEvent): StoredQuotaAnchor {
+  let anchor: StoredQuotaAnchor = {
+    provider: q.provider,
+    timestamp_ms: q.timestamp_ms,
+    timestamp_iso: q.timestamp_iso,
+    window_type: q.window_type,
+    used_percent: q.used_percent,
+    resets_at_iso: q.resets_at_iso,
+  };
+  if (q.detected_plan_tier !== undefined) {
+    anchor = { ...anchor, detected_plan_tier: q.detected_plan_tier };
+  }
+  if (q.model !== undefined) {
+    anchor = { ...anchor, model: q.model };
+  }
+  if (q.cli_version !== undefined) {
+    anchor = { ...anchor, cli_version: q.cli_version };
+  }
+  return anchor;
+}
+
 export interface FullLocalScanResult {
   readonly config: CliConfig;
   readonly state: CliState;
@@ -142,6 +201,7 @@ export interface ScanLocalOptions {
 
 export async function scanLocalProviders(options: ScanLocalOptions): Promise<FullLocalScanResult> {
   const [config, state] = await Promise.all([readConfig(options.paths), readState(options.paths)]);
+  const isDryRun = options.dryRun === true;
 
   const cursors = new Map<string, FileCursor>();
   for (const c of state.cursors) cursors.set(c.path, c);
@@ -149,10 +209,10 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
   const watermarks = new Map<string, ClaudeMessageWatermark>();
   for (const w of state.claude_watermarks) watermarks.set(w.message_id, w);
 
-  const emittedKeys = new Set<string>(options.dryRun === true ? [] : state.emitted_burst_keys);
+  const emittedKeys = new Set<string>(isDryRun ? [] : state.emitted_burst_keys);
   const targetProviders = options.providers ?? PROVIDERS;
+  const targetSet = new Set<Provider>(targetProviders);
 
-  // Scan disjoint providers concurrently, then preserve deterministic provider order when building bursts.
   const scans = await Promise.all(
     targetProviders.map((provider) =>
       scanSingleProvider({
@@ -160,28 +220,63 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
         paths: options.paths,
         cursors,
         watermarks,
-        ignoreCursors: options.dryRun === true,
+        ignoreCursors: isDryRun,
         pollAgy: options.pollAgy === true,
       }),
     ),
   );
 
-  const bursts: Array<BuiltBurstEntry> = [];
+  // Keep untouched providers' carryover anchors & turns intact when scanning a subset.
+  const nextAnchors: Array<StoredQuotaAnchor> = state.pending_anchors.filter(
+    (a) => !targetSet.has(a.provider),
+  );
+  const nextPendingTurns: Array<StoredTurnEvent> = state.pending_turns.filter(
+    (t) => !targetSet.has(t.provider),
+  );
+
+  const pendingUploadsMap = new Map<string, PendingUploadEntry>();
+  if (!isDryRun) {
+    for (const item of state.pending_uploads) {
+      pendingUploadsMap.set(item.key, item);
+    }
+  }
+
+  const newlyBuilt: Array<BuiltBurstEntry> = [];
   for (const scan of scans) {
-    const built = buildSettledBursts({
+    const mergedQuotas = isDryRun
+      ? scan.quotas
+      : dedupeQuotas(
+          state.pending_anchors.filter((a) => a.provider === scan.provider),
+          scan.quotas,
+        );
+    const mergedTurns = isDryRun
+      ? scan.turns
+      : dedupeTurns(
+          state.pending_turns.filter((t) => t.provider === scan.provider),
+          scan.turns,
+        );
+
+    const carried = buildSettledBurstsWithCarryover({
       provider: scan.provider,
       planTier: getConfiguredPlanTier(config, scan.provider) ?? scan.detectedPlanTier,
       machineId: config.machine_id,
-      turns: scan.turns,
-      quotas: scan.quotas,
+      turns: mergedTurns,
+      quotas: mergedQuotas,
       emittedKeys,
       minDelta5h: options.minDelta5h,
       minDelta7d: options.minDelta7d,
     });
 
-    for (const item of built) {
-      bursts.push(item);
+    for (const item of carried.bursts) {
+      newlyBuilt.push(item);
       emittedKeys.add(item.key);
+      if (!isDryRun && !pendingUploadsMap.has(item.key)) {
+        pendingUploadsMap.set(item.key, { key: item.key, payload: item.payload });
+      }
+    }
+    if (!isDryRun) {
+      for (const anchor of carried.nextAnchors) nextAnchors.push(toStoredAnchor(anchor));
+      for (const turn of carried.remainingTurns) nextPendingTurns.push(turn);
     }
   }
 
@@ -190,14 +285,30 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
     cursors: [...cursors.values()],
     claude_watermarks: [...watermarks.values()],
     emitted_burst_keys: [...emittedKeys],
+    pending_anchors: nextAnchors,
+    pending_turns: nextPendingTurns,
+    pending_uploads: [...pendingUploadsMap.values()],
     last_sync_at: formatUtcIso(),
   };
 
-  if (options.dryRun !== true) {
+  if (!isDryRun) {
     await writeState(options.paths, nextState);
   }
 
-  return { config, state: nextState, scans, bursts };
+  return { config, state: nextState, scans, bursts: newlyBuilt };
+}
+
+/**
+ * Remove delivered bursts from the durable pending upload queue after the API confirms HTTP 200.
+ */
+export async function acknowledgePendingUploads(
+  paths: CliPaths,
+  deliveredKeys: ReadonlySet<string>,
+): Promise<void> {
+  if (deliveredKeys.size === 0) return;
+  const current = await readState(paths);
+  const remaining = current.pending_uploads.filter((entry) => !deliveredKeys.has(entry.key));
+  await writeState(paths, { ...current, pending_uploads: remaining });
 }
 
 export interface LocalProviderStatRow {

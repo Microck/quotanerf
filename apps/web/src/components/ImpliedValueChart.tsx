@@ -4,6 +4,8 @@ import type { TimeseriesPoint } from "@quotanerf/shared";
 interface ImpliedValueChartProps {
   readonly points: ReadonlyArray<TimeseriesPoint>;
   readonly baseline7dUsd: number | null;
+  readonly isLoading?: boolean;
+  readonly hasError?: boolean;
 }
 
 interface Coord {
@@ -11,10 +13,18 @@ interface Coord {
   readonly y: number;
 }
 
+interface TimeTick {
+  readonly tsMs: number;
+  readonly x: number;
+  readonly label: string;
+}
+
 interface ChartScale {
   readonly minY: number;
   readonly maxY: number;
-  readonly xForIndex: (index: number) => number;
+  readonly minTs: number;
+  readonly maxTs: number;
+  readonly xForTimestamp: (tsMs: number) => number;
   readonly yForValue: (value: number) => number;
   readonly yTicks: ReadonlyArray<number>;
 }
@@ -29,13 +39,14 @@ interface DirectLabel {
 
 interface ComputedChartGeometry {
   readonly scale: ChartScale;
+  readonly timestamps: ReadonlyArray<number>;
   readonly q25Path: string;
   readonly q50Path: string;
   readonly canaryPath: string;
   readonly bandPath: string;
   readonly canaryCoords: ReadonlyArray<Coord>;
   readonly labels: ReadonlyArray<DirectLabel>;
-  readonly xTicks: ReadonlyArray<{ readonly index: number; readonly label: string }>;
+  readonly xTicks: ReadonlyArray<TimeTick>;
 }
 
 const VIEW_WIDTH = 920;
@@ -44,6 +55,7 @@ const PAD_LEFT = 54;
 const PAD_RIGHT = 136;
 const PAD_TOP = 18;
 const PAD_BOTTOM = 34;
+const TWO_DAYS_MS = 48 * 60 * 60 * 1000;
 
 function formatShortUtc(iso: string): string {
   const dt = new Date(iso);
@@ -53,10 +65,15 @@ function formatShortUtc(iso: string): string {
   return `${month} ${day} ${hour}:00`;
 }
 
-function formatDayTick(iso: string): string {
-  const dt = new Date(iso);
+function formatAxisTick(tsMs: number, spanMs: number): string {
+  const dt = new Date(tsMs);
   const month = dt.toLocaleString("en-US", { month: "short", timeZone: "UTC" });
-  return `${month} ${dt.getUTCDate()}`;
+  const day = dt.getUTCDate();
+  if (spanMs <= TWO_DAYS_MS) {
+    const hour = String(dt.getUTCHours()).padStart(2, "0");
+    return `${month} ${day} ${hour}h`;
+  }
+  return `${month} ${day}`;
 }
 
 function buildPolylinePath(coords: ReadonlyArray<Coord>): string {
@@ -77,6 +94,7 @@ function buildBandPath(upper: ReadonlyArray<Coord>, lower: ReadonlyArray<Coord>)
 
 function computeChartScale(
   points: ReadonlyArray<TimeseriesPoint>,
+  timestamps: ReadonlyArray<number>,
   baseline7dUsd: number | null,
 ): ChartScale {
   let rawMin = Number.POSITIVE_INFINITY;
@@ -105,13 +123,49 @@ function computeChartScale(
   const plotW = VIEW_WIDTH - PAD_LEFT - PAD_RIGHT;
   const plotH = VIEW_HEIGHT - PAD_TOP - PAD_BOTTOM;
 
-  const xForIndex = (index: number) =>
-    points.length <= 1 ? PAD_LEFT + plotW / 2 : PAD_LEFT + (index / (points.length - 1)) * plotW;
+  let minTs = Number.POSITIVE_INFINITY;
+  let maxTs = Number.NEGATIVE_INFINITY;
+  for (const ts of timestamps) {
+    if (ts < minTs) minTs = ts;
+    if (ts > maxTs) maxTs = ts;
+  }
+  if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) {
+    minTs = 0;
+    maxTs = 0;
+  }
+
+  const timeSpanMs = maxTs - minTs;
+  const xForTimestamp = (tsMs: number) =>
+    timeSpanMs <= 0 ? PAD_LEFT + plotW / 2 : PAD_LEFT + ((tsMs - minTs) / timeSpanMs) * plotW;
   const yForValue = (value: number) =>
     PAD_TOP + (1 - (value - minY) / Math.max(1, maxY - minY)) * plotH;
 
   const yTicks = [0, 1, 2, 3, 4].map((i) => minY + ((maxY - minY) * i) / 4);
-  return { minY, maxY, xForIndex, yForValue, yTicks };
+  return { minY, maxY, minTs, maxTs, xForTimestamp, yForValue, yTicks };
+}
+
+function buildTimeTicks(scale: ChartScale): ReadonlyArray<TimeTick> {
+  const spanMs = scale.maxTs - scale.minTs;
+  if (spanMs <= 0) {
+    return [
+      {
+        tsMs: scale.minTs,
+        x: scale.xForTimestamp(scale.minTs),
+        label: formatAxisTick(scale.minTs, 0),
+      },
+    ];
+  }
+  const tickCount = 5;
+  const ticks: Array<TimeTick> = [];
+  for (let i = 0; i <= tickCount; i++) {
+    const tsMs = scale.minTs + (spanMs * i) / tickCount;
+    ticks.push({
+      tsMs,
+      x: scale.xForTimestamp(tsMs),
+      label: formatAxisTick(tsMs, spanMs),
+    });
+  }
+  return ticks;
 }
 
 function layoutDirectLabels(
@@ -168,11 +222,27 @@ function layoutDirectLabels(
   return placed;
 }
 
+function findNearestTimestampIndex(timestamps: ReadonlyArray<number>, targetMs: number): number {
+  let bestIdx = 0;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < timestamps.length; i++) {
+    const ts = timestamps[i];
+    if (ts === undefined) continue;
+    const dist = Math.abs(ts - targetMs);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
 function computeChartGeometry(
   points: ReadonlyArray<TimeseriesPoint>,
   baseline7dUsd: number | null,
 ): ComputedChartGeometry {
-  const scale = computeChartScale(points, baseline7dUsd);
+  const timestamps = points.map((pt) => Date.parse(pt.bucket_utc));
+  const scale = computeChartScale(points, timestamps, baseline7dUsd);
   const q25Coords: Array<Coord> = [];
   const q50Coords: Array<Coord> = [];
   const canaryCoords: Array<Coord> = [];
@@ -181,8 +251,9 @@ function computeChartGeometry(
 
   for (let i = 0; i < points.length; i++) {
     const pt = points[i];
-    if (pt === undefined) continue;
-    const x = scale.xForIndex(i);
+    const ts = timestamps[i];
+    if (pt === undefined || ts === undefined) continue;
+    const x = scale.xForTimestamp(ts);
     if (pt.community_q25_usd !== null) q25Coords.push({ x, y: scale.yForValue(pt.community_q25_usd) });
     if (pt.community_q50_usd !== null) q50Coords.push({ x, y: scale.yForValue(pt.community_q50_usd) });
     if (pt.canary_usd !== null) canaryCoords.push({ x, y: scale.yForValue(pt.canary_usd) });
@@ -192,22 +263,16 @@ function computeChartGeometry(
     }
   }
 
-  const step = Math.max(1, Math.floor(points.length / 6));
-  const xTicks: Array<{ readonly index: number; readonly label: string }> = [];
-  for (let i = 0; i < points.length; i += step) {
-    const pt = points[i];
-    if (pt !== undefined) xTicks.push({ index: i, label: formatDayTick(pt.bucket_utc) });
-  }
-
   return {
     scale,
+    timestamps,
     q25Path: q25Coords.length >= 2 ? buildPolylinePath(q25Coords) : "",
     q50Path: q50Coords.length >= 2 ? buildPolylinePath(q50Coords) : "",
     canaryPath: canaryCoords.length >= 2 ? buildPolylinePath(canaryCoords) : "",
     bandPath: buildBandPath(ciUpper, ciLower),
     canaryCoords,
     labels: layoutDirectLabels(points, scale),
-    xTicks,
+    xTicks: buildTimeTicks(scale),
   };
 }
 
@@ -241,12 +306,33 @@ function ActiveReadoutBar({ point }: { readonly point: TimeseriesPoint }) {
   );
 }
 
-export function ImpliedValueChart({ points, baseline7dUsd }: ImpliedValueChartProps) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+export function ImpliedValueChart({
+  points,
+  baseline7dUsd,
+  isLoading = false,
+  hasError = false,
+}: ImpliedValueChartProps) {
+  const [hoveredBucketUtc, setHoveredBucketUtc] = useState<string | null>(null);
   const geom = useMemo(
     () => (points.length > 0 ? computeChartGeometry(points, baseline7dUsd) : null),
     [points, baseline7dUsd],
   );
+
+  if (isLoading) {
+    return (
+      <div className="py-16 text-center text-sm" style={{ color: "var(--ink-secondary)" }}>
+        Loading implied value series...
+      </div>
+    );
+  }
+
+  if (hasError && geom === null) {
+    return (
+      <div className="py-16 text-center text-sm" style={{ color: "var(--ink-secondary)" }}>
+        Unable to load implied value series for this slice.
+      </div>
+    );
+  }
 
   if (geom === null) {
     return (
@@ -255,24 +341,36 @@ export function ImpliedValueChart({ points, baseline7dUsd }: ImpliedValueChartPr
       </div>
     );
   }
-  const activeIdx = hoverIdx ?? points.length - 1;
+
+  const matchedHoverIdx =
+    hoveredBucketUtc !== null ? points.findIndex((p) => p.bucket_utc === hoveredBucketUtc) : -1;
+  const isHovering = matchedHoverIdx >= 0;
+  const activeIdx = isHovering ? matchedHoverIdx : points.length - 1;
   const activePoint = points[activeIdx];
+  const activeTs = geom.timestamps[activeIdx];
 
   const handlePointerMove = (evt: React.PointerEvent<SVGSVGElement>) => {
     const rect = evt.currentTarget.getBoundingClientRect();
     const relX = ((evt.clientX - rect.left) / rect.width) * VIEW_WIDTH;
     const plotW = VIEW_WIDTH - PAD_LEFT - PAD_RIGHT;
     const norm = Math.min(1, Math.max(0, (relX - PAD_LEFT) / plotW));
-    setHoverIdx(Math.round(norm * Math.max(0, points.length - 1)));
+    const targetMs = geom.scale.minTs + norm * (geom.scale.maxTs - geom.scale.minTs);
+    const nearestIdx = findNearestTimestampIndex(geom.timestamps, targetMs);
+    const nearestPoint = points[nearestIdx];
+    if (nearestPoint !== undefined) {
+      setHoveredBucketUtc(nearestPoint.bucket_utc);
+    }
   };
 
   const handleKeyDown = (evt: React.KeyboardEvent<SVGSVGElement>) => {
     if (evt.key === "ArrowLeft") {
       evt.preventDefault();
-      setHoverIdx(Math.max(0, activeIdx - 1));
+      const prev = points[Math.max(0, activeIdx - 1)];
+      if (prev !== undefined) setHoveredBucketUtc(prev.bucket_utc);
     } else if (evt.key === "ArrowRight") {
       evt.preventDefault();
-      setHoverIdx(Math.min(points.length - 1, activeIdx + 1));
+      const next = points[Math.min(points.length - 1, activeIdx + 1)];
+      if (next !== undefined) setHoveredBucketUtc(next.bucket_utc);
     }
   };
 
@@ -287,7 +385,7 @@ export function ImpliedValueChart({ points, baseline7dUsd }: ImpliedValueChartPr
         aria-label="Standardized implied window value over time comparing Canary ground truth and community quantiles"
         tabIndex={0}
         onPointerMove={handlePointerMove}
-        onPointerLeave={() => setHoverIdx(null)}
+        onPointerLeave={() => setHoveredBucketUtc(null)}
         onKeyDown={handleKeyDown}
       >
         {geom.scale.yTicks.map((tick) => {
@@ -374,11 +472,11 @@ export function ImpliedValueChart({ points, baseline7dUsd }: ImpliedValueChartPr
           />
         ))}
 
-        {hoverIdx !== null && activePoint !== undefined && (
+        {isHovering && activePoint !== undefined && activeTs !== undefined && (
           <g>
             <line
-              x1={geom.scale.xForIndex(hoverIdx)}
-              x2={geom.scale.xForIndex(hoverIdx)}
+              x1={geom.scale.xForTimestamp(activeTs)}
+              x2={geom.scale.xForTimestamp(activeTs)}
               y1={PAD_TOP}
               y2={VIEW_HEIGHT - PAD_BOTTOM}
               stroke="var(--border-strong)"
@@ -386,7 +484,7 @@ export function ImpliedValueChart({ points, baseline7dUsd }: ImpliedValueChartPr
             />
             {activePoint.community_q25_usd !== null && (
               <circle
-                cx={geom.scale.xForIndex(hoverIdx)}
+                cx={geom.scale.xForTimestamp(activeTs)}
                 cy={geom.scale.yForValue(activePoint.community_q25_usd)}
                 r={4}
                 fill="var(--series-q25)"
@@ -394,7 +492,7 @@ export function ImpliedValueChart({ points, baseline7dUsd }: ImpliedValueChartPr
             )}
             {activePoint.canary_usd !== null && (
               <circle
-                cx={geom.scale.xForIndex(hoverIdx)}
+                cx={geom.scale.xForTimestamp(activeTs)}
                 cy={geom.scale.yForValue(activePoint.canary_usd)}
                 r={4.2}
                 fill="var(--series-canary)"
@@ -405,8 +503,8 @@ export function ImpliedValueChart({ points, baseline7dUsd }: ImpliedValueChartPr
 
         {geom.xTicks.map((tick) => (
           <text
-            key={tick.index}
-            x={geom.scale.xForIndex(tick.index)}
+            key={tick.tsMs}
+            x={tick.x}
             y={VIEW_HEIGHT - 10}
             textAnchor="middle"
             fontSize={11}

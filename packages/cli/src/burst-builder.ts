@@ -26,6 +26,12 @@ export interface BuiltBurstEntry {
   readonly payload: TelemetryPayload;
 }
 
+export interface BurstCarryoverResult {
+  readonly bursts: ReadonlyArray<BuiltBurstEntry>;
+  readonly nextAnchors: ReadonlyArray<QuotaSnapshotEvent>;
+  readonly remainingTurns: ReadonlyArray<TokenTurnEvent>;
+}
+
 interface DominantMetadata {
   readonly model: string;
   readonly reasoningEffort: ReasoningEffort;
@@ -41,8 +47,15 @@ export interface AggregatedTurnTotals {
   readonly turnCount: number;
 }
 
+interface WindowTurnAccumulation {
+  readonly nextIndex: number;
+  readonly totals: AggregatedTurnTotals;
+  readonly meta: DominantMetadata;
+}
+
 const DEFAULT_MIN_DELTA_5H = 5.0;
 const DEFAULT_MIN_DELTA_7D = 2.0;
+const MAX_PENDING_TURN_AGE_MS = 48 * 60 * 60 * 1000;
 
 export function sumTurns(turns: ReadonlyArray<TokenTurnEvent>): AggregatedTurnTotals {
   let inputTokens = 0;
@@ -61,12 +74,6 @@ export function sumTurns(turns: ReadonlyArray<TokenTurnEvent>): AggregatedTurnTo
     turnCount += t.turns;
   }
   return { inputTokens, cachedTokens, cacheWriteTokens, outputTokens, reasoningTokens, turnCount };
-}
-
-interface WindowTurnAccumulation {
-  readonly nextIndex: number;
-  readonly totals: AggregatedTurnTotals;
-  readonly meta: DominantMetadata;
 }
 
 function accumulateWindowTurns(
@@ -159,16 +166,22 @@ function buildSinglePayload(params: {
     : base;
 }
 
+interface WindowBuildResult {
+  readonly emitted: ReadonlyArray<BuiltBurstEntry>;
+  readonly anchor: QuotaSnapshotEvent | null;
+}
+
 function buildBurstsForWindow(
   options: BurstBuildOptions,
   windowType: WindowType,
   snapshots: Array<QuotaSnapshotEvent>,
   sortedTurns: ReadonlyArray<TokenTurnEvent>,
   seenKeys: Set<string>,
-): ReadonlyArray<BuiltBurstEntry> {
+): WindowBuildResult {
   snapshots.sort((a, b) => a.timestamp_ms - b.timestamp_ms);
   const first = snapshots[0];
-  if (snapshots.length < 2 || first === undefined) return [];
+  if (first === undefined) return { emitted: [], anchor: null };
+  if (snapshots.length < 2) return { emitted: [], anchor: first };
 
   const minDelta =
     windowType === "5h"
@@ -233,14 +246,15 @@ function buildBurstsForWindow(
     anchor = current;
   }
 
-  return emitted;
+  return { emitted, anchor };
 }
 
 /**
- * Segment contiguous settled quota intervals and aggregate concurrent local sessions
- * across the same provider into strict numbers-only TelemetryPayload bursts.
+ * Segment contiguous settled quota intervals and return both emitted bursts and
+ * unresolved carryover state (latest anchor per window + unconsumed turns) so
+ * incremental 15-minute wakeups never drop multi-wakeup intervals or tokens.
  */
-export function buildSettledBursts(options: BurstBuildOptions): ReadonlyArray<BuiltBurstEntry> {
+export function buildSettledBurstsWithCarryover(options: BurstBuildOptions): BurstCarryoverResult {
   const sortedTurns = [...options.turns].sort((a, b) => a.timestamp_ms - b.timestamp_ms);
   const byWindow = new Map<WindowType, Array<QuotaSnapshotEvent>>();
 
@@ -251,12 +265,31 @@ export function buildSettledBursts(options: BurstBuildOptions): ReadonlyArray<Bu
   }
 
   const emitted: Array<BuiltBurstEntry> = [];
+  const nextAnchors: Array<QuotaSnapshotEvent> = [];
   const seenKeys = new Set<string>(options.emittedKeys ?? []);
 
   for (const [windowType, snapshots] of byWindow.entries()) {
-    for (const entry of buildBurstsForWindow(options, windowType, snapshots, sortedTurns, seenKeys)) {
-      emitted.push(entry);
-    }
+    const res = buildBurstsForWindow(options, windowType, snapshots, sortedTurns, seenKeys);
+    for (const entry of res.emitted) emitted.push(entry);
+    if (res.anchor !== null) nextAnchors.push(res.anchor);
   }
-  return emitted;
+
+  // Retain unconsumed turns newer than the oldest unresolved window anchor (bounded to 48h).
+  const latestEventMs = Math.max(
+    nextAnchors.reduce((acc, a) => Math.max(acc, a.timestamp_ms), 0),
+    sortedTurns[sortedTurns.length - 1]?.timestamp_ms ?? 0,
+  );
+  const retentionFloor = latestEventMs > 0 ? latestEventMs - MAX_PENDING_TURN_AGE_MS : 0;
+  const oldestAnchorMs =
+    nextAnchors.length > 0
+      ? nextAnchors.reduce((acc, a) => Math.min(acc, a.timestamp_ms), Number.POSITIVE_INFINITY)
+      : retentionFloor;
+  const keepAfterMs = Math.max(retentionFloor, oldestAnchorMs);
+  const remainingTurns = sortedTurns.filter((t) => t.timestamp_ms > keepAfterMs);
+
+  return { bursts: emitted, nextAnchors, remainingTurns };
+}
+
+export function buildSettledBursts(options: BurstBuildOptions): ReadonlyArray<BuiltBurstEntry> {
+  return buildSettledBurstsWithCarryover(options).bursts;
 }

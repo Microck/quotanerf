@@ -1,6 +1,5 @@
 import { Effect, Option, Schema } from "effect";
 import {
-  BetaWeights,
   buildPeakOffPeakHeatmap,
   buildVerbosityTrends,
   CANARY_MIN_RUNS_FOR_CONFIRMATION,
@@ -541,7 +540,6 @@ export const runNightlySnapshotExport = Effect.fn("Aggregator.runNightlySnapshot
 const SummaryJsonCodec = Schema.fromJsonString(DashboardSummaryResponse);
 const TimeseriesJsonCodec = Schema.fromJsonString(TimeseriesResponse);
 const HeatmapJsonCodec = Schema.fromJsonString(HeatmapResponse);
-const BetaJsonCodec = Schema.fromJsonString(BetaWeights);
 
 export const getDashboardSummary = Effect.fn("Aggregator.getDashboardSummary")(function* () {
   const cache = yield* CacheStore;
@@ -556,6 +554,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   readonly planTier: PlanTier;
   readonly windowType: WindowType;
   readonly range: TimeRange;
+  readonly nowIso?: string;
 }) {
   const cache = yield* CacheStore;
   const key = cacheKeyTimeseries(params.provider, params.planTier, params.windowType, params.range);
@@ -563,7 +562,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   if (cached !== null) return cached;
 
   const store = yield* BurstStore;
-  const nowIso = formatUtcIso();
+  const nowIso = params.nowIso ?? formatUtcIso();
   const since = shiftIsoHours(nowIso, -rangeDays(params.range) * 24);
   const [rows, bursts] = yield* Effect.all(
     [
@@ -583,17 +582,24 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
     { concurrency: 2 },
   );
 
-  const lastRow = rows[rows.length - 1];
-  const parsedLastBeta =
-    lastRow?.beta_q25_json !== null && lastRow?.beta_q25_json !== undefined
-      ? Schema.decodeUnknownOption(BetaJsonCodec)(lastRow.beta_q25_json)
-      : Option.none();
-  const communityBursts = bursts.filter((b) => !b.is_canary && b.status === "accepted");
-  const fit25 =
-    communityBursts.length > 0
-      ? fitWeightedQuantileRegression(communityBursts, params.provider, 0.25)
-      : null;
-  const baseBeta = fit25 !== null && fit25.impliedWindowUsd > 0 ? fit25.weights : null;
+  // Match the hourly job's exact 7d baseline and 6h current window regardless of display range (7d/30d/90d).
+  const since7d = shiftIsoHours(nowIso, -7 * 24);
+  const since6h = shiftIsoHours(nowIso, -6);
+  const comm7d = filterMadOutliers(
+    bursts.filter((b) => b.bucket_utc >= since7d && !b.is_canary && b.status === "accepted"),
+    params.provider,
+  ).accepted;
+  const comm6h = filterMadOutliers(
+    bursts.filter((b) => b.bucket_utc >= since6h && !b.is_canary && b.status === "accepted"),
+    params.provider,
+  ).accepted;
+
+  const baseFit =
+    comm7d.length > 0 ? fitWeightedQuantileRegression(comm7d, params.provider, 0.25) : null;
+  const baseBeta = baseFit !== null && baseFit.impliedWindowUsd > 0 ? baseFit.weights : null;
+  const curFit =
+    comm6h.length >= 2 ? fitWeightedQuantileRegression(comm6h, params.provider, 0.25) : null;
+  const curBeta = curFit !== null && curFit.impliedWindowUsd > 0 ? curFit.weights : baseBeta;
 
   const response: TimeseriesResponse = {
     provider: params.provider,
@@ -603,7 +609,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
     generated_at: nowIso,
     pricing_version: PRICING_VERSION,
     points: rows.map(toTimeseriesPoint),
-    beta_current: Option.isSome(parsedLastBeta) ? parsedLastBeta.value : baseBeta,
+    beta_current: curBeta,
     beta_baseline_7d: baseBeta,
     verbosity: [...buildVerbosityTrends(bursts)],
   };

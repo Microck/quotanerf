@@ -8,6 +8,8 @@ import {
   GitHubDevicePollResponse,
   GitHubDeviceStartResponse,
   IngestResponse,
+  MAX_INGEST_BATCH_SIZE,
+  type IngestBurstOutcome,
   type TelemetryPayload,
 } from "@quotanerf/shared";
 import { assertPathNotCredential } from "./paths.ts";
@@ -171,14 +173,16 @@ export function pollGitHubDeviceFlow(
 }
 
 /**
- * Re-validate every payload against the strict numbers-and-enums allowlist before
- * transmitting a single byte, then record the exact outbound JSON to sent-log.jsonl.
+ * Re-validate every payload against the strict numbers-and-enums allowlist, chunk
+ * into protocol-sized batches (<= MAX_INGEST_BATCH_SIZE = 32), audit each delivered
+ * chunk to sent-log.jsonl, and invoke onChunkUploaded after each confirmed delivery.
  */
 export function uploadBursts(params: {
   readonly apiBaseUrl: string;
   readonly contributorToken: string;
   readonly payloads: ReadonlyArray<TelemetryPayload>;
   readonly sentLogFile: string;
+  readonly onChunkUploaded?: (startIndex: number, count: number) => Promise<void>;
 }): Effect.Effect<IngestResponse, ApiClientError> {
   return Effect.gen(function* () {
     const validated: Array<TelemetryPayload> = [];
@@ -190,25 +194,57 @@ export function uploadBursts(params: {
     }
 
     const url = `${normalizeBaseUrl(params.apiBaseUrl)}/api/v1/ingest`;
-    const { status, data } = yield* postJsonDecoded({
-      url,
-      bodyJson: JSON.stringify({ bursts: validated }),
-      headers: { authorization: `Bearer ${params.contributorToken}` },
-      codec: IngestResponseJson,
-      postOp: "ingest.post",
-      readOp: "ingest.read",
-      decodeOp: "ingest.decode",
-    });
+    let totalAccepted = 0;
+    let totalDiagnostics = 0;
+    let totalExcluded = 0;
+    const allOutcomes: Array<IngestBurstOutcome> = [];
 
-    yield* appendSentLog({
-      sentLogFile: params.sentLogFile,
-      endpoint: url,
-      status,
-      payloads: validated,
-      operation: "ingest.auditLog",
-    });
+    for (let offset = 0; offset < validated.length; offset += MAX_INGEST_BATCH_SIZE) {
+      const chunk = validated.slice(offset, offset + MAX_INGEST_BATCH_SIZE);
+      const { status, data } = yield* postJsonDecoded({
+        url,
+        bodyJson: JSON.stringify({ bursts: chunk }),
+        headers: { authorization: `Bearer ${params.contributorToken}` },
+        codec: IngestResponseJson,
+        postOp: "ingest.post",
+        readOp: "ingest.read",
+        decodeOp: "ingest.decode",
+      });
 
-    return data;
+      yield* appendSentLog({
+        sentLogFile: params.sentLogFile,
+        endpoint: url,
+        status,
+        payloads: chunk,
+        operation: "ingest.auditLog",
+      });
+
+      if (params.onChunkUploaded !== undefined) {
+        const ackFn = params.onChunkUploaded;
+        yield* Effect.tryPromise({
+          try: () => ackFn(offset, chunk.length),
+          catch: (cause) =>
+            new ApiClientError({
+              operation: "ingest.acknowledge",
+              message: cause instanceof Error ? cause.message : String(cause),
+            }),
+        });
+      }
+
+      totalAccepted += data.accepted;
+      totalDiagnostics += data.diagnostics;
+      totalExcluded += data.excluded;
+      for (const outcome of data.outcomes) {
+        allOutcomes.push({ ...outcome, index: offset + outcome.index });
+      }
+    }
+
+    return {
+      accepted: totalAccepted,
+      diagnostics: totalDiagnostics,
+      excluded: totalExcluded,
+      outcomes: allOutcomes,
+    };
   });
 }
 

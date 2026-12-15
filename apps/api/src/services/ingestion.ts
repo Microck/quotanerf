@@ -4,6 +4,7 @@ import {
   classifyIncomingBurst,
   decodeStrictBatchJson,
   decodeStrictCanaryJson,
+  floorToUtcHourIso,
   formatUtcIso,
   isPlanTierForProvider,
   sha256Hex,
@@ -16,6 +17,8 @@ import {
 import { ApiSecrets, AuthError, BurstStore } from "./storage.ts";
 
 const CANARY_MAX_SKEW_MS = 10 * 60 * 1000;
+const SYBIL_CAP_REASON =
+  "Sybil cap: at most 1 accepted vote per contributor per (provider, plan_tier, window_type, hour)";
 
 function makeBurstId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID()}`;
@@ -27,6 +30,8 @@ function toStoredBurst(
   isCanary: boolean,
   status: StoredBurst["status"],
   receivedAt: string,
+  canonicalBucketUtc: string,
+  canonicalResetsBucket: string,
   payload: TelemetryPayload,
 ): StoredBurst {
   return {
@@ -42,8 +47,8 @@ function toStoredBurst(
     reasoning_effort: payload.reasoning_effort,
     cli_version: payload.cli_version,
     window_type: payload.window_type,
-    window_resets_at_bucket: payload.window_resets_at_bucket,
-    bucket_utc: payload.bucket_utc,
+    window_resets_at_bucket: canonicalResetsBucket,
+    bucket_utc: canonicalBucketUtc,
     start_ts: payload.start_ts,
     end_ts: payload.end_ts,
     machine_id: payload.machine_id,
@@ -59,7 +64,8 @@ function toStoredBurst(
 
 /**
  * Ingest a community telemetry batch with strict allowlist validation,
- * Sybil 1-vote-per-hour-per-slice enforcement, and Layer-3 physics/overlap checks.
+ * server-derived canonical UTC hour bucketing, atomic Sybil 1-vote/hour/slice
+ * enforcement, and Layer-3 physics/overlap checks.
  */
 export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(function* (
   rawBearerToken: string | null,
@@ -84,10 +90,7 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
   const receivedAt = formatUtcIso();
   const lookbackIso = formatUtcIso(new Date(Date.now() - 48 * 60 * 60 * 1000));
 
-  // Batch-local caches eliminate repeated D1 lookups across bursts in the same upload.
   const intervalsCache = new Map<string, Array<ExistingBurstInterval>>();
-  const hourVoteCache = new Map<string, boolean>();
-
   let accepted = 0;
   let diagnostics = 0;
   let excluded = 0;
@@ -107,6 +110,13 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
       continue;
     }
 
+    const endMs = Date.parse(payload.end_ts);
+    const resetsMs = Date.parse(payload.window_resets_at_bucket);
+    const canonicalBucketUtc = Number.isNaN(endMs) ? payload.bucket_utc : floorToUtcHourIso(new Date(endMs));
+    const canonicalResetsBucket = Number.isNaN(resetsMs)
+      ? payload.window_resets_at_bucket
+      : floorToUtcHourIso(new Date(resetsMs));
+
     const intervalKey = `${payload.provider}:${payload.window_type}`;
     let recentIntervals = intervalsCache.get(intervalKey);
     if (recentIntervals === undefined) {
@@ -125,54 +135,38 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
     let finalStatus = classified.status;
     let finalReason = classified.reason;
 
-    const voteKey = `${payload.provider}:${payload.plan_tier}:${payload.window_type}:${payload.bucket_utc}`;
-    if (finalStatus === "accepted") {
-      let alreadyVoted = hourVoteCache.get(voteKey);
-      if (alreadyVoted === undefined) {
-        alreadyVoted = yield* store.hasAcceptedVoteInHour({
-          contributorHash: contributor.contributor_hash,
-          provider: payload.provider,
-          planTier: payload.plan_tier,
-          windowType: payload.window_type,
-          bucketUtc: payload.bucket_utc,
-        });
-        hourVoteCache.set(voteKey, alreadyVoted);
-      }
-      if (alreadyVoted) {
-        finalStatus = "outlier_excluded";
-        finalReason =
-          "Sybil cap: at most 1 accepted vote per contributor per (provider, plan_tier, window_type, hour)";
-      }
-    }
-
     const stored = toStoredBurst(
       makeBurstId("b"),
       contributor.contributor_hash,
       false,
       finalStatus,
       receivedAt,
+      canonicalBucketUtc,
+      canonicalResetsBucket,
       payload,
     );
-    yield* store.insertBurst(stored);
+
+    // SQL partial unique index atomically enforces at most 1 accepted community vote per hour/slice.
+    const insertOutcome = yield* store.insertBurst(stored);
+    if (insertOutcome === "hourly_vote_conflict") {
+      finalStatus = "outlier_excluded";
+      finalReason = SYBIL_CAP_REASON;
+    }
 
     if (payload.end_ts >= lookbackIso) {
       recentIntervals.push({
         machine_id: payload.machine_id,
-        window_resets_at_bucket: payload.window_resets_at_bucket,
+        window_resets_at_bucket: canonicalResetsBucket,
         start_ts: payload.start_ts,
         end_ts: payload.end_ts,
         delta_pct: payload.delta_pct,
         status: finalStatus,
       });
     }
-    if (finalStatus === "accepted") {
-      hourVoteCache.set(voteKey, true);
-      accepted += 1;
-    } else if (finalStatus === "web_bleed_diagnostic") {
-      diagnostics += 1;
-    } else {
-      excluded += 1;
-    }
+
+    if (finalStatus === "accepted") accepted += 1;
+    else if (finalStatus === "web_bleed_diagnostic") diagnostics += 1;
+    else excluded += 1;
 
     outcomes.push(
       finalReason !== undefined
@@ -186,6 +180,8 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
 
 /**
  * Ingest an HMAC-SHA256 signed Canary benchmark submission (Layer-1 ground truth).
+ * Enforces canonical payload serialization and atomic nonce deduplication so retries
+ * never create duplicate canary runs toward the >=2 run nerf quorum.
  */
 export const ingestCanarySubmission = Effect.fn("Ingestion.ingestCanarySubmission")(function* (
   rawBodyText: string,
@@ -211,7 +207,7 @@ export const ingestCanarySubmission = Effect.fn("Ingestion.ingestCanarySubmissio
     submission.nonce,
     submission.prompt_id,
     submission.cache_state,
-    JSON.stringify(submission.payload),
+    submission.payload,
   );
   const valid = yield* Effect.promise(() =>
     verifyCanarySignature(secrets.canarySigningSecret, message, submission.signature),
@@ -224,17 +220,36 @@ export const ingestCanarySubmission = Effect.fn("Ingestion.ingestCanarySubmissio
 
   const receivedAt = formatUtcIso(new Date(currentMs));
   const canaryHash = yield* Effect.promise(() => sha256Hex(`canary:${submission.payload.machine_id}`));
-  const classified = classifyIncomingBurst(submission.payload, [], { isCanary: true });
+  const endMs = Date.parse(submission.payload.end_ts);
+  const resetsMs = Date.parse(submission.payload.window_resets_at_bucket);
+  const canonicalBucketUtc = Number.isNaN(endMs)
+    ? submission.payload.bucket_utc
+    : floorToUtcHourIso(new Date(endMs));
+  const canonicalResetsBucket = Number.isNaN(resetsMs)
+    ? submission.payload.window_resets_at_bucket
+    : floorToUtcHourIso(new Date(resetsMs));
 
+  const classified = classifyIncomingBurst(submission.payload, [], { isCanary: true });
   const stored = toStoredBurst(
     makeBurstId("c"),
     canaryHash,
     true,
     classified.status,
     receivedAt,
+    canonicalBucketUtc,
+    canonicalResetsBucket,
     submission.payload,
   );
-  yield* store.insertBurst(stored);
+
+  const insertOutcome = yield* store.insertBurst(stored, { canaryNonce: submission.nonce });
+  if (insertOutcome === "canary_nonce_conflict") {
+    return yield* Effect.fail(
+      new AuthError({
+        code: "forbidden",
+        message: "Canary nonce has already been consumed.",
+      }),
+    );
+  }
 
   return {
     accepted: classified.status === "accepted" ? 1 : 0,

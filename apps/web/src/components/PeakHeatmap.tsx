@@ -3,6 +3,7 @@ import type { HeatmapCell, HeatmapResponse } from "@quotanerf/shared";
 
 interface PeakHeatmapProps {
   readonly heatmap: HeatmapResponse | null;
+  readonly hasError?: boolean;
 }
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
@@ -24,7 +25,7 @@ function cellFillForRatio(value: number | null, medianUsd: number | null): strin
   return "color-mix(in oklch, var(--heat-high) 82%, var(--bg-surface))";
 }
 
-export function PeakHeatmap({ heatmap }: PeakHeatmapProps) {
+export function PeakHeatmap({ heatmap, hasError = false }: PeakHeatmapProps) {
   const [selected, setSelected] = useState<HeatmapCell | null>(null);
 
   const renderedCells = useMemo(() => {
@@ -40,7 +41,7 @@ export function PeakHeatmap({ heatmap }: PeakHeatmapProps) {
   if (heatmap === null) {
     return (
       <div className="py-10 text-sm" style={{ color: "var(--ink-secondary)" }}>
-        Loading UTC hour matrix...
+        {hasError ? "Unable to load UTC hour matrix for this slice." : "Loading UTC hour matrix..."}
       </div>
     );
   }

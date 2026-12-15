@@ -12,6 +12,13 @@ const PAD_R = 128;
 const PAD_T = 16;
 const PAD_B = 28;
 
+function formatUtcMonthDay(tsMs: number): string {
+  const dt = new Date(tsMs);
+  const month = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(dt.getUTCDate()).padStart(2, "0");
+  return `${month}-${day}`;
+}
+
 export function VerbosityChart({ verbosity }: VerbosityChartProps) {
   const computed = useMemo(() => {
     if (verbosity.length === 0) return null;
@@ -37,36 +44,56 @@ export function VerbosityChart({ verbosity }: VerbosityChartProps) {
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([day, agg]) => ({
         day,
+        tsMs: Date.parse(`${day}T00:00:00Z`),
         output: Math.round(agg.outSum / Math.max(1, agg.count)),
         reasoning: Math.round(agg.reasonSum / Math.max(1, agg.count)),
       }));
 
     let maxVal = 100;
+    let minTs = Number.POSITIVE_INFINITY;
+    let maxTs = Number.NEGATIVE_INFINITY;
     for (const d of days) {
       if (d.output > maxVal) maxVal = d.output;
       if (d.reasoning > maxVal) maxVal = d.reasoning;
+      if (d.tsMs < minTs) minTs = d.tsMs;
+      if (d.tsMs > maxTs) maxTs = d.tsMs;
     }
 
     const plotW = WIDTH - PAD_L - PAD_R;
     const plotH = HEIGHT - PAD_T - PAD_B;
-    const xFor = (i: number) =>
-      days.length <= 1 ? PAD_L + plotW / 2 : PAD_L + (i / (days.length - 1)) * plotW;
+    const spanMs = maxTs - minTs;
+    const xForTs = (tsMs: number) =>
+      spanMs <= 0 ? PAD_L + plotW / 2 : PAD_L + ((tsMs - minTs) / spanMs) * plotW;
     const yFor = (v: number) => PAD_T + (1 - v / (maxVal * 1.15)) * plotH;
 
     const outPath = days
-      .map((d, i) => `${i === 0 ? "M" : "L"}${xFor(i).toFixed(1)},${yFor(d.output).toFixed(1)}`)
+      .map((d, i) => `${i === 0 ? "M" : "L"}${xForTs(d.tsMs).toFixed(1)},${yFor(d.output).toFixed(1)}`)
       .join(" ");
     const reasonPath = days
-      .map((d, i) => `${i === 0 ? "M" : "L"}${xFor(i).toFixed(1)},${yFor(d.reasoning).toFixed(1)}`)
+      .map((d, i) => `${i === 0 ? "M" : "L"}${xForTs(d.tsMs).toFixed(1)},${yFor(d.reasoning).toFixed(1)}`)
       .join(" ");
+
+    const xTicks: Array<{ readonly key: string; readonly x: number; readonly label: string }> = [];
+    if (spanMs <= 0 || days.length <= 7) {
+      for (const d of days) {
+        xTicks.push({ key: d.day, x: xForTs(d.tsMs), label: d.day.slice(5) });
+      }
+    } else {
+      const tickCount = 5;
+      for (let i = 0; i <= tickCount; i++) {
+        const tsMs = minTs + (spanMs * i) / tickCount;
+        xTicks.push({ key: String(tsMs), x: xForTs(tsMs), label: formatUtcMonthDay(tsMs) });
+      }
+    }
 
     return {
       days,
       maxVal,
-      xFor,
+      xForTs,
       yFor,
       outPath,
       reasonPath,
+      xTicks,
       latest: days[days.length - 1],
       recentRows: [...verbosity].reverse().slice(0, 6),
     };
@@ -76,7 +103,7 @@ export function VerbosityChart({ verbosity }: VerbosityChartProps) {
     return null;
   }
 
-  const { days, maxVal, xFor, yFor, outPath, reasonPath, latest, recentRows } = computed;
+  const { days, maxVal, xForTs, yFor, outPath, reasonPath, xTicks, latest, recentRows } = computed;
 
   return (
     <>
@@ -115,7 +142,7 @@ export function VerbosityChart({ verbosity }: VerbosityChartProps) {
           );
         })}
 
-        {days.length >= 2 && (
+        {days.length >= 2 ? (
           <>
             <path d={outPath} fill="none" stroke="var(--series-q25)" strokeWidth={1.9} />
             <path
@@ -126,19 +153,26 @@ export function VerbosityChart({ verbosity }: VerbosityChartProps) {
               strokeDasharray="4 3"
             />
           </>
+        ) : (
+          latest !== undefined && (
+            <>
+              <circle cx={xForTs(latest.tsMs)} cy={yFor(latest.output)} r={3.2} fill="var(--series-q25)" />
+              <circle cx={xForTs(latest.tsMs)} cy={yFor(latest.reasoning)} r={3.2} fill="var(--series-canary)" />
+            </>
+          )
         )}
 
-        {days.map((d, i) => (
+        {xTicks.map((tick) => (
           <text
-            key={d.day}
-            x={xFor(i)}
+            key={tick.key}
+            x={tick.x}
             y={HEIGHT - 8}
             textAnchor="middle"
             fontSize={10}
             fontFamily="var(--font-mono)"
             fill="var(--ink-muted)"
           >
-            {d.day.slice(5)}
+            {tick.label}
           </text>
         ))}
 

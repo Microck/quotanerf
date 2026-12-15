@@ -1,14 +1,17 @@
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
-import { verifyCanarySignature, canonicalCanaryMessage } from "@quotanerf/shared";
+import { Option, Schema } from "effect";
+import { TelemetryBatchRequest, verifyCanarySignature, canonicalCanaryMessage } from "@quotanerf/shared";
 import {
   assertPathNotCredential,
   buildSchedulerArtifacts,
   buildSettledBursts,
   installClaudeStatusLineHook,
   parseAgyUsageOutput,
+  readState,
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
   resolveCliPaths,
@@ -17,10 +20,14 @@ import {
   scanAntigravityLogs,
   scanClaudeLogs,
   scanCodexLogs,
+  scanLocalProviders,
+  writeConfig,
+  writeContributorToken,
   type CliIo,
 } from "../src/index.ts";
 
 const tempDirs: Array<string> = [];
+const activeServers: Array<Server> = [];
 
 async function makeTempWorkspace(): Promise<string> {
   const dir = await mkdtemp(path.join(tmpdir(), "quotanerf-cli-test-"));
@@ -29,6 +36,10 @@ async function makeTempWorkspace(): Promise<string> {
 }
 
 afterEach(async () => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop();
+    if (srv !== undefined) await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir !== undefined) await rm(dir, { recursive: true, force: true });
@@ -393,9 +404,18 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     expect(await readFile(paths.claudeQuotaFile, "utf8")).toContain('"used_percent":14.5');
 
     // Verify cross-platform zero-idle scheduler artifacts
-    expect(buildSchedulerArtifacts("darwin", paths).files[0]?.content).toContain("<integer>900</integer>");
-    expect(buildSchedulerArtifacts("linux", paths).files[1]?.content).toContain("OnUnitActiveSec=15min");
-    expect(buildSchedulerArtifacts("win32", paths).enableCommand).toContain("schtasks");
+    const darwinSched = buildSchedulerArtifacts("darwin", paths);
+    expect(darwinSched.files[0]?.content).toContain("<integer>900</integer>");
+    expect(darwinSched.files[0]?.content).toContain(process.execPath);
+    expect(darwinSched.files[0]?.content).toContain("<key>PATH</key>");
+    const linuxSched = buildSchedulerArtifacts("linux", paths);
+    expect(linuxSched.files[0]?.content).toContain(process.execPath);
+    expect(linuxSched.files[0]?.content).toContain('Environment="PATH=');
+    expect(linuxSched.files[1]?.content).toContain("OnUnitActiveSec=15min");
+    const winSched = buildSchedulerArtifacts("win32", paths);
+    expect(winSched.enableCommand).toContain("schtasks");
+    expect(winSched.files[0]?.content).toContain(process.execPath);
+    expect(winSched.files[0]?.content).toContain('set "PATH=');
 
     // Verify signed Canary benchmark runner with injectable executor
     const canaryRes = await runCanaryBenchmark({
@@ -440,7 +460,7 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
       canaryRes.submission.nonce,
       canaryRes.submission.prompt_id,
       canaryRes.submission.cache_state,
-      JSON.stringify(canaryRes.submission.payload),
+      canaryRes.submission.payload,
     );
     expect(
       await verifyCanarySignature("super-secret-canary-key", verifyMsg, canaryRes.submission.signature),
@@ -449,5 +469,231 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
     const uninstallBuf = createBufferedIo();
     await runCli(["uninstall", "--force", "--no-input"], { paths, io: uninstallBuf.io });
     expect(uninstallBuf.out.join("\n")).toContain("uninstalled cleanly");
+  });
+
+  it("blocks symlinked credential paths, tracks Codex total_token_usage watermarks, and carries unfinished intervals across incremental syncs with retryable chunked uploads", async () => {
+    const root = await makeTempWorkspace();
+    const paths = resolveCliPaths({ homeDir: root });
+
+    // 1. Symlink to a credential filename must be rejected even under a benign alias
+    const credTarget = path.join(root, ".credentials.json");
+    await writeFile(credTarget, "{}", "utf8");
+    const benignLink = path.join(root, "session-alias.jsonl");
+    await symlink(credTarget, benignLink);
+    expect(() => assertPathNotCredential(benignLink)).toThrow(/Privacy violation/);
+
+    // 2. Codex mixed last_token_usage + total_token_usage must not double-count on fallback
+    const codexDir = path.join(paths.codexSessionsDir, "2026", "12", "15");
+    await mkdir(codexDir, { recursive: true });
+    const mixedRollout = path.join(codexDir, "rollout-mixed.jsonl");
+    await writeFile(
+      mixedRollout,
+      [
+        JSON.stringify({
+          timestamp: "2026-12-15T14:00:00Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: 100_000, cached_input_tokens: 60_000, output_tokens: 4_000, reasoning_output_tokens: 1_000 },
+              total_token_usage: { input_tokens: 100_000, cached_input_tokens: 60_000, output_tokens: 4_000, reasoning_output_tokens: 1_000 },
+            },
+            rate_limits: { plan_type: "pro", primary: { used_percent: 10.0, window_minutes: 300, resets_at: 1797361200 } },
+          },
+        }),
+        // Duplicate unchanged total_token_usage (no last_token_usage) should emit 0 turns
+        JSON.stringify({
+          timestamp: "2026-12-15T14:02:00Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: { input_tokens: 100_000, cached_input_tokens: 60_000, output_tokens: 4_000, reasoning_output_tokens: 1_000 },
+            },
+            rate_limits: { plan_type: "pro", primary: { used_percent: 12.0, window_minutes: 300, resets_at: 1797361200 } },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // Wakeup 1: delta is only +2% (<5% threshold) -> must keep anchor at 10% and turn in carryover state
+    const firstWake = await scanLocalProviders({ paths, providers: ["codex"] });
+    expect(firstWake.scans[0]?.turns).toHaveLength(1);
+    expect(firstWake.bursts).toHaveLength(0);
+    expect(firstWake.state.pending_anchors.some((a) => a.provider === "codex" && a.used_percent === 10)).toBe(true);
+
+    // Wakeup 2: append total_token_usage-only line bringing cumulative input to 150k and quota to 16% (+6% from anchor 10%)
+    await appendFile(
+      mixedRollout,
+      JSON.stringify({
+        timestamp: "2026-12-15T14:06:00Z",
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: {
+            total_token_usage: { input_tokens: 150_000, cached_input_tokens: 90_000, output_tokens: 7_000, reasoning_output_tokens: 2_000 },
+          },
+          rate_limits: { plan_type: "pro", primary: { used_percent: 16.0, window_minutes: 300, resets_at: 1797361200 } },
+        },
+      }) + "\n",
+      "utf8",
+    );
+
+    const secondWake = await scanLocalProviders({ paths, providers: ["codex"] });
+    expect(secondWake.scans[0]?.turns).toHaveLength(1);
+    // Delta from 100k -> 150k total (60k -> 90k cached) = 20k uncached input, 30k cached
+    expect(secondWake.scans[0]?.turns[0]?.input_tokens).toBe(20_000);
+    expect(secondWake.scans[0]?.turns[0]?.cached_tokens).toBe(30_000);
+    expect(secondWake.bursts).toHaveLength(1);
+    expect(secondWake.bursts[0]?.payload.delta_pct).toBe(6);
+    expect(secondWake.state.pending_uploads).toHaveLength(1);
+
+    // 3. Durable pending_uploads retry on HTTP 500 + chunking >32 bursts on HTTP 200
+    let failIngest = true;
+    const receivedBatchSizes: Array<number> = [];
+    const srv = createServer(async (req, res) => {
+      const chunks: Array<Buffer> = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)));
+      if (failIngest) {
+        res.statusCode = 500;
+        res.end("temporary outage");
+        return;
+      }
+      const decoded = Schema.decodeUnknownSync(Schema.fromJsonString(TelemetryBatchRequest))(
+        Buffer.concat(chunks).toString("utf8"),
+      );
+      receivedBatchSizes.push(decoded.bursts.length);
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          accepted: decoded.bursts.length,
+          diagnostics: 0,
+          excluded: 0,
+          outcomes: decoded.bursts.map((_burst, index) => ({ index, status: "accepted" })),
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    activeServers.push(srv);
+    const parsedAddr = Schema.decodeUnknownOption(Schema.Struct({ port: Schema.Int }))(srv.address());
+    const port = Option.isSome(parsedAddr) ? parsedAddr.value.port : 0;
+
+    await writeConfig(paths, {
+      ...secondWake.config,
+      sharing_enabled: true,
+      api_base_url: "http://127.0.0.1:" + String(port),
+    });
+    await writeContributorToken(paths, "qn_test_retry_token");
+
+    // Failed sync must keep pending_uploads intact
+    await expect(
+      runCli(["sync", "--no-poll-agy"], { paths, io: createBufferedIo().io }),
+    ).rejects.toThrow();
+    expect((await readState(paths)).pending_uploads).toHaveLength(1);
+
+    // Add 39 more bursts (total 40 > MAX_INGEST_BATCH_SIZE 32) and verify 2 chunked batches (32 + 8)
+    let usedPct = 16;
+    let resetEpoch = 1797361200;
+    for (let i = 0; i < 39; i++) {
+      usedPct += 6;
+      if (usedPct >= 96) {
+        usedPct = 6;
+        resetEpoch += 18_000;
+      }
+      const totalMin = 10 + i;
+      const hr = String(14 + Math.floor(totalMin / 60)).padStart(2, "0");
+      const min = String(totalMin % 60).padStart(2, "0");
+      await appendFile(
+        mixedRollout,
+        JSON.stringify({
+          timestamp: "2026-12-15T" + hr + ":" + min + ":00Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: 40_000, cached_input_tokens: 20_000, output_tokens: 2_000, reasoning_output_tokens: 500 },
+            },
+            rate_limits: { plan_type: "pro", primary: { used_percent: usedPct, window_minutes: 300, resets_at: resetEpoch } },
+          },
+        }) + "\n",
+        "utf8",
+      );
+    }
+
+    failIngest = false;
+    const syncBuf = createBufferedIo();
+    await runCli(["sync", "--no-poll-agy", "--json"], { paths, io: syncBuf.io });
+    expect(receivedBatchSizes.length).toBeGreaterThanOrEqual(2);
+    expect(receivedBatchSizes[0]).toBe(32);
+    expect((await readState(paths)).pending_uploads).toHaveLength(0);
+
+    // 4. Canary cursor delta capture handles lexicographically earlier new transcript files + warm-cache priming
+    const zFile = path.join(codexDir, "rollout-z-old-session.jsonl");
+    await writeFile(
+      zFile,
+      JSON.stringify({
+        timestamp: "2026-12-14T10:00:00Z",
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: {
+            last_token_usage: { input_tokens: 50_000, cached_input_tokens: 0, output_tokens: 5_000, reasoning_output_tokens: 0 },
+          },
+          rate_limits: { plan_type: "pro", primary: { used_percent: 20.0, window_minutes: 300, resets_at: 1797999999 } },
+        },
+      }) + "\n",
+      "utf8",
+    );
+    const phases: Array<string> = [];
+    const warmCanary = await runCanaryBenchmark({
+      provider: "codex",
+      planTier: "pro_200",
+      windowType: "5h",
+      cacheState: "warm",
+      reasoningEffort: "high",
+      machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+      signingSecret: "canary-secret",
+      paths,
+      force: true,
+      executePrompt: async (_provider, _workDir, _prompt, controls) => {
+        phases.push(controls.phase);
+        const file = path.join(codexDir, controls.phase === "warmup" ? "rollout-b-warmup.jsonl" : "rollout-a-measured.jsonl");
+        const pct = controls.phase === "warmup" ? 21.0 : 25.0;
+        const outTok = controls.phase === "warmup" ? 1_000 : 3_333;
+        await writeFile(
+          file,
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            type: "event_msg",
+            payload: {
+              type: "token_count",
+              info: {
+                last_token_usage: { input_tokens: 12_000, cached_input_tokens: 8_000, output_tokens: outTok, reasoning_output_tokens: 0 },
+              },
+              rate_limits: { plan_type: "pro", primary: { used_percent: pct, window_minutes: 300, resets_at: 1797999999 } },
+            },
+          }) + "\n",
+          "utf8",
+        );
+      },
+    });
+    expect(phases).toEqual(["warmup", "measured"]);
+    expect(warmCanary.submission.payload.delta_pct).toBe(4);
+    expect(warmCanary.submission.payload.delta_output_tokens).toBe(3_333);
+
+    // Unsupported effort on default Antigravity runner fails fast instead of silently signing an unverified label
+    await expect(
+      runCanaryBenchmark({
+        provider: "antigravity",
+        windowType: "5h",
+        cacheState: "cold",
+        reasoningEffort: "high",
+        machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+        signingSecret: "canary-secret",
+        paths,
+        force: true,
+      }),
+    ).rejects.toThrow(/does not expose a deterministic --effort flag/);
   });
 });
