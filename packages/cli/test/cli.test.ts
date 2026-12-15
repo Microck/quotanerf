@@ -15,6 +15,7 @@ import {
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
   resolveCliPaths,
+  resolveSchedulerInvocation,
   runCanaryBenchmark,
   runCli,
   scanAntigravityLogs,
@@ -23,6 +24,7 @@ import {
   scanLocalProviders,
   writeConfig,
   writeContributorToken,
+  writeState,
   type CliIo,
 } from "../src/index.ts";
 
@@ -695,5 +697,142 @@ describe("Antigravity parser, CLI commands, scheduler, and Canary runner", () =>
         force: true,
       }),
     ).rejects.toThrow(/does not expose a deterministic --effort flag/);
+  });
+
+  it("preserves large pending queues without truncation, retains identical-timestamp turns across sessions, and skips ephemeral npx executables in scheduler resolution", async () => {
+    const root = await makeTempWorkspace();
+    const paths = resolveCliPaths({ homeDir: root });
+
+    // 1. Live pending_turns (>2,000) and pending_uploads (>500) must survive writeState/readState intact
+    const pendingTurns = Array.from({ length: 2_050 }, (_, i) => ({
+      provider: "codex" as const,
+      timestamp_ms: 1797340000000 + i * 1000,
+      timestamp_iso: "2026-12-15T14:00:00Z",
+      model: "gpt-5.3-codex",
+      reasoning_effort: "high" as const,
+      cli_version: "0.173.0",
+      input_tokens: 1_000,
+      cached_tokens: 500,
+      cache_write_tokens: 0,
+      output_tokens: 200,
+      reasoning_tokens: 100,
+      turns: 1,
+    }));
+    const pendingUploads = Array.from({ length: 520 }, (_, i) => ({
+      key: "codex:5h:burst-" + String(i),
+      payload: {
+        schema_version: 1 as const,
+        provider: "codex" as const,
+        plan_tier: "pro_200" as const,
+        model: "gpt-5.3-codex",
+        reasoning_effort: "high" as const,
+        cli_version: "0.173.0",
+        window_type: "5h" as const,
+        window_resets_at_bucket: "2026-12-15T19:00:00Z",
+        bucket_utc: "2026-12-15T14:00:00Z",
+        start_ts: "2026-12-15T14:05:00Z",
+        end_ts: "2026-12-15T14:15:00Z",
+        machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+        delta_pct: 6.0,
+        delta_input_tokens: 50_000,
+        delta_cached_tokens: 100_000,
+        delta_output_tokens: 2_000,
+        delta_reasoning_tokens: 1_000,
+        turns: 2,
+      },
+    }));
+
+    await writeState(paths, {
+      version: 1,
+      cursors: [],
+      claude_watermarks: [],
+      emitted_burst_keys: pendingUploads.map((u) => u.key),
+      pending_anchors: [],
+      pending_turns: pendingTurns,
+      pending_uploads: pendingUploads,
+      last_sync_at: "2026-12-15T14:30:00Z",
+    });
+    const reloaded = await readState(paths);
+    expect(reloaded.pending_turns).toHaveLength(2_050);
+    expect(reloaded.pending_uploads).toHaveLength(520);
+
+    // 2. Two independent Claude sessions emitting identical timestamp & token counts must both be counted
+    const multiRoot = await makeTempWorkspace();
+    const multiPaths = resolveCliPaths({ homeDir: multiRoot });
+    const projA = path.join(multiPaths.claudeProjectsDir, "proj-a");
+    const projB = path.join(multiPaths.claudeProjectsDir, "proj-b");
+    await mkdir(projA, { recursive: true });
+    await mkdir(projB, { recursive: true });
+    await recordClaudeStatusLineSnapshot(
+      JSON.stringify({
+        version: "2.1.312",
+        model: { id: "claude-sonnet-4-6" },
+        rate_limits: { five_hour: { used_percentage: 10.0, resets_at: 1797361200 } },
+      }),
+      multiPaths.claudeQuotaFile,
+      new Date("2026-12-15T14:00:00Z"),
+    );
+    await writeFile(
+      path.join(projA, "s1.jsonl"),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-15T14:02:00Z",
+        version: "2.1.312",
+        message: {
+          id: "msg_session_a",
+          model: "claude-sonnet-4-6",
+          usage: { input_tokens: 10_000, output_tokens: 2_500, cache_read_input_tokens: 40_000, cache_creation_input_tokens: 0 },
+        },
+      }) + "\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(projB, "s2.jsonl"),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-15T14:02:00Z",
+        version: "2.1.312",
+        message: {
+          id: "msg_session_b",
+          model: "claude-sonnet-4-6",
+          usage: { input_tokens: 10_000, output_tokens: 2_500, cache_read_input_tokens: 40_000, cache_creation_input_tokens: 0 },
+        },
+      }) + "\n",
+      "utf8",
+    );
+    await recordClaudeStatusLineSnapshot(
+      JSON.stringify({
+        version: "2.1.312",
+        model: { id: "claude-sonnet-4-6" },
+        rate_limits: { five_hour: { used_percentage: 17.0, resets_at: 1797361200 } },
+      }),
+      multiPaths.claudeQuotaFile,
+      new Date("2026-12-15T14:05:00Z"),
+    );
+
+    const multiScan = await scanLocalProviders({ paths: multiPaths, providers: ["claude"] });
+    expect(multiScan.bursts).toHaveLength(1);
+    expect(multiScan.bursts[0]?.payload.delta_input_tokens).toBe(20_000);
+    expect(multiScan.bursts[0]?.payload.delta_output_tokens).toBe(5_000);
+    expect(multiScan.bursts[0]?.payload.turns).toBe(2);
+
+    // 3. Scheduler invocation skips ephemeral _npx binaries on PATH and falls back to stable npx
+    const npxCacheBinDir = path.join(root, ".npm", "_npx", "deadbeef", "node_modules", ".bin");
+    const stableBinDir = path.join(root, "usr-local-bin");
+    await mkdir(npxCacheBinDir, { recursive: true });
+    await mkdir(stableBinDir, { recursive: true });
+    const ephemeralEntry = path.join(npxCacheBinDir, "quotanerf");
+    const stableNpx = path.join(stableBinDir, "npx");
+    await writeFile(ephemeralEntry, "#!/bin/sh\n", "utf8");
+    await writeFile(stableNpx, "#!/bin/sh\n", "utf8");
+
+    const sep = process.platform === "win32" ? ";" : ":";
+    const resolved = resolveSchedulerInvocation({
+      entryScript: ephemeralEntry,
+      envPath: npxCacheBinDir + sep + stableBinDir,
+      execPath: process.execPath,
+    });
+    expect(resolved.argv).toEqual([stableNpx, "--yes", "quotanerf", "sync"]);
+    expect(resolved.envPath).not.toContain("_npx");
   });
 });

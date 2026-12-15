@@ -39,13 +39,32 @@ function isEphemeralNpxPath(candidate: string): boolean {
   return normalized.includes("/_npx/") || normalized.includes("/npm-cache/");
 }
 
-function findExecutableOnPath(binary: string, envPath: string): string | null {
+export interface ResolveSchedulerOptions {
+  readonly entryScript?: string | undefined;
+  readonly envPath?: string | undefined;
+  readonly execPath?: string | undefined;
+}
+
+function stripEphemeralPathEntries(envPath: string): string {
+  const sep = process.platform === "win32" ? ";" : ":";
+  return envPath
+    .split(sep)
+    .filter((dir) => dir.trim().length > 0 && !isEphemeralNpxPath(dir))
+    .join(sep);
+}
+
+function findExecutableOnPath(
+  binary: string,
+  envPath: string,
+  skipEphemeral = false,
+): string | null {
   const sep = process.platform === "win32" ? ";" : ":";
   const exts = process.platform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
   for (const dir of envPath.split(sep)) {
     if (dir.trim().length === 0) continue;
     for (const ext of exts) {
       const candidate = path.join(dir, binary + ext);
+      if (skipEphemeral && isEphemeralNpxPath(candidate)) continue;
       if (isReadableFile(candidate)) return candidate;
     }
   }
@@ -56,14 +75,17 @@ function findExecutableOnPath(binary: string, envPath: string): string | null {
  * Resolve a self-contained runnable command for OS schedulers (launchd, systemd --user,
  * Windows Task Scheduler) that do not inherit interactive shell profiles or temporary npx PATHs.
  */
-export function resolveSchedulerInvocation(): SchedulerInvocation {
-  const envPath =
+export function resolveSchedulerInvocation(options?: ResolveSchedulerOptions): SchedulerInvocation {
+  const rawEnvPath =
+    options?.envPath ??
     process.env["PATH"] ??
     (process.platform === "win32"
       ? "C:\\Windows\\System32"
       : "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+  const cleanEnvPath = stripEphemeralPathEntries(rawEnvPath);
+  const execPath = options?.execPath ?? process.execPath;
+  const entryScript = options?.entryScript ?? process.argv[1];
 
-  const entryScript = process.argv[1];
   if (
     entryScript !== undefined &&
     entryScript.length > 0 &&
@@ -71,22 +93,22 @@ export function resolveSchedulerInvocation(): SchedulerInvocation {
     isReadableFile(entryScript)
   ) {
     return {
-      argv: [process.execPath, path.resolve(entryScript), "sync"],
-      envPath,
+      argv: [execPath, path.resolve(entryScript), "sync"],
+      envPath: cleanEnvPath,
     };
   }
 
-  const globalBin = findExecutableOnPath("quotanerf", envPath);
-  if (globalBin !== null) {
-    return { argv: [globalBin, "sync"], envPath };
+  const globalBin = findExecutableOnPath("quotanerf", rawEnvPath, true);
+  if (globalBin !== null && !isEphemeralNpxPath(globalBin)) {
+    return { argv: [globalBin, "sync"], envPath: cleanEnvPath };
   }
 
-  const npxBin = findExecutableOnPath("npx", envPath);
+  const npxBin = findExecutableOnPath("npx", rawEnvPath, true);
   if (npxBin !== null) {
-    return { argv: [npxBin, "--yes", "quotanerf", "sync"], envPath };
+    return { argv: [npxBin, "--yes", "quotanerf", "sync"], envPath: cleanEnvPath };
   }
 
-  return { argv: [process.execPath, "quotanerf", "sync"], envPath };
+  return { argv: [execPath, "quotanerf", "sync"], envPath: cleanEnvPath };
 }
 
 function xmlEscape(value: string): string {

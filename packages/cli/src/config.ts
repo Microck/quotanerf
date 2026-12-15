@@ -182,14 +182,19 @@ export async function readState(paths: CliPaths): Promise<CliState> {
 export async function writeState(paths: CliPaths, state: CliState): Promise<void> {
   assertPathNotCredential(paths.stateFile);
   await mkdir(path.dirname(paths.stateFile), { recursive: true });
-  const trimmed: CliState = {
+  const emittedKeys = new Set<string>(state.emitted_burst_keys.slice(-2_000));
+  for (const pending of state.pending_uploads) {
+    emittedKeys.add(pending.key);
+  }
+  // Never truncate live pending_turns or pending_uploads; they clear only when consumed or acknowledged.
+  const persisted: CliState = {
     ...state,
     claude_watermarks: state.claude_watermarks.slice(-500),
-    emitted_burst_keys: state.emitted_burst_keys.slice(-2_000),
-    pending_turns: state.pending_turns.slice(-2_000),
-    pending_uploads: state.pending_uploads.slice(-500),
+    emitted_burst_keys: [...emittedKeys],
+    pending_turns: state.pending_turns,
+    pending_uploads: state.pending_uploads,
   };
-  await writeFile(paths.stateFile, JSON.stringify(trimmed, null, 2) + "\n", "utf8");
+  await writeFile(paths.stateFile, JSON.stringify(persisted, null, 2) + "\n", "utf8");
 }
 
 export function getConfiguredPlanTier(config: CliConfig, provider: ProviderType): PlanTier | undefined {

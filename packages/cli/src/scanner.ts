@@ -33,7 +33,6 @@ import {
   latestQuotaForWindow,
   type ProviderScanResult,
   type QuotaSnapshotEvent,
-  type TokenTurnEvent,
 } from "./parsers/types.ts";
 import type { CliPaths } from "./paths.ts";
 
@@ -147,21 +146,6 @@ function dedupeQuotas(
   return out;
 }
 
-function dedupeTurns(
-  prior: ReadonlyArray<TokenTurnEvent>,
-  fresh: ReadonlyArray<TokenTurnEvent>,
-): ReadonlyArray<TokenTurnEvent> {
-  const seen = new Set<string>();
-  const out: Array<TokenTurnEvent> = [];
-  for (const t of [...prior, ...fresh]) {
-    const k = `${t.timestamp_ms}|${t.model}|${t.input_tokens}|${t.cached_tokens}|${t.cache_write_tokens}|${t.output_tokens}|${t.reasoning_tokens}|${t.turns}`;
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push(t);
-  }
-  return out;
-}
-
 function toStoredAnchor(q: QuotaSnapshotEvent): StoredQuotaAnchor {
   let anchor: StoredQuotaAnchor = {
     provider: q.provider,
@@ -249,12 +233,11 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
           state.pending_anchors.filter((a) => a.provider === scan.provider),
           scan.quotas,
         );
+    // All provider parsers advance byte cursors and message watermarks, so newly read
+    // turns are disjoint from prior pending_turns and must keep full event multiplicity.
     const mergedTurns = isDryRun
       ? scan.turns
-      : dedupeTurns(
-          state.pending_turns.filter((t) => t.provider === scan.provider),
-          scan.turns,
-        );
+      : [...state.pending_turns.filter((t) => t.provider === scan.provider), ...scan.turns];
 
     const carried = buildSettledBurstsWithCarryover({
       provider: scan.provider,
