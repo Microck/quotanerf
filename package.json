@@ -1,0 +1,36 @@
+{
+  "name": "quotanerf-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.11.2",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --filter './packages/*' build && pnpm --filter @quotanerf/web build && pnpm --filter @quotanerf/api build",
+    "typecheck": "pnpm -r typecheck && tsc --noEmit -p tsconfig.infra.json",
+    "lint": "oxlint --config oxlint.config.ts packages apps alchemy.run.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dev:api": "pnpm --filter @quotanerf/api dev",
+    "dev:web": "pnpm --filter @quotanerf/web dev",
+    "deploy": "alchemy deploy"
+  },
+  "dependencies": {
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@cloudflare/workers-types": "^5.20261214.1",
+    "@effect/platform-node": "4.2.1",
+    "@effect/vitest": "4.2.1",
+    "@oxlint/plugins": "1.98.0",
+    "@types/node": "^24.0.0",
+    "alchemy": "2.0.0-beta.88",
+    "oxlint": "1.98.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vitest": "5.1.2"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "name": "quotanerf",
+  "version": "0.1.0",
+  "description": "Privacy-first AI subscription quota and silent-nerf tracker CLI",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "quotanerf": "./dist/bin.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@clack/prompts": "^1.9.0",
+    "@quotanerf/shared": "workspace:*",
+    "effect": "4.2.1",
+    "gunshi": "0.37.3"
+  },
+  "devDependencies": {
+    "tsdown": "0.23.10"
+  }
+}
