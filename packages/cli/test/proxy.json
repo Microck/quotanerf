@@ -1,4 +1,27 @@
 {
+  "protocols": [
+    {"config":{}, "supported":true},
+    {"config":{"lock_protocol":1}, "supported":true},
+    {"config":{"lock_protocol":0}, "supported":false},
+    {"config":{"lock_protocol":2}, "supported":false},
+    {"config":{"lock_protocol":null}, "supported":false},
+    {"config":{"lock_protocol":"1"}, "supported":false}
+  ],
+  "beforeBaseline":[{"auth_index":"sample-b","timestamp":"2030-01-01T00:19:00Z"},{"auth_index":"sample-b","timestamp":"invalid"}],
+  "localQuota":{"ts":"2025-01-01T00:00:00Z","window_type":"5h","used_percent":10,"resets_at":"2025-01-01T05:00:00Z"},
+  "invalidLatest":{"success":10,"provider":"claude","auth_index":"sample-b","model_quotas":{
+    "a":{"observed_at":"2030-01-01T00:00:00Z","signals":{"anthropic-ratelimit-unified-5h-utilization":"0.25","anthropic-ratelimit-unified-5h-reset":"1893474000"}},
+    "b":{"observed_at":"2030-01-01T00:18:00Z","signals":{"anthropic-ratelimit-unified-5h-utilization":"bad","anthropic-ratelimit-unified-5h-reset":"1893474000"}}
+  }},
+  "later":{"success":10,"provider":"claude","auth_index":"sample-b","model_quotas":{
+    "b":{"observed_at":"2030-01-01T00:30:00Z","signals":{"anthropic-ratelimit-unified-5h-utilization":"0.34","anthropic-ratelimit-unified-5h-reset":"1893474000"}}
+  }},
+  "laterRow":{"auth_index":"sample-b","timestamp":"2030-01-01T00:20:00Z","model":"claude-opus-4-6","tokens":{"input_tokens":50,"output_tokens":12}},
+  "rejections":[
+    {"auth_index":"sample-b","timestamp":"2030-01-01T00:16:00Z"},
+    {"auth_index":"sample-b","timestamp":"2030-01-01T00:16:00Z","model":"zero","tokens":{"input_tokens":0,"output_tokens":0}},
+    {"auth_index":"sample-b","timestamp":"invalid"}
+  ],
   "cases": [
     {"name":"incomplete","bursts":2,"snapshots":4,"trailing":2,
      "prior":[{"auth_index":"sample-b","timestamp":"2030-01-01T00:17:00Z","model":"prior","tokens":{"input_tokens":2,"output_tokens":0}}],

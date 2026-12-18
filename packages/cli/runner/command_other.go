@@ -10,6 +10,14 @@ import (
 	"syscall"
 )
 
+func lockFile(f *os.File) (bool, error) {
+	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func createUsageDir(dir string) error { return os.Mkdir(dir, 0700) }
 
 func privateUsageDir(dir string) bool {

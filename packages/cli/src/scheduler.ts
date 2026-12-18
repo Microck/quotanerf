@@ -221,6 +221,14 @@ export async function writeSchedulerFiles(
   invocation: SchedulerInvocation,
   artifact: SchedulerArtifact,
 ): Promise<void> {
+  await refreshScheduledRunner(paths, invocation);
+  for (const file of artifact.files) {
+    await mkdir(path.dirname(file.path), { recursive: true });
+    await writeFile(file.path, file.content, "utf8");
+  }
+}
+
+export async function refreshScheduledRunner(paths: CliPaths, invocation: SchedulerInvocation): Promise<void> {
   await mkdir(paths.dataDir, { recursive: true });
   if (invocation.bundle) {
     const { source, destination } = invocation.bundle;
@@ -235,10 +243,6 @@ export async function writeSchedulerFiles(
     } finally {
       await rm(staging, { force: true });
     }
-  }
-  for (const file of artifact.files) {
-    await mkdir(path.dirname(file.path), { recursive: true });
-    await writeFile(file.path, file.content, "utf8");
   }
 }
 

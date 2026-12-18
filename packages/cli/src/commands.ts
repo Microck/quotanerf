@@ -1,3 +1,4 @@
+import { withSyncLock, type SyncLock } from "./sync-lock.ts";
 import { generateKeyPairSync } from "node:crypto";
 import { spawn } from "node:child_process";
 import { readFile, rm, stat } from "node:fs/promises";
@@ -19,7 +20,10 @@ import {
 } from "./client.ts";
 import {
   type CliConfig,
+  type CliState,
   clearSigningKey,
+  loadConfig,
+  loadState,
   readConfig,
   readSigningKey,
   readState,
@@ -46,7 +50,7 @@ import {
 } from "./scanner.ts";
 import { configureAgyStatus } from "./parsers/antigravity.ts";
 import { installPiExtension, removePiExtension } from "./parsers/omp.ts";
-import { installScheduledRunner, resolveSchedulerInvocation, uninstallScheduledRunner } from "./scheduler.ts";
+import { refreshScheduledRunner, installScheduledRunner, resolveSchedulerInvocation, uninstallScheduledRunner } from "./scheduler.ts";
 
 export interface CliIo {
   readonly stdout: (line: string) => void;
@@ -251,17 +255,29 @@ async function runInitCommand(
   io.stdout("  quotanerf share enable Opt in to anonymous community sharing");
 }
 
+async function upgradeProxyRunner(paths: CliPaths, lock: SyncLock | undefined) {
+  if (!lock) return;
+  const { config, hash } = await loadConfig(paths);
+  if (!config.proxy || config.proxy.lock_protocol !== undefined) return;
+  if (!await lock.held()) throw new Error("Sync lock lost. Retry the command.");
+  await refreshScheduledRunner(paths, resolveSchedulerInvocation(paths, { source: lock.source }));
+  await writeConfig(paths, { ...config, proxy: { ...config.proxy, lock_protocol: 1 } }, { lock, expected: hash });
+}
+
 async function runSyncCommand(
   paths: CliPaths,
   io: CliIo,
-  options: { readonly dryRun: boolean; readonly pollAgy: boolean; readonly pollOmp: boolean; readonly json: boolean },
+  options: { readonly lock: SyncLock | undefined; readonly dryRun: boolean; readonly pollAgy: boolean; readonly pollOmp: boolean; readonly json: boolean },
 ): Promise<void> {
+  if (!options.dryRun) await upgradeProxyRunner(paths, options.lock);
   const scan = await scanLocalProviders({
     paths,
+    lock: options.lock,
     dryRun: options.dryRun,
     pollAgy: options.pollAgy,
     pollOmp: options.pollOmp,
   });
+  if (!options.dryRun && scan.state.proxy_error) io.stderr(scan.state.proxy_error);
   const pendingEntries = options.dryRun
     ? scan.bursts.map((b) => ({ key: b.key, payload: b.payload }))
     : scan.state.pending_uploads;
@@ -318,7 +334,7 @@ async function runSyncCommand(
         const delivered = new Set(
           pendingEntries.slice(startIndex, startIndex + count).map((e) => e.key),
         );
-        await acknowledgePendingUploads(paths, delivered);
+        await acknowledgePendingUploads(paths, delivered, options.lock);
       },
     }),
   );
@@ -501,7 +517,7 @@ async function runShareCommand(
           auto_updates: config.auto_updates !== false,
           api_base_url: config.api_base_url,
           has_signing_key: key !== null,
-          proxy: proxyStatus(config),
+          proxy: proxyStatus(config, (await readState(paths)).proxy_error),
           collection: await collectionHealth(paths, config, detected),
           harnesses: Object.fromEntries(detected.map(({ provider, source }) => [provider, source])),
           harness_notices: Object.fromEntries(detected.flatMap(d => d.notice ? [[d.provider, d.notice]] : [])),
@@ -629,9 +645,22 @@ async function runUninstallCommand(
   }
 }
 
-function proxyStatus(config: CliConfig) {
+function resumeLocal(paths: CliPaths, state: CliState): CliState {
+  const { claude_probe: _probe, ...rest } = state;
+  const { codex: _codex, claude: _claude, ...last_quota_ms } = state.last_quota_ms ?? {};
+  return {
+    ...rest, local_since_ms: Date.now(), last_quota_ms,
+    cursors: state.cursors.filter(c => c.path === paths.antigravityQuotaFile ||
+      ["transcript.jsonl", "transcript_full.jsonl"].includes(path.basename(c.path))),
+    claude_watermarks: [], omp_seen: [], omp_floor_ms: 0,
+    pending_anchors: state.pending_anchors.filter(q => q.provider === "antigravity"),
+    pending_turns: state.pending_turns.filter(t => t.provider === "antigravity"),
+  };
+}
+
+function proxyStatus(config: CliConfig, last_error?: string) {
   return config.proxy ? {
-    enabled: true, local_scanning_skipped: ["codex", "claude"],
+    enabled: true, last_error, local_scanning_skipped: ["codex", "claude"],
     retention_seconds: config.proxy.retention_seconds, sync_consumes_usage_queue: true,
     single_claude_fallback: config.plan_tiers.claude ?? null,
   } : { enabled: false };
@@ -712,13 +741,19 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     },
     run: async (ctx) => {
       const dryRun = ctx.values["dry-run"] === true;
-      await runSyncCommand(paths, io, {
+      const sync = (lock?: SyncLock) => runSyncCommand(paths, io, {
+        lock,
         dryRun,
         // Real scheduled syncs automatically collect Antigravity usage snapshots; dry-run stays non-polling.
         pollAgy: !dryRun && ctx.values["no-poll-agy"] !== true,
         pollOmp: !dryRun && ctx.values["no-poll-omp"] !== true,
         json: ctx.values.json === true,
       });
+      if (dryRun) await sync();
+      else if (!await withSyncLock(paths, sync)) {
+        if (ctx.values.json) io.stdout(JSON.stringify({ skipped: "busy" }));
+        else io.stderr("Sync already in progress. Skipped this run.");
+      }
     },
   });
 
@@ -748,32 +783,46 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     },
     run: async ctx => {
       const action = ctx.positionals[0] === "proxy" ? ctx.positionals[1] : ctx.positionals[0];
-      const config = await readConfig(paths);
       if (!action || action === "status") {
-        io.stdout(JSON.stringify(proxyStatus(config), null, 2));
+        const { proxy } = await readConfig(paths);
+        if (proxy && proxy.lock_protocol === undefined) {
+          await withSyncLock(paths, lock => upgradeProxyRunner(paths, lock));
+        }
+        io.stdout(JSON.stringify(proxyStatus(await readConfig(paths), (await readState(paths)).proxy_error), null, 2));
         return;
       }
-      const { proxy: old, ...base } = config;
-      let next: CliConfig = base;
-      if (action === "enable") {
-        const file = ctx.values["key-file"];
-        const retention = Number(ctx.values["retention-seconds"] ?? 3600);
-        try {
-          if (!file) throw new Error();
-          const url = proxyUrl(ctx.values.url ?? "http://127.0.0.1:8317/v8/management", retention);
-          const key_file = path.resolve(file);
-          await checkProxyKeyFile(key_file);
-          next = { ...base, proxy: { url, key_file, retention_seconds: retention, enabled_at: Date.now() } };
-        } catch {
-          throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
+      const changed = await withSyncLock(paths, async lock => {
+        const { config, hash } = await loadConfig(paths);
+        const { proxy: old, ...base } = config;
+        let next: CliConfig = base;
+        if (action === "enable") {
+          if (!lock) throw new Error("Proxy mode requires the native runner for this platform. Reinstall QuotaNerf.");
+          const file = ctx.values["key-file"];
+          const retention = Number(ctx.values["retention-seconds"] ?? 3600);
+          try {
+            if (!file) throw new Error();
+            const url = proxyUrl(ctx.values.url ?? "http://127.0.0.1:8317/v8/management", retention);
+            const key_file = path.resolve(file);
+            await checkProxyKeyFile(key_file);
+            next = { ...base, proxy: { url, key_file, lock_protocol: 1, retention_seconds: retention, enabled_at: Date.now() } };
+          } catch {
+            throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
+          }
+          if (!await lock.held()) throw new Error("Sync lock lost. Retry proxy enable.");
+          await refreshScheduledRunner(paths, resolveSchedulerInvocation(paths, { source: lock.source }));
+        } else if (action !== "disable") {
+          throw new Error("Use quotanerf proxy enable | disable | status");
         }
-      } else if (action !== "disable") {
-        throw new Error("Use quotanerf proxy enable | disable | status");
+        const loaded = await loadState(paths);
+        const { proxy: cursor, proxy_error: _error, ...state } = loaded.state;
+        if (cursor || old) await writeState(paths, next.proxy ? state : resumeLocal(paths, state), lock, loaded.hash, true);
+        await writeConfig(paths, next, { lock, expected: hash });
+        io.stdout(JSON.stringify(proxyStatus(next), null, 2));
+      });
+      if (!changed) {
+        process.exitCode = 1;
+        io.stderr("Sync in progress. Proxy settings unchanged. Retry the command.");
       }
-      const { proxy: cursor, ...state } = await readState(paths);
-      if (cursor || old) await writeState(paths, state);
-      await writeConfig(paths, next);
-      io.stdout(JSON.stringify(proxyStatus(next), null, 2));
     },
   });
 

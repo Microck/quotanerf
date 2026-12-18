@@ -89,6 +89,12 @@ func scanSources(p Paths, state *State, proxy bool) ([]Turn, []Quota, map[string
 		quotas = append(quotas, claudeQuotas...)
 	}
 
+	// A file can first appear after disable, so byte offsets alone cannot fence old records.
+	if state != nil && state.LocalSinceMs > 0 {
+		turns = slices.DeleteFunc(turns, func(t Turn) bool { return t.TimestampMs <= state.LocalSinceMs })
+		quotas = slices.DeleteFunc(quotas, func(q Quota) bool { return q.TimestampMs <= state.LocalSinceMs })
+	}
+
 	if err := pollAgyUsageCli(p.AntigravityQuotaFile); err != nil {
 		return nil, nil, nil, err
 	}

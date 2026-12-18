@@ -115,6 +115,7 @@ func (a proxyAccount) claudePlan(fallback string) string {
 
 func (a proxyAccount) snapshots(enabledAt int64, fallback string) map[string]Quota {
 	latest := map[string]Quota{}
+	observed := map[string]int64{}
 	provider := a.provider()
 	if provider != "codex" && provider != "claude" {
 		return latest
@@ -148,9 +149,6 @@ func (a proxyAccount) snapshots(enabledAt int64, fallback string) map[string]Quo
 			}
 			tier = mapCodexPlanType(&plan)
 		}
-		if !slices.Contains(providerPlans[provider], tier) {
-			continue
-		}
 		for _, slot := range slots {
 			window := slot
 			prefix := "anthropic-ratelimit-unified-" + slot
@@ -161,10 +159,20 @@ func (a proxyAccount) snapshots(enabledAt int64, fallback string) map[string]Quo
 				window = classifyWindowMinutes(minutes)
 				used, reset, scale = prefix+"-used-percent", prefix+"-reset-at", 1
 			}
+			_, hasUsed := h[used]
+			_, hasReset := h[reset]
+			if window == "" || observed[window] >= ms || (provider == "claude" && !hasUsed && !hasReset) {
+				continue
+			}
+			observed[window] = ms
+			delete(latest, window)
+			if !slices.Contains(providerPlans[provider], tier) {
+				continue
+			}
 			pct, e1 := strconv.ParseFloat(h[used], 64)
 			pct *= scale
 			seconds, e2 := strconv.ParseInt(h[reset], 10, 64)
-			if e1 != nil || e2 != nil || !(pct >= 0 && pct <= 100) || seconds >= 1e10 || seconds <= ms/1000 || window == "" || latest[window].TimestampMs >= ms {
+			if e1 != nil || e2 != nil || !(pct >= 0 && pct <= 100) || seconds >= 1e10 || seconds <= ms/1000 {
 				continue
 			}
 			latest[window] = Quota{Provider: provider, WindowType: window, DetectedPlanTier: tier, UsedPercent: pct, TimestampMs: ms, TimestampIso: formatUtcIsoMs(ms), ResetsAtIso: formatUtcIsoMs(seconds * 1000)}
@@ -215,10 +223,10 @@ func (u proxyUsage) turn(provider string) (Turn, bool) {
 }
 
 func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.RawMessage, now int64) *proxyCursor {
-	next := &proxyCursor{Checked: now, Success: map[string]int64{}, Snapshots: map[string]Quota{}, Trailing: map[string][]Turn{}, Preview: []Entry{}}
+	next := &proxyCursor{Incomplete: map[string][]int64{}, Checked: now, Success: map[string]int64{}, Snapshots: map[string]Quota{}, Trailing: map[string][]Turn{}, Preview: []Entry{}}
 	continuous := prev != nil && now >= prev.Checked && now-prev.Checked <= c.Proxy.Retention*1000
 	usage := map[string][]proxyUsage{}
-	incomplete := map[string]bool{}
+	incomplete := map[string][]int64{}
 	for _, raw := range rows {
 		// Unmarshal may partially fill a struct on type errors. Recover the
 		// routing fields separately so a bad row still marks its account.
@@ -240,7 +248,8 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.
 			continue
 		}
 		if err != nil || !u.hasRequiredFields() {
-			incomplete[u.AuthIndex] = true
+			ms, _ := parseTimestampMs(u.Timestamp)
+			incomplete[u.AuthIndex] = append(incomplete[u.AuthIndex], ms)
 			continue
 		}
 		if !u.Failed {
@@ -269,28 +278,44 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.
 			prior, ok := prev.Success[account]
 			gap = !ok || *file.Success < prior || *file.Success-prior > int64(len(usage[file.AuthIndex]))
 		}
-		partial := gap || incomplete[file.AuthIndex]
+		rejected := incomplete[file.AuthIndex]
 		fresh := make([]Turn, 0, len(usage[file.AuthIndex]))
 		for _, row := range usage[file.AuthIndex] {
 			t, ok := row.turn(provider)
 			if !ok {
-				partial = true
+				ms, _ := parseTimestampMs(row.Timestamp)
+				rejected = append(rejected, ms)
 				continue
 			}
 			fresh = append(fresh, t)
 		}
 		windows := file.snapshots(c.Proxy.EnabledAt, fallback)
 		for _, window := range []string{"5h", "7d"} {
-			q, ok := windows[window]
-			if !ok {
-				continue
-			}
-			id := fmt.Sprintf("%x", sha256.Sum256([]byte(q.Provider+":"+file.AuthIndex+":"+window)))
+			q := windows[window]
+			id := fmt.Sprintf("%x", sha256.Sum256([]byte(provider+":"+file.AuthIndex+":"+window)))
 			var old Quota
 			var turns []Turn
+			missing := slices.Clone(rejected)
 			if continuous {
+				missing = append(missing, prev.Incomplete[id]...)
 				old = prev.Snapshots[id]
 				turns = prev.Trailing[id]
+			}
+			if q.TimestampMs < old.TimestampMs {
+				q = old
+			}
+			partial := gap
+			// Zero marks an unknown time until this window advances.
+			slices.Sort(missing)
+			for _, ms := range slices.Compact(missing) {
+				if ms > q.TimestampMs || (ms == 0 && (old.Provider == "" || q.TimestampMs <= old.TimestampMs)) {
+					next.Incomplete[id] = append(next.Incomplete[id], ms)
+				} else if ms == 0 || ms > old.TimestampMs {
+					partial = true
+				}
+			}
+			if q.Provider == "" {
+				continue
 			}
 			turns = append(turns, fresh...)
 			next.Snapshots[id] = q
@@ -323,11 +348,15 @@ func settleProxy(c Config, prev *proxyCursor, files []proxyAccount, rows []json.
 }
 
 var errNoCredentialsRoute = errors.New("CLIProxyAPI v8 credentials route unavailable")
-var errQueueSettings = errors.New("Enable CLIProxyAPI usage statistics and set queue retention to at least 900 seconds")
-var errProxy = errors.New("CLIProxyAPI collection failed. Check management access and queue settings")
+var errQueueSettings = errors.New("Enable CLIProxyAPI usage statistics and set queue retention to at least 900 seconds.")
+var errProxy = errors.New("CLIProxyAPI collection failed. Check management access and queue settings.")
 
 func (s *State) collectProxy(c Config, statePath string) error {
 	p := c.Proxy
+	var protocol float64
+	if p.LockProtocol != nil && (json.Unmarshal(p.LockProtocol, &protocol) != nil || protocol != 1) {
+		return errors.New("Unsupported proxy lock protocol. Update the native runner.")
+	}
 	base, err := url.Parse(p.URL)
 	if err != nil || base.Hostname() == "" || base.User != nil || strings.ContainsAny(p.URL, "?#@\\") {
 		return errProxy
@@ -416,13 +445,15 @@ func (s *State) collectProxy(c Config, statePath string) error {
 	s.Proxy = nil
 	if prev != nil {
 		if err := saveJSON(statePath, s); err != nil {
-			return err
+			// No queue request was made. A later local checkpoint can retry.
+			s.Proxy = prev
+			return errProxy
 		}
 	}
 	started := time.Now().UnixMilli()
 	var rows []json.RawMessage
 	if get(queue+"?count=10000", &rows) != nil || rows == nil || len(rows) >= 10000 {
-		return nil
+		return errors.New("CLIProxyAPI queue response incomplete. Starting a new baseline.")
 	}
 	// Bound the gap from the previous request's start through this response.
 	s.Proxy = settleProxy(c, prev, files, rows, time.Now().UnixMilli())

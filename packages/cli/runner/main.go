@@ -203,19 +203,37 @@ func run(child bool) error {
 		AntigravityBrainDir: filepath.Join(agy, "brain"), AntigravitySettingsFile: filepath.Join(agy, "settings.json"),
 		AgentSessionDirs: agentSessionDirs(home), OmpQuotaFile: filepath.Join(data, "quota-omp.jsonl"),
 		PiQuotaFile: filepath.Join(data, "quota-pi.jsonl")}
-	var c Config
-	if err := readJSON(filepath.Join(conf, "config.json"), &c); err != nil {
-		return err
+	load := func() (Config, error) {
+		var c Config
+		err := readJSON(filepath.Join(conf, "config.json"), &c)
+		if err == nil && (c.Version != 1 || !machinePattern.MatchString(c.MachineID)) {
+			err = errors.New("invalid configuration, rerun quotanerf init")
+		}
+		return c, err
 	}
-	if c.Version != 1 || !machinePattern.MatchString(c.MachineID) {
-		return errors.New("invalid configuration, rerun quotanerf init")
+	collect := func() error {
+		lock, err := trySyncLock(data)
+		if err != nil || lock == nil {
+			return err
+		}
+		defer lock.Close()
+		// A source switch may have completed during update selection.
+		c, err := load()
+		if err != nil {
+			return err
+		}
+		return collectUsage(conf, data, paths, c)
+	}
+	if child {
+		return collect()
+	}
+	// Never hold the collection lock while launching a child collector.
+	c, err := load()
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(data, 0700); err != nil {
 		return err
-	}
-	collect := func() error { return collectUsage(conf, data, paths, c) }
-	if child {
-		return collect()
 	}
 	return scheduled(data, updateOrigin, c, collect)
 }
@@ -242,9 +260,11 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 		s.PendingAnchors = slices.DeleteFunc(s.PendingAnchors, func(q Quota) bool { return q.Provider != "antigravity" })
 	}
 	s.settle(c, turns, quotas)
+	s.ProxyError = ""
 	if c.Proxy != nil {
 		if err := s.collectProxy(c, statePath); err != nil {
-			return err
+			s.ProxyError = err.Error()
+			fmt.Fprintln(os.Stderr, "QuotaNerf:", err)
 		}
 	}
 	if err := s.save(statePath); err != nil {
@@ -268,6 +288,13 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--sync-lock" {
+		if err := holdSyncLock(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--agy-status" {
 		if exe, err := os.Executable(); err == nil {
 			recordAgyPlan(filepath.Dir(exe), os.Stdin)
