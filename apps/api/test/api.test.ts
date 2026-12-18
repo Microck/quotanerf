@@ -11,8 +11,10 @@ import {
   HeatmapResponse,
   IngestResponse,
   MethodologyResponse,
+  reporterWeights,
   SnapshotMetadata,
   TimeseriesResponse,
+  type StoredBurst,
   type TelemetryPayload,
 } from "@quotanerf/shared";
 import {
@@ -30,6 +32,7 @@ import {
   seedLocalDatabase,
 } from "../src/index.ts";
 import { bootstrapPrices } from "../src/services/catalog.ts";
+import { buildProviderTierSummary, withinSliceBounds } from "../src/services/aggregator.ts";
 import { runMaintenance } from "../src/services/maintenance.ts";
 
 const activeServers: Array<Server> = [];
@@ -609,10 +612,14 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       insert.run("spike-norm", "contrib-a", "mach-a", "2026-12-14T02:00:00Z", spikeHour, spikeHour, "2026-12-13T23:04:00Z", 2, 200_000, "2026-12-13T23:04:00Z");
       insert.run("spike-bad", "contrib-b", "mach-b", "2026-12-14T02:00:00Z", spikeHour, spikeHour, "2026-12-13T23:05:00Z", 2, 2_000_000, "2026-12-13T23:05:00Z");
 
-      // Low-volume hour (only 2 bursts): genuine 60% downward nerf (~ implied)
+      // Genuine 60% downward nerf (~$10 implied) reported by 5 installations in one hour.
+      // A chart point needs 5 installations before it stops pooling earlier hours, so the
+      // cut must show up in that same hour rather than being averaged away.
       const nerfHour = "2026-12-14T01:00:00Z";
-      insert.run("nerf-a", "contrib-a", "mach-a", "2026-12-14T05:00:00Z", nerfHour, nerfHour, "2026-12-14T01:04:00Z", 5, 200_000, "2026-12-14T01:04:00Z");
-      insert.run("nerf-b", "contrib-b", "mach-b", "2026-12-14T05:00:00Z", nerfHour, nerfHour, "2026-12-14T01:05:00Z", 5, 200_000, "2026-12-14T01:05:00Z");
+      for (let i = 1; i <= 5; i++) {
+        const end = `2026-12-14T01:0${i}:00Z`;
+        insert.run(`nerf-${i}`, `contrib-${i}`, `mach-${i}`, "2026-12-14T05:00:00Z", nerfHour, nerfHour, end, 5, 200_000, end);
+      }
 
       const nowIso = "2026-12-14T02:00:00Z";
       await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
@@ -638,4 +645,90 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       sqlite.close();
     }
   });
+
+  it("drops partial web-bleed runs but keeps a real 60% cut", () => {
+    const normal = Array.from({ length: 8 }, (_, i) => storedRun(`n${i}`, `c${i}`, `2026-12-14T0${i}:00:00Z`, 2, 128_000));
+    // 20% of quota burned during a $0.02 CLI turn: the rest went to web chat or another machine.
+    const bleed = storedRun("bleed", "cb", "2026-12-14T09:00:00Z", 20, 8_000);
+    // A genuine 60% cut: $6.40 against the $16 slice median.
+    const nerf = storedRun("nerf", "cn", "2026-12-14T10:00:00Z", 5, 128_000);
+    const kept = withinSliceBounds([...normal, bleed, nerf], "codex").map((b) => b.id);
+    expect(kept).toContain("nerf");
+    expect(kept).not.toContain("bleed");
+    expect(kept).toHaveLength(9);
+  });
+
+  it("pools quiet hours over a trailing window so one person's run is not the community value", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    try {
+      const insert = sqlite.db.prepare(`INSERT INTO raw_bursts
+        (id, contributor_hash, machine_id, status, provider, plan_tier, model, reasoning_effort,
+         cli_version, window_type, window_resets_at_bucket, bucket_utc, start_ts, end_ts, delta_pct,
+         delta_input_tokens, delta_cached_tokens, delta_output_tokens, delta_reasoning_tokens, turns, received_at)
+        VALUES (?, ?, ?, 'accepted', 'codex', 'plus_20', 'gpt-5.3-codex', 'medium',
+                '0.1.21', '5h', '2026-12-14T12:00:00Z', ?, ?, ?, ?, ?, 0, 0, 0, 3, ?)`);
+      // One installation per hour at ~$16, then a lone run at $4 in hour 08.
+      for (let h = 0; h <= 8; h++) {
+        const hour = `2026-12-14T0${h}:00:00Z`;
+        const end = `2026-12-14T0${h}:05:00Z`;
+        insert.run(`run-${h}`, `contrib-${h}`, `mach-${h}`, hour, hour, end, h === 8 ? 8 : 2, 128_000, end);
+      }
+      const ts = await Effect.runPromise(
+        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "7d", nowIso: "2026-12-14T12:00:00Z" })
+          .pipe(Effect.provide(appLayer)),
+      );
+      // Hourly, this point was the lone $4 run (n=1). Pooled with the 4 previous hours, the
+      // window's MAD filter now sees it as an outlier against its neighbours.
+      const lone = ts.points.find((p) => p.bucket_utc === "2026-12-14T08:00:00Z")!;
+      expect(lone.unique_contributors).toBe(4);
+      expect(lone.burst_count).toBe(4);
+      expect(lone.community_q25_usd!).toBeGreaterThan(12);
+      // Once enough history exists, each point covers the 5 nearest installations.
+      expect(ts.points.slice(4, 8).map((p) => p.unique_contributors)).toEqual([5, 5, 5, 5]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("keeps headline dollars and percent coherent, hides thin % (<5), and widens a thin 6h window to 24h", () => {
+    const nowIso = "2026-12-15T16:00:00Z";
+    const ids = ["a", "b", "c", "d", "e"];
+    const baseline = ids.flatMap((id) => [
+      storedRun(`${id}-1`, id, "2026-12-11T10:00:00Z", 2, 128_000),
+      storedRun(`${id}-2`, id, "2026-12-12T10:00:00Z", 2, 128_000),
+    ]);
+    const recent = [
+      storedRun("a-now", "a", "2026-12-15T14:00:00Z", 5, 224_000), // -30%, inside 6h
+      storedRun("b-now", "b", "2026-12-15T06:00:00Z", 5, 160_000), // -50%, 10h ago
+      storedRun("c-now", "c", "2026-12-15T04:00:00Z", 5, 192_000), // -40%, 12h ago
+      storedRun("d-now", "d", "2026-12-15T05:00:00Z", 5, 192_000), // -40%, 11h ago
+      storedRun("e-now", "e", "2026-12-15T03:00:00Z", 5, 160_000), // -50%, 13h ago
+    ];
+    // With only 3 matched installations, % is hidden while Now $ still renders.
+    const thinBursts = [...baseline.slice(0, 6), ...recent.slice(0, 3)];
+    const thin = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights(thinBursts, nowIso), thinBursts, null, nowIso);
+    expect(thin.delta_vs_7d_pct).toBeNull();
+    expect(thin.baseline_7d_usd).toBeNull();
+    expect(thin.latest_community_q25_usd).not.toBeNull();
+
+    // With 5 matched installations, 1 in 6h widens to 24h and all 5 count: median -40%.
+    const bursts = [...baseline, ...recent];
+    const summary = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights(bursts, nowIso), bursts, null, nowIso);
+    expect(summary.delta_vs_7d_pct).toBe(-40);
+    expect(summary.baseline_7d_usd).toBeCloseTo(16, 0);
+    expect(summary.latest_community_q25_usd!).toBeCloseTo(summary.baseline_7d_usd! * 0.6, 1);
+  });
 });
+
+// Input-only Codex run: implied limit = input tokens * $2.50/1M / delta_pct * 100.
+function storedRun(id: string, contributor: string, bucket: string, deltaPct: number, input: number): StoredBurst {
+  const end = bucket.replace(":00:00Z", ":10:00Z");
+  return {
+    ...makeBurstPayload({
+      plan_tier: "plus_20", bucket_utc: bucket, start_ts: bucket, end_ts: end, delta_pct: deltaPct,
+      delta_input_tokens: input, delta_cached_tokens: 0, delta_output_tokens: 0, delta_reasoning_tokens: 0,
+    }),
+    id, contributor_hash: contributor, status: "accepted", delta_cache_write_tokens: 0, received_at: end,
+  };
+}

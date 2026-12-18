@@ -43,7 +43,7 @@ import {
 import { loadCatalog } from "./catalog.ts";
 
 function summaryKey(version: string) {
-  return `dashboard:v7:summary:${version}`;
+  return `dashboard:v8:summary:${version}`;
 }
 
 function cacheKeyTimeseries(
@@ -53,7 +53,7 @@ function cacheKeyTimeseries(
   windowType: WindowType,
   range: TimeRange,
 ): string {
-  return `dashboard:v7:ts:${version}:${provider}:${planTier}:${windowType}:${range}`;
+  return `dashboard:v8:ts:${version}:${provider}:${planTier}:${windowType}:${range}`;
 }
 
 function cacheKeyHeatmap(
@@ -62,7 +62,7 @@ function cacheKeyHeatmap(
   planTier: PlanTier,
   windowType: WindowType,
 ): string {
-  return `dashboard:v7:heatmap:${version}:${provider}:${planTier}:${windowType}`;
+  return `dashboard:v8:heatmap:${version}:${provider}:${planTier}:${windowType}`;
 }
 
 function shiftIsoHours(baseIso: string, deltaHours: number): string {
@@ -106,24 +106,97 @@ function nullableEstimateFields(est: ReturnType<typeof estimateWindowValue>) {
 }
 
 /**
- * Upper-tail implied-USD cap for a slice (median + 5 * scaled MAD).
- * Applied before hourly bucketing so delayed-quota spikes in low-volume hours
- * (< 4 bursts, where per-hour MAD is a no-op) do not stretch the chart Y-axis,
- * while genuine downward nerfs are never filtered out.
+ * Plausible implied-USD range for a slice, from the whole slice's accepted bursts.
+ *
+ * - maxUsd (median + 5 * scaled MAD) drops delayed-quota spikes in low-volume hours,
+ *   where per-hour MAD is a no-op (< 4 bursts) and one spike would stretch the Y-axis.
+ * - minUsd (10% of median) drops partial web bleed: quota burned in web chat or on
+ *   another machine during a tiny CLI turn (e.g. $0.02 of tokens for 20% of quota)
+ *   implies a limit of cents. `web_bleed_diagnostic` only catches zero-token bursts.
+ *   A real cut leaves 50% (or even 20%) of the median, never < 10%, so nerfs survive.
+ *
+ * Below 4 valid bursts there is no stable median, so nothing is filtered.
  */
-export function sliceUpperBoundUsd(
+function sliceBoundsUsd(
   bursts: ReadonlyArray<StoredBurst>,
   provider: Provider,
-): number {
+) {
   const values = bursts
     .filter((b) => b.status === "accepted")
     .map((b) => estimateBurstImpliedUsd(b, provider))
     .filter((v) => v > 0);
-  if (values.length < 4) return Number.POSITIVE_INFINITY;
+  if (values.length < 4) return { minUsd: 0, maxUsd: Number.POSITIVE_INFINITY };
   const med = median(values);
   const rawMad = median(values.map((v) => Math.abs(v - med)));
   const scaledMad = Math.max(1.4826 * rawMad, med * 0.05);
-  return med + 5 * scaledMad;
+  return { minUsd: med * 0.1, maxUsd: med + 5 * scaledMad };
+}
+
+/**
+ * Drop accepted bursts outside the slice bounds. Run once per slice, before hourly
+ * points, the headline summary and nerf detection, so all three see the same data.
+ * Non-accepted rows (web-bleed diagnostics) pass through for their counters.
+ */
+export function withinSliceBounds<T extends StoredBurst>(bursts: readonly T[], provider: Provider): T[] {
+  const { minUsd, maxUsd } = sliceBoundsUsd(bursts, provider);
+  return bursts.filter((b) => {
+    if (b.status !== "accepted") return true;
+    const usd = estimateBurstImpliedUsd(b, provider);
+    return usd >= minUsd && usd <= maxUsd;
+  });
+}
+
+// A chart point widens backwards from its hour until it covers this many installations...
+const POINT_MIN_CONTRIBUTORS = 5;
+// ...but never past this many hours, so a real cut still reaches the line within a day.
+const POINT_MAX_WINDOW_HOURS = 24;
+
+/**
+ * One chart row per hour that has reports. Each row is estimated over the trailing window
+ * (bucket - w, bucket], where w is the smallest whole number of hours (1..24) holding
+ * POINT_MIN_CONTRIBUTORS installations. Busy hours stay hourly; quiet hours pool up to a
+ * day instead of plotting one person's run as the community value. unique_contributors and
+ * burst_count describe the window actually used. Timestamps stay on the hourly grid, so
+ * TimeseriesPoint and the stored hourly_aggregates rows keep their shape.
+ *
+ * `bursts` must already be bounds-filtered (see withinSliceBounds); order does not matter.
+ * Only buckets at or after `emitSinceUtc` produce rows; earlier bursts still feed windows.
+ * Buckets found in `stored` reuse that row instead of re-running the estimator.
+ */
+function buildWindowedRows(
+  provider: Provider,
+  planTier: PlanTier,
+  windowType: WindowType,
+  bursts: ReadonlyArray<StoredBurst>,
+  nowIso: string,
+  emitSinceUtc = "",
+  stored: ReadonlyMap<string, HourlyAggregateRow> = new Map(),
+): Array<HourlyAggregateRow> {
+  const byBucket = groupByBucket(bursts);
+  const buckets = [...byBucket.keys()].sort();
+  const rows: Array<HourlyAggregateRow> = [];
+  for (let i = 0; i < buckets.length; i++) {
+    const bucketUtc = buckets[i]!;
+    if (bucketUtc < emitSinceUtc) continue;
+    const known = stored.get(bucketUtc);
+    if (known !== undefined) {
+      rows.push(known);
+      continue;
+    }
+    const windowStart = shiftIsoHours(bucketUtc, -POINT_MAX_WINDOW_HOURS);
+    const contributors = new Set<string>();
+    const windowBursts: Array<StoredBurst> = [];
+    // Walk back one hourly bucket at a time; stop at quorum or the 24h cap.
+    for (let j = i; j >= 0 && buckets[j]! > windowStart; j--) {
+      for (const b of byBucket.get(buckets[j]!)!) {
+        windowBursts.push(b);
+        if (b.status === "accepted") contributors.add(b.contributor_hash);
+      }
+      if (contributors.size >= POINT_MIN_CONTRIBUTORS) break;
+    }
+    rows.push(computeHourlyRow(provider, planTier, windowType, bucketUtc, windowBursts, nowIso));
+  }
+  return rows;
 }
 
 function computeHourlyRow(
@@ -133,12 +206,9 @@ function computeHourlyRow(
   bucketUtc: string,
   bucketBursts: ReadonlyArray<StoredBurst>,
   nowIso: string,
-  maxImpliedUsd = Number.POSITIVE_INFINITY,
 ): HourlyAggregateRow {
   const communityClean = filterMadOutliers(
-    bucketBursts.filter(
-      (b) => b.status === "accepted" && estimateBurstImpliedUsd(b, provider) <= maxImpliedUsd,
-    ),
+    bucketBursts.filter((b) => b.status === "accepted"),
     provider,
   ).accepted;
 
@@ -223,55 +293,90 @@ export function eligibleReports<T extends StoredBurst>(rows: readonly T[], nowIs
   });
 }
 
-function buildProviderTierSummary(
+// "Now" is the last 6 hours only when at least this many installations reported in them;
+// otherwise it widens to the last 24 hours so one or two people cannot swing the headline.
+const NOW_MIN_CONTRIBUTORS = 10;
+// Require at least this many matched installations before showing a headline % swing.
+const HEADLINE_MIN_MATCHED = 5;
+
+/**
+ * Headline numbers for one slice. `bursts7d` must be bounds-filtered.
+ *
+ * The headline % is the weighted median of per-installation paired changes (the same
+ * statistic nerf detection uses), and "Now $" is the matched 7d baseline scaled by that
+ * change, so the two always agree.
+ * Without matched installations there is no baseline or %, and "Now $" falls back to a
+ * plain estimate over the recent window (or the whole 7 days).
+ */
+export function buildProviderTierSummary(
   provider: Provider,
   planTier: PlanTier,
   windowType: WindowType,
   weights: ReadonlyMap<string, number>,
   bursts7d: ReadonlyArray<StoredBurst>,
-  recent6h: ReadonlyArray<StoredBurst>,
   alert: NerfAlert | null,
   nowIso: string,
 ): ProviderTierSummary {
   const accepted7d = bursts7d.filter((b) => b.status === "accepted");
   const diagnostics7d = bursts7d.filter((b) => b.status === "web_bleed_diagnostic");
   const comm7d = filterMadOutliers(accepted7d, provider).accepted;
-  const recentComm = filterMadOutliers(
-    recent6h.filter((b) => b.status === "accepted"),
-    provider,
-  ).accepted;
 
-  const start = shiftIsoHours(nowIso, -30);
+  const since6h = shiftIsoHours(nowIso, -6);
+  const contributors6h = new Set(accepted7d.filter((b) => b.bucket_utc >= since6h).map((b) => b.contributor_hash));
+  const nowHours = contributors6h.size >= NOW_MIN_CONTRIBUTORS ? 6 : 24;
+  const cutoff = shiftIsoHours(nowIso, -nowHours);
+  const recentComm = filterMadOutliers(accepted7d.filter((b) => b.bucket_utc >= cutoff), provider).accepted;
+
+  // "Yesterday" is the same-length window exactly one day earlier.
+  const start = shiftIsoHours(nowIso, -24 - nowHours);
   const end = shiftIsoHours(nowIso, -24);
   const yesterday = filterMadOutliers(accepted7d.filter(b =>
     b.bucket_utc >= start && b.bucket_utc < end
   ), provider).accepted;
-  const cutoff = shiftIsoHours(nowIso, -6);
   const baseline = filterMadOutliers(accepted7d.filter(b => b.bucket_utc < cutoff), provider).accepted;
   const matched = pairedChanges(baseline, recentComm, weights);
   const daily = pairedChanges(yesterday, recentComm, weights);
-  const baseRaw = estimateWindowValue(matched.baselineRows, provider, { bootstrapSamples: 80, seed: 101 });
+  const hasMatched = matched.total >= HEADLINE_MIN_MATCHED;
+  const hasDaily = daily.total >= HEADLINE_MIN_MATCHED;
+  const baseRaw = hasMatched
+    ? estimateWindowValue(matched.baselineRows, provider, { bootstrapSamples: 80, seed: 101 })
+    : null;
+  const ratio = !hasMatched || matched.matchedDeltaPct === null || baseRaw === null ? null : 1 + matched.matchedDeltaPct / 100;
+  // With a ratio, only betaQ25 is read from the current fit, so its bootstrap CI is skipped.
+  const curOptions = { bootstrapSamples: ratio === null ? 80 : 0, seed: 103 };
   const curRaw =
-    matched.total >= 1
-      ? estimateWindowValue(matched.recentRows, provider, { bootstrapSamples: 80, seed: 103 })
-      : estimateWindowValue(recentComm.length > 0 ? recentComm : comm7d, provider, { bootstrapSamples: 80, seed: 103 });
+    hasMatched
+      ? estimateWindowValue(matched.recentRows, provider, curOptions)
+      : estimateWindowValue(recentComm.length > 0 ? recentComm : comm7d, provider, curOptions);
 
   const base = nullableEstimateFields(baseRaw);
-  const cur = nullableEstimateFields(curRaw);
+  const scaled = (v: number | null) => (v === null || ratio === null ? null : Number((v * ratio).toFixed(2)));
+  const fitted = nullableEstimateFields(curRaw);
+  // The CI and IQR scale with the baseline too: they bracket the shown value, but they do
+  // not include uncertainty in the paired change itself.
+  const cur = ratio === null ? fitted : {
+    ...fitted,
+    q25: scaled(base.q25),
+    q50: scaled(base.q50),
+    ciLow: scaled(base.ciLow),
+    ciHigh: scaled(base.ciHigh),
+    iqrLow: scaled(base.iqrLow),
+    iqrHigh: scaled(base.iqrHigh),
+  };
   return {
     provider,
     plan_tier: planTier,
     window_type: windowType,
-    delta_vs_yesterday_pct: daily.total >= 1 ? daily.matchedDeltaPct : null,
+    delta_vs_yesterday_pct: hasDaily ? daily.matchedDeltaPct : null,
     latest_community_q25_usd: cur.q25,
     latest_community_q50_usd: cur.q50,
     ci95_low_usd: cur.ciLow,
     ci95_high_usd: cur.ciHigh,
     iqr_p25_usd: cur.iqrLow,
     iqr_p75_usd: cur.iqrHigh,
-    baseline_7d_usd: matched.total >= 1 ? base.q25 : null,
-    delta_vs_7d_pct: matched.total >= 1 ? matched.matchedDeltaPct : null,
-    matched_delta_pct: matched.matchedDeltaPct,
+    baseline_7d_usd: hasMatched ? base.q25 : null,
+    delta_vs_7d_pct: hasMatched ? matched.matchedDeltaPct : null,
+    matched_delta_pct: hasMatched ? matched.matchedDeltaPct : null,
     unique_contributors_7d: new Set(comm7d.map((b) => b.contributor_hash)).size,
     accepted_bursts_7d: accepted7d.length,
     web_bleed_diagnostics_7d: diagnostics7d.length,
@@ -341,9 +446,11 @@ function readCachedJson<T>(
 
 /**
  * Hourly Cron Trigger job:
- * 1. Fits Q20/Q25/Q30/Q50 quantile regression + contributor bootstrap CIs per hourly slice.
+ * 1. Fits Q20/Q25/Q30/Q50 quantile regression + contributor bootstrap CIs per hourly point,
+ *    each over a trailing window of >= 5 installations (at most 24h).
  * 2. Runs rolling 7d vs 6h Nerf Shift Detection (canary + >=25 contributor quorum).
- * 3. Precomputes dashboard summary, timeseries, and heatmap JSON payloads into KV.
+ * 3. Builds headline summaries (6h "now" window, or 24h when < 10 installations reported).
+ * 4. Precomputes dashboard summary, timeseries, and heatmap JSON payloads into KV.
  */
 export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")(function* (
   nowIso?: string,
@@ -357,7 +464,11 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
   const ts = nowIso ?? formatUtcIso();
   const since30d = shiftIsoHours(ts, -30 * 24);
   const since7d = shiftIsoHours(ts, -7 * 24);
+  const since48h = shiftIsoHours(ts, -48);
   const since6h = shiftIsoHours(ts, -6);
+
+  // Reuse stored hourly rows older than 48h once v8 has already backfilled this catalog.
+  const hasWarmV8 = (yield* readCachedJson(cache, summaryKey(catalog.version), SummaryJsonCodec)) !== null;
 
   const allBursts = yield* store.queryBursts({ since_bucket_utc: since30d });
   const burstsBySlice = groupBySlice(allBursts);
@@ -372,33 +483,33 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
       const rawSlice = burstsBySlice.get(`${tierMeta.provider}|${tierMeta.tier}|${windowType}`);
       if (!rawSlice) continue;
       const weights = reporterWeights(rawSlice, ts);
-      const sliceBursts = catalog.priced(eligibleReports(rawSlice, ts, weights));
+      const sliceBursts = withinSliceBounds(catalog.priced(eligibleReports(rawSlice, ts, weights)), tierMeta.provider);
       if (!sliceBursts.length) continue;
       slicesProcessed += 1;
 
-      const upperBound = sliceUpperBoundUsd(sliceBursts, tierMeta.provider);
-      const byBucket = groupByBucket(sliceBursts);
-      const sortedBuckets = [...byBucket.keys()].sort();
-      const rows: Array<HourlyAggregateRow> = [];
-
-      for (const bucketUtc of sortedBuckets) {
-        const bucketBursts = byBucket.get(bucketUtc) ?? [];
-        const row = computeHourlyRow(
-          tierMeta.provider,
-          tierMeta.tier,
+      const storedOld = new Map<string, HourlyAggregateRow>();
+      if (hasWarmV8) {
+        const existing = yield* store.queryHourlyAggregates({
+          provider: tierMeta.provider,
+          planTier: tierMeta.tier,
           windowType,
-          bucketUtc,
-          bucketBursts,
-          ts,
-          upperBound,
-        );
-        rows.push(row);
-        hourlyRowsWritten += 1;
+          sinceBucketUtc: since30d,
+          pricingVersion: catalog.version,
+        });
+        for (const row of existing) {
+          if (row.bucket_utc < since48h) storedOld.set(row.bucket_utc, row);
+        }
       }
 
+      const rows = buildWindowedRows(tierMeta.provider, tierMeta.tier, windowType, sliceBursts, ts, "", storedOld);
+      const rowsToUpsert = hasWarmV8
+        ? rows.filter((r) => r.bucket_utc >= since48h || !storedOld.has(r.bucket_utc))
+        : rows;
+      hourlyRowsWritten += rowsToUpsert.length;
+
       // Send bounded JSON batches instead of one D1 request per historical hour.
-      for (let offset = 0; offset < rows.length; offset += 240) {
-        yield* store.upsertHourlyAggregates(rows.slice(offset, offset + 240), catalog.version);
+      for (let offset = 0; offset < rowsToUpsert.length; offset += 240) {
+        yield* store.upsertHourlyAggregates(rowsToUpsert.slice(offset, offset + 240), catalog.version);
       }
 
       const bursts7d = sliceBursts.filter((b) => b.bucket_utc >= since7d);
@@ -431,7 +542,6 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
         windowType,
         weights,
         bursts7d,
-        recent6h,
         alert,
         ts,
       );
@@ -665,21 +775,18 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   );
 
   const weights = reporterWeights(rawBursts, nowIso);
-  const allPriced = catalog.priced(eligibleReports(rawBursts, nowIso, weights));
-  const upperBound = sliceUpperBoundUsd(allPriced, params.provider);
+  const allPriced = withinSliceBounds(catalog.priced(eligibleReports(rawBursts, nowIso, weights)), params.provider);
   const bursts = allPriced.filter(b => b.bucket_utc >= since);
   // Older hours may predate this catalog and lie outside the hourly rebuild.
+  // Windows near `since` reach back up to 24h, so build from allPriced and emit from `since`.
   const currentRows = new Map(rows.map(row => [row.bucket_utc, row]));
-  const points = Array.from(groupByBucket(bursts), ([hour, group]) =>
-    toTimeseriesPoint(currentRows.get(hour) ??
-      computeHourlyRow(params.provider, params.planTier, params.windowType, hour, group, nowIso, upperBound)),
-  );
-  // Match the hourly job's exact 7d baseline and 6h current window regardless of display range (7d/30d/90d).
+  const points = buildWindowedRows(params.provider, params.planTier, params.windowType, allPriced, nowIso, since, currentRows)
+    .map(toTimeseriesPoint);
+  // Match the hourly job's exact 7d baseline and "now" window regardless of display range (7d/30d/90d).
   const since7d = shiftIsoHours(nowIso, -7 * 24);
-  const since6h = shiftIsoHours(nowIso, -6);
   const summary = buildProviderTierSummary(
     params.provider, params.planTier, params.windowType, weights,
-    bursts.filter(b => b.bucket_utc >= since7d), bursts.filter(b => b.bucket_utc >= since6h), null, nowIso,
+    bursts.filter(b => b.bucket_utc >= since7d), null, nowIso,
   );
   const response: TimeseriesResponse = {
     provider: params.provider,

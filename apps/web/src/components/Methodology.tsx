@@ -26,6 +26,7 @@ export function Methodology({ quorum }: { quorum: MethodologyResponse["quorum"] 
             <li>the last 6 hours with the previous 7 days</li>
           </ul>
         </dd>
+        <dd className="mt-1">When fewer than 10 installations reported in the last 6 hours, both use the last 24 hours instead. Each point on the history chart covers at least 5 installations, reaching back up to 24 hours.</dd>
       </div>
       <div>
         <dt className="font-medium">Report quality</dt>
