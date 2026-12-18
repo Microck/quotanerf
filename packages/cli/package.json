@@ -1,6 +1,6 @@
 {
   "name": "quotanerf",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "description": "Privacy-first AI subscription quota and silent-nerf tracker CLI",
   "license": "MIT",
   "type": "module",
