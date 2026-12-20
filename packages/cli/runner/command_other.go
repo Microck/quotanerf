@@ -39,3 +39,8 @@ func runnerDirectories() (string, string, error) {
 	}
 	return os.Args[1], os.Args[2], nil
 }
+
+// shellCommand matches Node's spawn(command, { shell: true }).
+func shellCommand(command string) *exec.Cmd {
+	return exec.Command("/bin/sh", "-c", command)
+}

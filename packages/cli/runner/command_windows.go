@@ -51,8 +51,9 @@ func privateUsageDir(dir string) bool {
 	return err == nil && sd.String() != "" && strings.Replace(sd.String(), "D:PAI(", "D:P(", 1) == expected.String()
 }
 
+const createNoWindow = 0x08000000
+
 func backgroundCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
-	const createNoWindow = 0x08000000
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
 	return cmd
@@ -78,4 +79,15 @@ func runnerDirectories() (string, string, error) {
 		return "", "", err
 	}
 	return settings.ConfigDir, data, nil
+}
+
+// shellCommand matches Node's spawn(command, { shell: true, windowsHide: true }).
+func shellCommand(command string) *exec.Cmd {
+	shell := os.Getenv("ComSpec")
+	if shell == "" {
+		shell = "cmd.exe"
+	}
+	cmd := exec.Command(shell)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + shell + `" /d /s /c "` + command + `"`, CreationFlags: createNoWindow}
+	return cmd
 }
