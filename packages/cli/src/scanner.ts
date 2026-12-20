@@ -33,7 +33,7 @@ import {
   type StoredQuotaAnchor,
   type StoredTurnEvent,
 } from "./config.ts";
-import { agyEnvironment, pollAgyUsageCli, scanAntigravityLogs } from "./parsers/antigravity.ts";
+import { managedBrain, pollAgyUsageCli, resolveAgyCommand, scanAntigravityLogs } from "./parsers/antigravity.ts";
 import { queryClaude, scanClaudeLogs } from "./parsers/claude.ts";
 import { scanCodexLogs } from "./parsers/codex.ts";
 import { OmpSeenStore, pollOmpUsageCli, scanOmpLogs } from "./parsers/omp.ts";
@@ -67,12 +67,24 @@ async function dirExists(dirPath: string): Promise<boolean> {
 
 async function commandMissing(code: string | undefined, binary: string, env: NodeJS.ProcessEnv) {
   if (code !== "EACCES") return code === "ENOENT";
+  if (path.isAbsolute(binary)) {
+    const entry = await stat(binary).catch(() => undefined);
+    return !entry?.isFile();
+  }
   // A directory named like the command on PATH also causes EACCES on Unix.
   for (const dir of (env["PATH"] ?? "").split(path.delimiter)) {
     const entry = await stat(path.join(dir, binary)).catch(() => undefined);
     if (entry?.isFile()) return false;
   }
   return true;
+}
+
+async function hasProviderLogs(provider: Provider, logDir: string | undefined, homeDir: string | undefined): Promise<boolean> {
+  if (logDir !== undefined && await dirExists(logDir)) return true;
+  if (provider === "antigravity" && homeDir !== undefined) {
+    return (await managedBrain(homeDir)) !== undefined;
+  }
+  return false;
 }
 
 export async function detectInstalledClis(
@@ -90,31 +102,33 @@ export async function detectInstalledClis(
 
   return Promise.all(
     candidates.map(async (item): Promise<DetectedProviderCli> => {
-      const env = item.provider === "antigravity" ? await agyEnvironment(paths?.homeDir) : process.env;
+      const agy = item.provider === "antigravity" ? await resolveAgyCommand(paths?.homeDir) : undefined;
+      const execBinary = agy?.binary ?? item.binary;
+      const displayBinary = agy ? path.basename(agy.binary) : item.binary;
       try {
         const out = item.provider === "claude"
           ? await queryClaude(["--version"], 2500)
-          : await execFileAsync(item.binary, ["--version"], { env, timeout: 2500, windowsHide: true });
+          : await execFileAsync(execBinary, ["--version"], { env: process.env, timeout: 2500, windowsHide: true });
         const firstLine = (out.stdout.trim() || out.stderr.trim()).split("\n")[0] ?? "";
         return {
           provider: item.provider,
-          binary: item.binary,
+          binary: displayBinary,
           source: "cli",
           notice: "npmLauncher" in out ? "Using Claude’s npm launcher. Check your installation with claude --version." : undefined,
           version: firstLine.length > 0 ? firstLine : null,
         };
       } catch (error) {
-        const logsFound = item.logDir !== undefined && await dirExists(item.logDir);
+        const logsFound = await hasProviderLogs(item.provider, item.logDir, paths?.homeDir);
         const code = error instanceof Error && "code" in error && Schema.is(Schema.String)(error.code) ? error.code : undefined;
-        if (!await commandMissing(code, item.binary, env)) {
+        if (!await commandMissing(code, execBinary, process.env)) {
           return {
-            provider: item.provider, binary: item.binary, source: "broken", version: null, hasLocalData: logsFound,
-            notice: `Run ${item.binary} --version to see the error, then repair the installation.`,
+            provider: item.provider, binary: displayBinary, source: "broken", version: null, hasLocalData: logsFound,
+            notice: `Run ${displayBinary} --version to see the error, then repair the installation.`,
           };
         }
         return {
           provider: item.provider,
-          binary: item.binary,
+          binary: displayBinary,
           source: logsFound ? "data_only" : "not_detected",
           version: null,
         };

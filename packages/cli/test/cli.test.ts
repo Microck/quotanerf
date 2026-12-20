@@ -3,7 +3,7 @@ import { claudePlanFromStatus, detectClaudePlan, detectClaudeTeam } from "../src
 import { generateKeyPairSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { copyFile, appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { configureAgyStatus } from "../src/parsers/antigravity.ts";
+import { configureAgyStatus, managedBrain, managedUsageHome, resolveAgyCommand } from "../src/parsers/antigravity.ts";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,6 +14,7 @@ import {
   assertPathNotCredential,
   buildSchedulerArtifacts,
   buildSettledBursts,
+  detectInstalledClis,
   installClaudeStatusLineHook,
   installPiExtension,
   OMP_SEEN_LIMIT,
@@ -530,6 +531,194 @@ describe("Harness detection", () => {
     } finally {
       if (previousPath === undefined) delete process.env["PATH"];
       else process.env["PATH"] = previousPath;
+    }
+  });
+
+  it("detects T3-managed antigravity binaries, rejects invalid manifests, and treats managedBrain as data_only", async () => {
+    const homeDir = await makeTempWorkspace();
+    const paths = resolveCliPaths({
+      homeDir,
+      configDir: path.join(homeDir, "config"),
+      dataDir: path.join(homeDir, "data"),
+      codexHome: path.join(homeDir, "codex"),
+      claudeConfigDir: path.join(homeDir, "claude"),
+      antigravityHome: path.join(homeDir, "agy"),
+    });
+    const previousPath = process.env["PATH"];
+    try {
+      process.env["PATH"] = homeDir;
+
+      const agyStatus = async () =>
+        (await detectInstalledClis(paths)).find((entry) => entry.provider === "antigravity");
+
+      expect((await agyStatus())?.source).toBe("not_detected");
+
+      // T3 managedBrain counts as local data even when ~/.gemini/antigravity-cli/brain is absent.
+      const profile1 = path.join(homeDir, ".t3", "userdata", "providers", "antigravity", "1".repeat(64));
+      const brain1 = path.join(profile1, "antigravity-acp", "brain");
+      await mkdir(brain1, { recursive: true });
+      expect(await managedBrain(homeDir)).toBe(brain1);
+      expect((await agyStatus())?.source).toBe("data_only");
+
+      // Multiple managed profiles must not be combined.
+      const profile2 = path.join(homeDir, ".t3", "userdata", "providers", "antigravity", "2".repeat(64));
+      await mkdir(path.join(profile2, "antigravity-acp", "brain"), { recursive: true });
+      expect(await managedBrain(homeDir)).toBeUndefined();
+      expect((await agyStatus())?.source).toBe("not_detected");
+      await rm(profile2, { recursive: true, force: true });
+      expect((await agyStatus())?.source).toBe("data_only");
+
+      // T3 binary named `antigravity` works without .install-complete.json and with it.
+      const root = path.join(homeDir, ".t3", "tools", "antigravity-acp", process.platform + "-" + process.arch);
+      const release = "c".repeat(64);
+      const dir = path.join(root, "versions", release);
+      const exeName = process.platform === "win32" ? "antigravity.exe" : "antigravity";
+      await mkdir(dir, { recursive: true });
+      await copyFile(process.execPath, path.join(dir, exeName));
+      await writeFile(path.join(root, "active.json"), JSON.stringify({ releaseId: release }));
+
+      const withoutManifest = await agyStatus();
+      expect(withoutManifest?.source).toBe("cli");
+      expect(withoutManifest?.binary).toBe(exeName);
+
+      await writeFile(
+        path.join(dir, ".install-complete.json"),
+        JSON.stringify({ releaseId: release, version: "1.6.1", executable: { name: "antigravity" } }),
+      );
+      expect((await agyStatus())?.source).toBe("cli");
+
+      // Path traversal or invalid executable names in .install-complete.json must be rejected.
+      for (const badName of ["../outside", "sub/antigravity", "..\\evil.exe", "..", ""]) {
+        await writeFile(
+          path.join(dir, ".install-complete.json"),
+          JSON.stringify({ releaseId: release, executable: { name: badName } }),
+        );
+        expect((await agyStatus())?.source).toBe("data_only");
+      }
+
+      // Restore valid manifest, then check invalid releaseId rejection.
+      await writeFile(
+        path.join(dir, ".install-complete.json"),
+        JSON.stringify({ releaseId: release, executable: { name: "antigravity" } }),
+      );
+      await writeFile(path.join(root, "active.json"), JSON.stringify({ releaseId: "../outside" }));
+      expect((await agyStatus())?.source).toBe("data_only");
+      await writeFile(path.join(root, "active.json"), JSON.stringify({ releaseId: release }));
+
+      // Standalone `agy` on PATH takes precedence over the T3-managed binary.
+      const standaloneAgy = path.join(homeDir, process.platform === "win32" ? "agy.exe" : "agy");
+      await copyFile(process.execPath, standaloneAgy);
+      expect(await resolveAgyCommand(homeDir)).toEqual({ binary: "agy", managed: false });
+    } finally {
+      if (previousPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = previousPath;
+    }
+  });
+
+  it("polls T3-managed and standalone Antigravity via T3 usage-home with isolated env", async () => {
+    if (process.platform === "win32") return;
+    const homeDir = await makeTempWorkspace();
+    const paths = testPaths(homeDir);
+    const profileDir = path.join(homeDir, ".t3", "userdata", "providers", "antigravity", "d".repeat(64));
+    const usageHome = path.join(profileDir, "usage-home");
+    await mkdir(path.join(usageHome, ".gemini", "antigravity-cli"), { recursive: true });
+    expect(await managedUsageHome(homeDir)).toBe(usageHome);
+
+    const sampleUsage = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          plan: "Google AI Pro",
+          groups: [
+            {
+              buckets: [
+                { id: "gemini-5h", remaining_fraction: 0.75, reset_time: "2026-12-19T17:00:00Z" },
+                { id: "gemini-weekly", remaining_fraction: 0.6, reset_time: "2026-12-26T00:00:00Z" },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const fakeCliScript = [
+      "#!/bin/sh",
+      'if [ "$1" = "--version" ]; then echo "1.6.1"; exit 0; fi',
+      'if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then',
+      `  if [ "$HOME" = "${usageHome}" ] && [ -z "$GEMINI_HOME" ] && [ -z "$ANTIGRAVITY_APP_DATA_DIR" ]; then`,
+      `    printf '%s\\n' '${sampleUsage}'`,
+      "    exit 0",
+      "  fi",
+      '  echo "Error: Please sign in to view account usage." >&2',
+      "  exit 1",
+      "fi",
+      "exit 1",
+      "",
+    ].join("\n");
+
+    const root = path.join(homeDir, ".t3", "tools", "antigravity-acp", process.platform + "-" + process.arch);
+    const release = "e".repeat(64);
+    const releaseDir = path.join(root, "versions", release);
+    await mkdir(releaseDir, { recursive: true });
+    await writeFile(path.join(releaseDir, "antigravity"), fakeCliScript, { mode: 0o755 });
+    await writeFile(
+      path.join(releaseDir, ".install-complete.json"),
+      JSON.stringify({ releaseId: release, version: "1.6.1", executable: { name: "antigravity" } }),
+    );
+    await writeFile(path.join(root, "active.json"), JSON.stringify({ releaseId: release }));
+
+    const prevPath = process.env["PATH"];
+    const prevGeminiHome = process.env["GEMINI_HOME"];
+    const prevAppData = process.env["ANTIGRAVITY_APP_DATA_DIR"];
+    try {
+      process.env["PATH"] = homeDir;
+      process.env["GEMINI_HOME"] = "/stale/gemini-home";
+      process.env["ANTIGRAVITY_APP_DATA_DIR"] = "/stale/app-data";
+
+      // 1. T3-managed `antigravity` succeeds via usage-home with GEMINI_HOME & ANTIGRAVITY_APP_DATA_DIR unset.
+      const managedReadings = await pollAgyUsageCli(
+        paths.antigravityQuotaFile,
+        new Date("2026-12-19T12:00:00Z"),
+        homeDir,
+      );
+      expect(managedReadings).toHaveLength(2);
+      expect(managedReadings[0]).toMatchObject({
+        provider: "antigravity",
+        window_type: "5h",
+        used_percent: 25,
+        cli_version: "1.6.1",
+        detected_plan_tier: "google_ai_pro_20",
+      });
+      expect(managedReadings[1]).toMatchObject({
+        window_type: "7d",
+        used_percent: 40,
+      });
+
+      // 2. Standalone `agy` on PATH whose default HOME is signed out falls back to usage-home.
+      await writeFile(path.join(homeDir, "agy"), fakeCliScript, { mode: 0o755 });
+      const standaloneQuotaFile = path.join(paths.dataDir, "quota-antigravity-standalone.jsonl");
+      const fallbackReadings = await pollAgyUsageCli(
+        standaloneQuotaFile,
+        new Date("2026-12-19T12:05:00Z"),
+        homeDir,
+      );
+      expect(fallbackReadings).toHaveLength(2);
+      expect(fallbackReadings[0]?.used_percent).toBe(25);
+      const written = await readFile(standaloneQuotaFile, "utf8");
+      expect(written.trim().split("\n")).toHaveLength(2);
+
+      // 3. Symlinked usage-home must be rejected.
+      const externalDir = await makeTempWorkspace();
+      await rm(usageHome, { recursive: true, force: true });
+      await symlink(externalDir, usageHome);
+      expect(await managedUsageHome(homeDir)).toBeUndefined();
+    } finally {
+      if (prevPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = prevPath;
+      if (prevGeminiHome === undefined) delete process.env["GEMINI_HOME"];
+      else process.env["GEMINI_HOME"] = prevGeminiHome;
+      if (prevAppData === undefined) delete process.env["ANTIGRAVITY_APP_DATA_DIR"];
+      else process.env["ANTIGRAVITY_APP_DATA_DIR"] = prevAppData;
     }
   });
 });

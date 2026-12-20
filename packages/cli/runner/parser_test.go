@@ -192,21 +192,213 @@ func TestManagedAgy(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	name := "agy"
+	suffix := ""
 	if runtime.GOOS == "windows" {
-		name += ".exe"
+		suffix = ".exe"
 	}
-	binary := filepath.Join(dir, name)
-	if err := os.WriteFile(binary, nil, 0700); err != nil {
+	agyBinary := filepath.Join(dir, "agy"+suffix)
+	if err := os.WriteFile(agyBinary, nil, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct{ id, want string }{{id, binary}, {"../outside", ""}, {strings.Repeat("b", 64), ""}} {
+	for _, test := range []struct{ id, want string }{{id, agyBinary}, {"../outside", ""}, {strings.Repeat("b", 64), ""}} {
 		if err := os.WriteFile(filepath.Join(root, "active.json"), []byte(`{"releaseId":"`+test.id+`"}`), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if got := resolveAgy(); got != test.want {
 			t.Fatalf("got %q, want %q", got, test.want)
 		}
+	}
+
+	// T3 binary named `antigravity` works without .install-complete.json and with it.
+	if err := os.Remove(agyBinary); err != nil {
+		t.Fatal(err)
+	}
+	antigravityBinary := filepath.Join(dir, "antigravity"+suffix)
+	if err := os.WriteFile(antigravityBinary, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "active.json"), []byte(`{"releaseId":"`+id+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, managed := resolveAgyTarget(home); got != antigravityBinary || !managed {
+		t.Fatalf("without manifest: got (%q, %v), want (%q, true)", got, managed, antigravityBinary)
+	}
+
+	manifestPath := filepath.Join(dir, ".install-complete.json")
+	if err := os.WriteFile(manifestPath, []byte(`{"releaseId":"`+id+`","version":"1.6.1","executable":{"name":"antigravity"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, managed := resolveAgyTarget(home); got != antigravityBinary || !managed {
+		t.Fatalf("with manifest: got (%q, %v), want (%q, true)", got, managed, antigravityBinary)
+	}
+
+	// Path traversal or invalid executable.name in .install-complete.json must be rejected.
+	for _, badName := range []string{"../evil", "sub/antigravity", `..\evil.exe`, "..", ""} {
+		payload, _ := json.Marshal(map[string]any{"releaseId": id, "executable": map[string]string{"name": badName}})
+		if err := os.WriteFile(manifestPath, payload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolveAgy(); got != "" {
+			t.Fatalf("bad executable.name %q resolved to %q, want empty", badName, got)
+		}
+	}
+
+	// Restore valid manifest, then verify standalone `agy` on PATH takes precedence.
+	if err := os.WriteFile(manifestPath, []byte(`{"releaseId":"`+id+`","executable":{"name":"antigravity"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	standalone := filepath.Join(home, "agy"+suffix)
+	if err := os.WriteFile(standalone, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got, managed := resolveAgyTarget(home); got != standalone || managed {
+		t.Fatalf("standalone precedence: got (%q, %v), want (%q, false)", got, managed, standalone)
+	}
+}
+
+func TestAgyUsageEnvAndManagedProfiles(t *testing.T) {
+	home := t.TempDir()
+	profile1 := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", strings.Repeat("1", 64))
+	usageHome := filepath.Join(profile1, "usage-home")
+	brainDir := filepath.Join(profile1, "antigravity-acp", "brain")
+	if err := os.MkdirAll(usageHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(brainDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := managedUsageHome(home); got != usageHome {
+		t.Fatalf("managedUsageHome = %q, want %q", got, usageHome)
+	}
+	if got := managedBrain(home); got != brainDir {
+		t.Fatalf("managedBrain = %q, want %q", got, brainDir)
+	}
+
+	// Multiple 64-hex profiles must be rejected.
+	profile2 := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", strings.Repeat("2", 64))
+	if err := os.MkdirAll(filepath.Join(profile2, "usage-home"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := managedUsageHome(home); got != "" {
+		t.Fatalf("expected empty managedUsageHome with multiple profiles, got %q", got)
+	}
+	if err := os.RemoveAll(profile2); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GEMINI_HOME", "/stale/gemini")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "/stale/app-data")
+	env := agyUsageEnv(usageHome)
+	var sawHome, sawUserProfile bool
+	for _, entry := range env {
+		key, val, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "GEMINI_HOME", "ANTIGRAVITY_APP_DATA_DIR":
+			t.Fatalf("expected %s to be stripped from agyUsageEnv", key)
+		case "HOME":
+			if val != usageHome {
+				t.Fatalf("HOME = %q, want %q", val, usageHome)
+			}
+			sawHome = true
+		case "USERPROFILE":
+			if runtime.GOOS == "windows" {
+				if val != usageHome {
+					t.Fatalf("USERPROFILE = %q, want %q", val, usageHome)
+				}
+				sawUserProfile = true
+			}
+		}
+	}
+	if !sawHome || (runtime.GOOS == "windows" && !sawUserProfile) {
+		t.Fatalf("missing expected home env vars: sawHome=%v sawUserProfile=%v", sawHome, sawUserProfile)
+	}
+}
+
+func TestPollAgyUsageManagedUsageHomeFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake CLI requires Unix")
+	}
+	home := t.TempDir()
+	profileDir := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", strings.Repeat("d", 64))
+	usageHome := filepath.Join(profileDir, "usage-home")
+	if err := os.MkdirAll(filepath.Join(usageHome, ".gemini", "antigravity-cli"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	sampleUsage := `{"status":"SUCCESS","command":{"name":"usage","data":{"plan":"Google AI Pro","groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75,"reset_time":"2026-12-19T17:00:00Z"},{"id":"gemini-weekly","remaining_fraction":0.60,"reset_time":"2026-12-26T00:00:00Z"}]}]}}}`
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.6.1"; exit 0; fi
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  if [ "$HOME" = "%s" ] && [ -z "$GEMINI_HOME" ] && [ -z "$ANTIGRAVITY_APP_DATA_DIR" ]; then
+    printf '%%s\n' '%s'
+    exit 0
+  fi
+  echo "Error: Please sign in to view account usage." >&2
+  exit 1
+fi
+exit 1
+`, usageHome, sampleUsage)
+
+	root := agyToolRoot(home)
+	release := strings.Repeat("e", 64)
+	releaseDir := filepath.Join(root, "versions", release)
+	if err := os.MkdirAll(releaseDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(releaseDir, "antigravity"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(releaseDir, ".install-complete.json"), []byte(`{"releaseId":"`+release+`","version":"1.6.1","executable":{"name":"antigravity"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "active.json"), []byte(`{"releaseId":"`+release+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	t.Setenv("GEMINI_HOME", "/stale/gemini-home")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "/stale/app-data")
+
+	// 1. Managed `antigravity` polls via usage-home with GEMINI_HOME & ANTIGRAVITY_APP_DATA_DIR unset.
+	quotaFile := filepath.Join(home, "data", "quota-antigravity.jsonl")
+	if err := pollAgyUsageCliForHome(quotaFile, home); err != nil {
+		t.Fatalf("pollAgyUsageCliForHome failed: %v", err)
+	}
+	quotas, err := readStoredQuotaFile("antigravity", quotaFile, newCursorStore(nil), make([]byte, 8192))
+	if err != nil {
+		t.Fatalf("readStoredQuotaFile failed: %v", err)
+	}
+	if len(quotas) != 2 || quotas[0].WindowType != "5h" || quotas[0].UsedPercent != 25 || quotas[0].CliVersion != "1.6.1" || quotas[0].DetectedPlanTier != "google_ai_pro_20" {
+		t.Fatalf("unexpected managed quotas: %+v", quotas)
+	}
+
+	// 2. Standalone `agy` on PATH falls back to usage-home when normal HOME is signed out.
+	if err := os.WriteFile(filepath.Join(home, "agy"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	standaloneQuotaFile := filepath.Join(home, "data", "quota-antigravity-standalone.jsonl")
+	if err := pollAgyUsageCliForHome(standaloneQuotaFile, home); err != nil {
+		t.Fatalf("standalone fallback pollAgyUsageCliForHome failed: %v", err)
+	}
+	fallbackQuotas, err := readStoredQuotaFile("antigravity", standaloneQuotaFile, newCursorStore(nil), make([]byte, 8192))
+	if err != nil {
+		t.Fatalf("readStoredQuotaFile failed: %v", err)
+	}
+	if len(fallbackQuotas) != 2 || fallbackQuotas[1].WindowType != "7d" || fallbackQuotas[1].UsedPercent != 40 {
+		t.Fatalf("unexpected fallback quotas: %+v", fallbackQuotas)
+	}
+
+	// 3. Symlinked usage-home must be rejected.
+	external := t.TempDir()
+	if err := os.RemoveAll(usageHome); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, usageHome); err != nil {
+		t.Skip(err)
+	}
+	if got := managedUsageHome(home); got != "" {
+		t.Fatalf("expected symlinked usage-home to be rejected, got %q", got)
 	}
 }
 

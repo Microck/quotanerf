@@ -95,7 +95,7 @@ func scanSources(p Paths, state *State, proxy bool) ([]Turn, []Quota, map[string
 		quotas = slices.DeleteFunc(quotas, func(q Quota) bool { return q.TimestampMs <= state.LocalSinceMs })
 	}
 
-	if err := pollAgyUsageCli(p.AntigravityQuotaFile); err != nil {
+	if err := pollAgyUsageCliForHome(p.AntigravityQuotaFile, p.HomeDir); err != nil {
 		return nil, nil, nil, err
 	}
 	agyTurns, agyQuotas, err := scanAntigravityLogs(p, cursors, chunkBuf)
