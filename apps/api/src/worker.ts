@@ -10,6 +10,7 @@ import {
 import { httpAlertWebhookLayer } from "./adapters/memory.ts";
 import { QuotaNerfCache, QuotaNerfDb, QuotaNerfSnapshots } from "./resources.ts";
 import { handleApiRequest } from "./router.ts";
+import { runAccountTagRetention } from "./services/account-tags.ts";
 import { runHourlyAggregation, runNightlySnapshotExport } from "./services/aggregator.ts";
 import { bootstrapPrices } from "./services/catalog.ts";
 import { runMaintenance } from "./services/maintenance.ts";
@@ -60,6 +61,11 @@ export default Cloudflare.Worker(
     yield* Cloudflare.Workers.cron("0 * * * *", (controller) =>
       Effect.gen(function* () {
         const nowIso = formatUtcIso(new Date(controller.scheduledTime));
+        // Retire expired account tags first, so this run already sees their reassigned reports.
+        yield* runAccountTagRetention(nowIso).pipe(
+          Effect.provide(requestLayer),
+          Effect.catch((err) => Effect.logError("Account tag retention failed: " + err.message)),
+        );
         const catalog = yield* bootstrapPrices(nowIso).pipe(
           Effect.provide(requestLayer),
           Effect.catch((err) => Effect.logError("Price bootstrap failed: " + err.message)),

@@ -5,8 +5,10 @@ import {
   floorToUtcHourIso,
   formatUtcIso,
   isPlanTierForProvider,
+  overlappingAccountBursts,
   sha256Hex,
   serializeCanonicalTelemetryPayload,
+  totalTokensOf,
   type ExistingBurstInterval,
   type IngestBurstOutcome,
   type StoredBurst,
@@ -16,7 +18,9 @@ import { AuthError, BurstStore } from "./storage.ts";
 
 const SIGNATURE_MAX_SKEW_MS = 10 * 60 * 1000;
 const SYBIL_CAP_REASON =
-  "Sybil cap: at most 1 accepted vote per contributor per (provider, plan_tier, window_type, hour)";
+  "Sybil cap: at most 1 accepted vote per installation or account per (provider, plan_tier, window_type, hour)";
+const ACCOUNT_OVERLAP_REASON =
+  "overlaps a report from another installation on the same account, so neither has all the tokens";
 
 function toStoredBurst(
   id: string,
@@ -27,7 +31,7 @@ function toStoredBurst(
   canonicalResetsBucket: string,
   payload: TelemetryPayload,
 ): StoredBurst {
-  return {
+  const stored: StoredBurst = {
     id,
     contributor_hash: contributorHash,
     status,
@@ -52,7 +56,60 @@ function toStoredBurst(
     delta_reasoning_tokens: payload.delta_reasoning_tokens,
     turns: payload.turns,
   };
+  return payload.account_tag === undefined ? stored : { ...stored, account_tag: payload.account_tag };
 }
+
+const secondFloorIso = (ms: number) => formatUtcIso(new Date(Math.floor(ms / 1000) * 1000));
+
+/**
+ * Exclude both sides when another installation of the same account was busy during this
+ * report: each one paired the account-wide quota change with only its own tokens. This runs
+ * after the insert, so of two concurrent uploads the later query always sees the other row.
+ * Returns true when the incoming report now counts as overlap_excluded.
+ */
+const excludeAccountOverlaps = Effect.fn("Ingestion.excludeAccountOverlaps")(function* (
+  stored: StoredBurst,
+  voteConflict: boolean,
+) {
+  if (stored.account_tag === undefined) return false;
+  const store = yield* BurstStore;
+  const startMs = Date.parse(stored.start_ts);
+  const endMs = Date.parse(stored.end_ts);
+  // Whole-second bounds widened by 1s keep the string comparison in SQL safe; the exact
+  // check happens in overlappingAccountBursts.
+  const sameAccount = yield* store.findAccountBursts({
+    accountTag: stored.account_tag,
+    excludeContributor: stored.contributor_hash,
+    sinceIso: secondFloorIso(startMs - 1000),
+    untilIso: secondFloorIso(endMs + 2000),
+  });
+  const overlaps = overlappingAccountBursts({ ...stored, local_tokens: totalTokensOf(stored) }, sameAccount);
+  if (overlaps.length === 0) return false;
+  yield* store.excludeAccountOverlaps([stored.id, ...overlaps.map((b) => b.id)], voteConflict ? stored.id : null);
+  return stored.status === "accepted" || voteConflict;
+});
+
+/**
+ * Insert one classified report. SQL partial unique indexes atomically enforce at most 1
+ * accepted community vote per installation, and per account tag, per hour/slice. A retry
+ * returns the stored status; a new tagged report then gets the same-account overlap check.
+ */
+const insertWithAccountChecks = Effect.fn("Ingestion.insert")(function* (
+  stored: StoredBurst,
+  reason: string | undefined,
+) {
+  const store = yield* BurstStore;
+  const insertOutcome = yield* store.insertBurst(stored);
+  if (insertOutcome.kind === "replayed") {
+    return { status: insertOutcome.previousStatus, reason: undefined, replayed: true };
+  }
+  const voteConflict = insertOutcome.kind === "hourly_vote_conflict";
+  const status = voteConflict ? "outlier_excluded" : stored.status;
+  if (yield* excludeAccountOverlaps({ ...stored, status }, voteConflict)) {
+    return { status: "overlap_excluded" as const, reason: ACCOUNT_OVERLAP_REASON, replayed: false };
+  }
+  return { status, reason: voteConflict ? SYBIL_CAP_REASON : reason, replayed: false };
+});
 
 /**
  * Ingest a community telemetry batch with strict allowlist validation,
@@ -145,19 +202,12 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
       payload,
     );
 
-    // SQL partial unique index atomically enforces at most 1 accepted community vote per hour/slice.
-    const insertOutcome = yield* store.insertBurst(stored);
-    if (insertOutcome.kind === "replayed") {
-      finalStatus = insertOutcome.previousStatus;
-      finalReason = undefined;
-    } else if (insertOutcome.kind === "hourly_vote_conflict") {
-      finalStatus = "outlier_excluded";
-      finalReason = SYBIL_CAP_REASON;
-    }
+    const saved = yield* insertWithAccountChecks(stored, finalReason);
+    finalStatus = saved.status;
+    finalReason = saved.reason;
 
-    if (insertOutcome.kind !== "replayed" && payload.end_ts >= lookbackIso) {
+    if (!saved.replayed && payload.end_ts >= lookbackIso) {
       recentIntervals.push({
-        machine_id: payload.machine_id,
         window_resets_at_bucket: canonicalResetsBucket,
         start_ts: payload.start_ts,
         end_ts: payload.end_ts,

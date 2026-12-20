@@ -18,6 +18,7 @@ import {
   type TelemetryPayload,
 } from "@quotanerf/shared";
 import {
+  BurstStore,
   buildMethodologyDocument,
   InMemoryRateLimiter,
   createSqliteBurstStore,
@@ -33,6 +34,7 @@ import {
 } from "../src/index.ts";
 import { bootstrapPrices } from "../src/services/catalog.ts";
 import { buildProviderTierSummary, withinSliceBounds } from "../src/services/aggregator.ts";
+import { accountOwners, accountTagExpiryMs, countAccountsOnce, runAccountTagRetention } from "../src/services/account-tags.ts";
 import { runMaintenance } from "../src/services/maintenance.ts";
 
 const activeServers: Array<Server> = [];
@@ -205,7 +207,9 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(ingestJson.diagnostics).toBe(1);
       expect(ingestJson.excluded).toBe(2);
       expect(ingestJson.outcomes[1]?.reason).toContain("Sybil cap");
-      expect(ingestJson.outcomes[2]?.status).toBe("overlap_excluded");
+      // A second machine_id under the same installation key is just another vote in that hour.
+      expect(ingestJson.outcomes[2]?.status).toBe("outlier_excluded");
+      expect(ingestJson.outcomes[2]?.reason).toContain("Sybil cap");
       expect(ingestJson.outcomes[3]?.status).toBe("web_bleed_diagnostic");
 
       sqlite.db.prepare("UPDATE raw_bursts SET received_at = ?").run(new Date(Date.now() - 60_000).toISOString());
@@ -732,3 +736,190 @@ function storedRun(id: string, contributor: string, bucket: string, deltaPct: nu
     id, contributor_hash: contributor, status: "accepted", delta_cache_write_tokens: 0, received_at: end,
   };
 }
+
+describe("Account tag", () => {
+  const TAG = "5e".repeat(32);
+  const OTHER_TAG = "a7".repeat(32);
+
+  function setup() {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    const limits = { authLimiter: new InMemoryRateLimiter(100, 60_000), writeLimiter: new InMemoryRateLimiter(100, 60_000) };
+    const call = (req: Request) => Effect.runPromise(handleApiRequest(req, limits).pipe(Effect.provide(appLayer)));
+    const upload = async (key: string, bursts: ReadonlyArray<TelemetryPayload>) => {
+      const body = JSON.stringify({ bursts });
+      const res = await call(new Request("http://local/api/v1/ingest", {
+        method: "POST", headers: { authorization: signReport(key, body) }, body,
+      }));
+      expect(res.status).toBe(200);
+      return decodeResponse(res, IngestResponse);
+    };
+    const statusOf = (start: string, machine: string) =>
+      sqlite.db.prepare("SELECT status FROM raw_bursts WHERE start_ts = ? AND machine_id = ?").get(start, machine)?.["status"];
+    return { sqlite, appLayer, call, upload, statusOf };
+  }
+  const newKey = () => generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" }).toString("hex");
+  const LAPTOP = "11111111-1111-4111-8111-111111111111";
+  const DESKTOP = "22222222-2222-4222-8222-222222222222";
+  const idle = { delta_input_tokens: 0, delta_cached_tokens: 0, delta_output_tokens: 0, delta_reasoning_tokens: 0, turns: 0 };
+
+  it("excludes both overlapping reports of one account from different installations", async () => {
+    const { sqlite, upload, statusOf } = setup();
+    try {
+      const laptop = newKey();
+      const desktop = newKey();
+      const first = await upload(laptop, [makeBurstPayload({ account_tag: TAG })]);
+      expect(first.outcomes[0]?.status).toBe("accepted");
+
+      // The desktop only saw quota move: it was idle, so the laptop's report is complete.
+      const bleed = await upload(desktop, [makeBurstPayload({
+        machine_id: DESKTOP, account_tag: TAG, start_ts: "2026-12-15T14:10:00Z", end_ts: "2026-12-15T14:20:00Z", delta_pct: 4, ...idle,
+      })]);
+      expect(bleed.outcomes[0]?.status).toBe("web_bleed_diagnostic");
+      expect(statusOf("2026-12-15T14:05:00Z", LAPTOP)).toBe("accepted");
+
+      // Both machines were busy: the stored report is excluded too, not only the new one.
+      const busy = await upload(desktop, [makeBurstPayload({
+        machine_id: DESKTOP, account_tag: TAG, start_ts: "2026-12-15T14:15:00Z", end_ts: "2026-12-15T14:35:00Z",
+      })]);
+      expect(busy.outcomes[0]).toMatchObject({ status: "overlap_excluded", reason: expect.stringContaining("same account") });
+      expect(statusOf("2026-12-15T14:05:00Z", LAPTOP)).toBe("overlap_excluded");
+
+      // Different accounts, same time: independent.
+      const stranger = await upload(newKey(), [makeBurstPayload({
+        machine_id: "33333333-3333-4333-8333-333333333333", account_tag: OTHER_TAG, start_ts: "2026-12-15T14:10:00Z", end_ts: "2026-12-15T14:30:00Z",
+      })]);
+      expect(stranger.outcomes[0]?.status).toBe("accepted");
+
+      // Same account at different times: accepted, but one account has one vote per hour.
+      const hour = { bucket_utc: "2026-12-15T16:00:00Z", account_tag: TAG };
+      const later = await upload(desktop, [makeBurstPayload({ ...hour, machine_id: DESKTOP, start_ts: "2026-12-15T16:00:00Z", end_ts: "2026-12-15T16:20:00Z" })]);
+      expect(later.outcomes[0]?.status).toBe("accepted");
+      const sameHour = await upload(laptop, [makeBurstPayload({ ...hour, start_ts: "2026-12-15T16:30:00Z", end_ts: "2026-12-15T16:45:00Z" })]);
+      expect(sameHour.outcomes[0]).toMatchObject({ status: "outlier_excluded", reason: expect.stringContaining("account") });
+      const nextHour = await upload(laptop, [makeBurstPayload({
+        account_tag: TAG, bucket_utc: "2026-12-15T17:00:00Z", start_ts: "2026-12-15T17:00:00Z", end_ts: "2026-12-15T17:20:00Z",
+      })]);
+      expect(nextHour.outcomes[0]?.status).toBe("accepted");
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts WHERE account_tag = ?").get(TAG)).toEqual({ n: 6 });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  const insertRow = (sqlite: ReturnType<typeof createSqliteBurstStore>) => sqlite.db.prepare(`INSERT INTO raw_bursts
+    (id, contributor_hash, machine_id, status, provider, plan_tier, model, reasoning_effort, cli_version, window_type,
+     window_resets_at_bucket, bucket_utc, start_ts, end_ts, delta_pct, delta_input_tokens, delta_cached_tokens,
+     delta_output_tokens, delta_reasoning_tokens, turns, received_at, account_tag)
+    VALUES (?, ?, ?, ?, 'codex', 'pro_200', 'gpt-5.3-codex', 'high', '0.173.0', ?, ?, ?, ?, ?, 6.5, 120000, 980000, 14000, 8500, 12, ?, ?)`);
+
+  it("counts installations that share a tag as one installation in estimates", async () => {
+    const { sqlite, appLayer } = setup();
+    try {
+      const insert = insertRow(sqlite);
+      const row = (id: string, who: string, hour: number, tag: string | null) => insert.run(
+        id, who, `machine-${who}`, "accepted", "5h", "2026-12-15T19:00:00Z", `2026-12-15T${hour}:00:00Z`,
+        `2026-12-15T${hour}:05:00Z`, `2026-12-15T${hour}:25:00Z`, `2026-12-15T${hour}:26:00Z`, tag);
+      row("a1", "laptop", 10, TAG);
+      row("b1", "desktop", 12, TAG);
+      row("c1", "stranger", 14, null);
+      const rows = await Effect.runPromise(Effect.gen(function* () {
+        const store = yield* BurstStore;
+        return { bursts: yield* store.queryBursts({}), members: yield* store.accountTagMembers() };
+      }).pipe(Effect.provide(appLayer)));
+      expect(accountOwners(rows.members)).toEqual(new Map([[TAG, "laptop"]]));
+      expect(countAccountsOnce(rows.bursts, accountOwners(rows.members)).map(b => b.contributor_hash)).toEqual(["laptop", "laptop", "stranger"]);
+
+      const res = await Effect.runPromise(runHourlyAggregation("2026-12-15T20:00:00Z").pipe(Effect.provide(appLayer)));
+      expect(res.summaryPayload.summaries[0]?.unique_contributors_7d).toBe(2);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("stores the week's reports under the oldest installation and deletes the tag after reset plus 48 hours", async () => {
+    const { sqlite, appLayer } = setup();
+    try {
+      const insert = insertRow(sqlite);
+      // The laptop reported first, weeks ago, without a tag.
+      insert.run("a0", "laptop", "machine-laptop", "accepted", "5h", "2026-11-01T19:00:00Z", "2026-11-01T14:00:00Z",
+        "2026-11-01T14:05:00Z", "2026-11-01T14:25:00Z", "2026-11-01T14:26:00Z", null);
+      insert.run("a1", "laptop", "machine-laptop", "accepted", "7d", "2026-12-20T09:00:00Z", "2026-12-15T10:00:00Z",
+        "2026-12-15T10:05:00Z", "2026-12-15T10:25:00Z", "2026-12-15T10:26:00Z", TAG);
+      // An untagged vote of the laptop in hour 15 (for example from a source without tags).
+      insert.run("a2", "laptop", "machine-laptop", "accepted", "5h", "2026-12-15T19:00:00Z", "2026-12-15T15:00:00Z",
+        "2026-12-15T15:00:00Z", "2026-12-15T15:10:00Z", "2026-12-15T15:11:00Z", null);
+      insert.run("b1", "desktop", "machine-desktop", "accepted", "5h", "2026-12-15T19:00:00Z", "2026-12-15T12:00:00Z",
+        "2026-12-15T12:05:00Z", "2026-12-15T12:25:00Z", "2026-12-15T12:26:00Z", TAG);
+      insert.run("b2", "desktop", "machine-desktop", "accepted", "5h", "2026-12-15T19:00:00Z", "2026-12-15T15:00:00Z",
+        "2026-12-15T15:30:00Z", "2026-12-15T15:50:00Z", "2026-12-15T15:51:00Z", TAG);
+      insert.run("b3", "desktop", "machine-desktop", "web_bleed_diagnostic", "5h", "2026-12-15T19:00:00Z", "2026-12-15T10:00:00Z",
+        "2026-12-15T10:10:00Z", "2026-12-15T10:20:00Z", "2026-12-15T10:21:00Z", TAG);
+      // A second account with 5h reports only: its reset is unknown, so it waits 7 days after its first report.
+      insert.run("c1", "stranger", "machine-stranger", "accepted", "5h", "2026-12-15T19:00:00Z", "2026-12-15T14:00:00Z",
+        "2026-12-15T14:05:00Z", "2026-12-15T14:25:00Z", "2026-12-15T14:26:00Z", OTHER_TAG);
+
+      const retire = (nowIso: string) => Effect.runPromise(runAccountTagRetention(nowIso).pipe(Effect.provide(appLayer)));
+      const rows = () => sqlite.db.prepare("SELECT id, contributor_hash, machine_id, status, account_tag FROM raw_bursts ORDER BY id").all();
+
+      expect(accountTagExpiryMs({ account_tag: TAG, first_start_ts: "2026-12-15T10:05:00Z", weekly_reset: "2026-12-20T09:00:00Z" }))
+        .toBe(Date.parse("2026-12-22T10:00:00Z"));
+      expect(accountTagExpiryMs({ account_tag: OTHER_TAG, first_start_ts: "2026-12-15T14:05:00Z", weekly_reset: null }))
+        .toBe(Date.parse("2026-12-24T14:05:00Z"));
+
+      const before = rows();
+      expect(await retire("2026-12-22T09:59:59Z")).toBe(0);
+      expect(rows()).toEqual(before);
+
+      expect(await retire("2026-12-22T10:00:00Z")).toBe(1);
+      expect(rows()).toEqual([
+        { id: "a0", contributor_hash: "laptop", machine_id: "machine-laptop", status: "accepted", account_tag: null },
+        { id: "a1", contributor_hash: "laptop", machine_id: "machine-laptop", status: "accepted", account_tag: null },
+        { id: "a2", contributor_hash: "laptop", machine_id: "machine-laptop", status: "accepted", account_tag: null },
+        { id: "b1", contributor_hash: "laptop", machine_id: "machine-laptop", status: "accepted", account_tag: null },
+        // A second vote for the laptop in hour 15: excluded, as the hourly cap would have done.
+        { id: "b2", contributor_hash: "laptop", machine_id: "machine-laptop", status: "outlier_excluded", account_tag: null },
+        { id: "b3", contributor_hash: "laptop", machine_id: "machine-laptop", status: "web_bleed_diagnostic", account_tag: null },
+        { id: "c1", contributor_hash: "stranger", machine_id: "machine-stranger", status: "accepted", account_tag: OTHER_TAG },
+      ]);
+      expect(JSON.stringify(rows())).not.toContain("desktop");
+
+      expect(await retire("2026-12-24T14:05:00Z")).toBe(1);
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts WHERE account_tag IS NOT NULL").get()).toEqual({ n: 0 });
+      expect(await retire("2026-12-30T00:00:00Z")).toBe(0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("never exposes the tag in public endpoints or snapshots", async () => {
+    const { sqlite, appLayer, call, upload } = setup();
+    try {
+      await upload(newKey(), [makeBurstPayload({ account_tag: TAG })]);
+      await upload(newKey(), [makeBurstPayload({
+        machine_id: DESKTOP, account_tag: TAG, bucket_utc: "2026-12-15T16:00:00Z", start_ts: "2026-12-15T16:05:00Z", end_ts: "2026-12-15T16:25:00Z",
+      })]);
+      const nowIso = "2026-12-15T20:00:00Z";
+      await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      await Effect.runPromise(runNightlySnapshotExport("2026-12-15", nowIso).pipe(Effect.provide(appLayer)));
+      const bodies: Array<string> = [];
+      for (const route of [
+        "dashboard/summary",
+        "dashboard/timeseries?provider=codex&plan_tier=pro_200&window_type=5h&range=7d",
+        "dashboard/heatmap?provider=codex&plan_tier=pro_200&window_type=5h",
+        "alerts", "snapshots", "snapshots/2026-12-15.json", "snapshots/2026-12-15.csv", "methodology", "report-health",
+      ]) {
+        const res = await call(new Request(`http://local/api/v1/${route}`));
+        expect(res.status, route).toBe(200);
+        bodies.push(await res.text());
+      }
+      expect(bodies.join("\n")).toContain("2026-12-15T16:00:00Z");
+      for (const body of bodies) {
+        expect(body).not.toContain(TAG);
+        expect(body).not.toContain("account_tag");
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+});

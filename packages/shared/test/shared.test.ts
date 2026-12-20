@@ -15,6 +15,7 @@ import {
   fitWeightedQuantileRegression,
   intervalsOverlap,
   isPlanTierForProvider,
+  overlappingAccountBursts,
   serializeCanonicalTelemetryPayload,
   type QuotaObservation,
   type StoredBurst,
@@ -88,6 +89,18 @@ describe("TelemetryPayload strict allowlist", () => {
       });
       const exit = yield* decodeStrictTelemetryJson(tainted).pipe(Effect.exit);
       expect(exit._tag).toBe("Failure");
+    }),
+  );
+
+  it.effect("accepts an optional 64-hex account tag and rejects anything else in it", () =>
+    Effect.gen(function* () {
+      const tag = "0123456789abcdef".repeat(4);
+      const decoded = yield* decodeStrictTelemetryJson(JSON.stringify(makePayload({ account_tag: tag })));
+      expect(decoded.account_tag).toBe(tag);
+      for (const bad of ["dev@example.com", tag.toUpperCase(), tag.slice(1)]) {
+        const exit = yield* decodeStrictTelemetryJson(JSON.stringify({ ...makePayload(), account_tag: bad })).pipe(Effect.exit);
+        expect(exit._tag).toBe("Failure");
+      }
     }),
   );
 
@@ -215,7 +228,7 @@ describe("Direct quota-consumption quantile regression", () => {
 });
 
 describe("Physics, overlap, MAD, and nerf-shift detection", () => {
-  it("flags zero-token positive deltas as web_bleed_diagnostic and excludes cross-machine overlaps", () => {
+  it("flags zero-token positive deltas as web_bleed_diagnostic", () => {
     const bleed = classifyIncomingBurst(
       makePayload({
         delta_pct: 5,
@@ -229,8 +242,9 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     );
     expect(bleed.status).toBe("web_bleed_diagnostic");
 
-    // Same contributor, different machine, overlapping [14:15, 14:35] vs [14:05, 14:25]
-    const overlap = classifyIncomingBurst(
+    // A second machine_id under the same installation key is no longer special: overlaps
+    // are detected per account tag across installations instead.
+    const sameInstallation = classifyIncomingBurst(
       makePayload({
         machine_id: "bbbbbbbb-e5f6-4789-abcd-ef0123456789",
         start_ts: "2026-12-15T14:15:00Z",
@@ -238,7 +252,6 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       }),
       [
         {
-          machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
           window_resets_at_bucket: "2026-12-15T19:00:00Z",
           start_ts: "2026-12-15T14:05:00Z",
           end_ts: "2026-12-15T14:25:00Z",
@@ -247,28 +260,22 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
         },
       ],
     );
-    expect(overlap.status).toBe("overlap_excluded");
-
-    // Sequential work inside the SAME UTC hour on another machine MUST be accepted!
-    const sequential = classifyIncomingBurst(
-      makePayload({
-        machine_id: "bbbbbbbb-e5f6-4789-abcd-ef0123456789",
-        start_ts: "2026-12-15T14:30:00Z",
-        end_ts: "2026-12-15T14:50:00Z",
-      }),
-      [
-        {
-          machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
-          window_resets_at_bucket: "2026-12-15T19:00:00Z",
-          start_ts: "2026-12-15T14:05:00Z",
-          end_ts: "2026-12-15T14:25:00Z",
-          delta_pct: 6.5,
-          status: "accepted",
-        },
-      ],
-    );
-    expect(sequential.status).toBe("accepted");
+    expect(sameInstallation.status).toBe("accepted");
     expect(intervalsOverlap("2026-12-15T13:50:00Z", "2026-12-15T14:05:00Z", "2026-12-15T14:00:00Z", "2026-12-15T14:20:00Z")).toBe(true);
+  });
+
+  it("finds overlapping bursts of one account on other installations, symmetrically", () => {
+    const laptop = { id: "a", contributor_hash: "laptop", start_ts: "2026-12-15T10:00:00Z", end_ts: "2026-12-15T10:30:00Z", local_tokens: 100_000 };
+    const desktop = { id: "b", contributor_hash: "desktop", start_ts: "2026-12-15T10:05:00Z", end_ts: "2026-12-15T10:50:00Z", local_tokens: 120_000 };
+    const later = { id: "c", contributor_hash: "desktop", start_ts: "2026-12-15T10:30:00Z", end_ts: "2026-12-15T11:00:00Z", local_tokens: 50_000 };
+    const idle = { id: "d", contributor_hash: "desktop", start_ts: "2026-12-15T10:10:00Z", end_ts: "2026-12-15T10:20:00Z", local_tokens: 0 };
+    const sameMachine = { id: "e", contributor_hash: "laptop", start_ts: "2026-12-15T10:10:00Z", end_ts: "2026-12-15T10:20:00Z", local_tokens: 9 };
+
+    expect(overlappingAccountBursts(laptop, [desktop, later, idle, sameMachine]).map(b => b.id)).toEqual(["b"]);
+    // Whichever report arrives second finds the first one.
+    expect(overlappingAccountBursts(desktop, [laptop]).map(b => b.id)).toEqual(["a"]);
+    // A machine that only saw quota move (no local tokens) did not use the account.
+    expect(overlappingAccountBursts({ ...idle, contributor_hash: "desktop" }, [laptop])).toEqual([]);
   });
 
   it("filters >3x MAD outliers and confirms a community-quorum silent nerf", () => {
@@ -409,7 +416,6 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     const postReset7d = classifyIncomingBurst(
       makePayload({ window_type: "7d", delta_pct: 40 }),
       [{
-        machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
         window_resets_at_bucket: "2026-12-15T19:00:00Z",
         start_ts: "2026-12-13T10:00:00Z",
         end_ts: "2026-12-13T11:00:00Z",

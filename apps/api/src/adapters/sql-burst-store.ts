@@ -51,7 +51,6 @@ export function decodeSqlRows<T>(
 }
 
 const ExistingIntervalRowSchema = Schema.Struct({
-  machine_id: Schema.String,
   window_resets_at_bucket: Schema.String,
   start_ts: Schema.String,
   end_ts: Schema.String,
@@ -83,7 +82,35 @@ const RawBurstRowSchema = Schema.Struct({
   delta_reasoning_tokens: Schema.Int,
   turns: Schema.Int,
   received_at: Schema.String,
+  account_tag: Schema.NullOr(Schema.String),
 });
+
+const AccountBurstRowSchema = Schema.Struct({
+  id: Schema.String,
+  contributor_hash: Schema.String,
+  start_ts: Schema.String,
+  end_ts: Schema.String,
+  local_tokens: Schema.Int,
+});
+
+const AccountTagMemberSchema = Schema.Struct({
+  account_tag: Schema.String,
+  contributor_hash: Schema.String,
+  first_seen: Schema.String,
+});
+
+const AccountTagWindowSchema = Schema.Struct({
+  account_tag: Schema.String,
+  first_start_ts: Schema.String,
+  weekly_reset: Schema.NullOr(Schema.String),
+});
+
+// Move every report of the tag that is not already under `owner`. OR IGNORE skips accepted
+// reports that would collide with one of owner's votes in the same hour.
+const REASSIGN_ACCOUNT_SQL = `UPDATE OR IGNORE raw_bursts
+  SET contributor_hash = ?1,
+      machine_id = COALESCE((SELECT machine_id FROM raw_bursts WHERE contributor_hash = ?1 ORDER BY received_at LIMIT 1), machine_id)
+  WHERE account_tag = ?2 AND contributor_hash != ?1`;
 
 const HourlyAggregateRowSchema = Schema.Struct({
   provider: Provider,
@@ -159,7 +186,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
 
     findRecentIntervalsForContributor: (params) =>
       sql.all(
-        `SELECT machine_id, window_resets_at_bucket, start_ts, end_ts, delta_pct, status
+        `SELECT window_resets_at_bucket, start_ts, end_ts, delta_pct, status
          FROM raw_bursts
          WHERE contributor_hash = ?
            AND provider = ?
@@ -177,8 +204,8 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
            provider, plan_tier, model, reasoning_effort, cli_version, window_type,
            window_resets_at_bucket, bucket_utc, start_ts, end_ts,
            delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
-           delta_output_tokens, delta_reasoning_tokens, turns, received_at
-         ) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+           delta_output_tokens, delta_reasoning_tokens, turns, received_at, account_tag
+         ) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
         const makeBinds = (status: StoredBurst["status"]): ReadonlyArray<SqlPrimitive> => [
           burst.id,
           burst.contributor_hash,
@@ -203,6 +230,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
           burst.delta_reasoning_tokens,
           burst.turns,
           burst.received_at,
+          burst.account_tag ?? null,
         ];
 
         const changes = yield* sql.run(insertSql, makeBinds(burst.status));
@@ -216,6 +244,57 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
           return { kind: "hourly_vote_conflict" } as const;
         }
         return { kind: "inserted" } as const;
+      }),
+
+    findAccountBursts: (params) =>
+      sql.all(
+        `SELECT id, contributor_hash, start_ts, end_ts,
+                delta_input_tokens + delta_cached_tokens + delta_cache_write_tokens
+                  + delta_output_tokens + delta_reasoning_tokens AS local_tokens
+         FROM raw_bursts
+         WHERE account_tag = ? AND start_ts <= ? AND end_ts >= ? AND contributor_hash != ? AND is_canary = 0`,
+        [params.accountTag, params.untilIso, params.sinceIso, params.excludeContributor],
+        AccountBurstRowSchema,
+      ),
+
+    excludeAccountOverlaps: (ids, relabel) =>
+      sql.run(
+        `UPDATE raw_bursts SET status = 'overlap_excluded'
+         WHERE id IN (SELECT value FROM json_each(?))
+           AND (status = 'accepted' OR (id = ? AND status = 'outlier_excluded'))`,
+        [JSON.stringify(ids), relabel],
+      ).pipe(Effect.asVoid),
+
+    accountTagMembers: () =>
+      sql.all(
+        `SELECT m.account_tag, m.contributor_hash,
+                (SELECT MIN(f.received_at) FROM raw_bursts f WHERE f.contributor_hash = m.contributor_hash) AS first_seen
+         FROM (SELECT DISTINCT account_tag, contributor_hash FROM raw_bursts
+               WHERE account_tag IS NOT NULL AND is_canary = 0) m`,
+        [],
+        AccountTagMemberSchema,
+      ),
+
+    accountTagWindows: () =>
+      sql.all(
+        `SELECT account_tag, MIN(start_ts) AS first_start_ts,
+                MIN(CASE WHEN window_type = '7d' THEN window_resets_at_bucket END) AS weekly_reset
+         FROM raw_bursts WHERE account_tag IS NOT NULL GROUP BY account_tag`,
+        [],
+        AccountTagWindowSchema,
+      ),
+
+    retireAccountTag: (accountTag, owner) =>
+      Effect.gen(function* () {
+        yield* sql.run(REASSIGN_ACCOUNT_SQL, [owner, accountTag]);
+        // Left behind only by a vote collision: one account keeps one vote per hour.
+        yield* sql.run(
+          `UPDATE raw_bursts SET status = 'outlier_excluded'
+           WHERE account_tag = ? AND contributor_hash != ? AND status = 'accepted'`,
+          [accountTag, owner],
+        );
+        yield* sql.run(REASSIGN_ACCOUNT_SQL, [owner, accountTag]);
+        yield* sql.run("UPDATE raw_bursts SET account_tag = NULL WHERE account_tag = ?", [accountTag]);
       }),
 
     queryBursts: (slice: BurstQuerySlice) => {
@@ -247,11 +326,12 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
                 provider, plan_tier, model, reasoning_effort, cli_version, window_type,
                 window_resets_at_bucket, bucket_utc, start_ts, end_ts,
                 delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
-                delta_output_tokens, delta_reasoning_tokens, turns, received_at
+                delta_output_tokens, delta_reasoning_tokens, turns, received_at, account_tag
          FROM raw_bursts ${where} ORDER BY bucket_utc ASC, start_ts ASC`,
         binds,
         RawBurstRowSchema,
-      );
+      ).pipe(Effect.map(rows => rows.map(({ account_tag, ...row }): StoredBurst =>
+        account_tag === null ? row : { ...row, account_tag })));
     },
 
     upsertHourlyAggregates: (rows, pricingVersion) =>

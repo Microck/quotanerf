@@ -41,6 +41,7 @@ import {
   type StorageError,
 } from "./storage.ts";
 import { loadCatalog } from "./catalog.ts";
+import { countAccountsOnce, loadAccountOwners } from "./account-tags.ts";
 
 function summaryKey(version: string) {
   return `dashboard:v8:summary:${version}`;
@@ -470,7 +471,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
   // Reuse stored hourly rows older than 48h once v8 has already backfilled this catalog.
   const hasWarmV8 = (yield* readCachedJson(cache, summaryKey(catalog.version), SummaryJsonCodec)) !== null;
 
-  const allBursts = yield* store.queryBursts({ since_bucket_utc: since30d });
+  const allBursts = countAccountsOnce(yield* store.queryBursts({ since_bucket_utc: since30d }), yield* loadAccountOwners());
   const burstsBySlice = groupBySlice(allBursts);
   const summaries: Array<ProviderTierSummary> = [];
   const activeAlerts: Array<NerfAlert> = [];
@@ -755,7 +756,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   const store = yield* BurstStore;
   const nowIso = params.nowIso ?? formatUtcIso();
   const since = shiftIsoHours(nowIso, -rangeDays(params.range) * 24);
-  const [rows, rawBursts] = yield* Effect.all(
+  const [rows, storedBursts, owners] = yield* Effect.all(
     [
       store.queryHourlyAggregates({
         provider: params.provider,
@@ -770,9 +771,11 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
         window_type: params.windowType,
         since_bucket_utc: shiftIsoHours(nowIso, -Math.max(30,rangeDays(params.range))*24),
       }),
+      loadAccountOwners(),
     ],
-    { concurrency: 2 },
+    { concurrency: 3 },
   );
+  const rawBursts = countAccountsOnce(storedBursts, owners);
 
   const weights = reporterWeights(rawBursts, nowIso);
   const allPriced = withinSliceBounds(catalog.priced(eligibleReports(rawBursts, nowIso, weights)), params.provider);
@@ -817,12 +820,12 @@ export const getHeatmap = Effect.fn("Aggregator.getHeatmap")(function* (params: 
 
   const store = yield* BurstStore;
   const nowIso = formatUtcIso();
-  const bursts = yield* store.queryBursts({
+  const bursts = countAccountsOnce(yield* store.queryBursts({
     provider: params.provider,
     plan_tier: params.planTier,
     window_type: params.windowType,
     since_bucket_utc: shiftIsoHours(nowIso, -30 * 24),
-  });
+  }), yield* loadAccountOwners());
   const computed = buildPeakOffPeakHeatmap(
     catalog.priced(eligibleReports(bursts, nowIso)),
     params.provider,
@@ -847,7 +850,7 @@ export const buildMethodologyDocument = Effect.fn("Pricing.methodology")(functio
       ci_method: "contributor-level block bootstrap 95% CI + IQR (P25-P75)",
       weighting: "One matched change per installation, weighted by activity and reporting history",
       outlier_filter: "3x MAD consistency-scaled per slice",
-      overlap_filter: "exact [start_ts, end_ts] cross-machine interval overlap",
+      overlap_filter: "exact [start_ts, end_ts] overlap between installations sharing an account tag excludes both reports",
     },
     quorum: {
       community_min_contributors: COMMUNITY_QUORUM_CONTRIBUTORS,
