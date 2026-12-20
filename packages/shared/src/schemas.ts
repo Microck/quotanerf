@@ -389,7 +389,36 @@ export const VerbosityPoint = Schema.Struct({
 });
 export interface VerbosityPoint extends Schema.Schema.Type<typeof VerbosityPoint> {}
 
+export const ModelCostDay = Schema.Struct({
+  day: Schema.String,
+  plan_tier: PlanTier,
+  plan_multiplier: Schema.Finite,
+  costs: Schema.Array(Schema.Struct({
+    model: Schema.String,
+    token: Schema.Literals(["input", "cached_input", "cache_write", "output", "reasoning"]),
+    pct_per_1m: Schema.Finite,
+    low: Schema.Finite,
+    high: Schema.Finite,
+    contributors: Schema.Number,
+    weak: Schema.Boolean,
+  })),
+  effect_iqr_pct: Schema.Finite,
+  changes: Schema.NullOr(Schema.Struct({
+    histogram: Schema.Array(Schema.Number),
+    shifted_share: Schema.Finite,
+    background_share: Schema.NullOr(Schema.Finite),
+    median_rise_pct: Schema.NullOr(Schema.Finite),
+  })),
+  shadow_alerts: Schema.Array(Schema.Struct({
+    kind: Schema.Literals(["rise", "partial"]),
+    cell: Schema.NullOr(Schema.String),
+    rise_pct: Schema.Finite,
+  })),
+});
+export type ModelCostDay = typeof ModelCostDay.Type;
+
 export const TimeseriesResponse = Schema.Struct({
+  model_costs: Schema.optionalKey(Schema.Array(ModelCostDay)),
   provider: Provider,
   plan_tier: PlanTier,
   window_type: WindowType,
@@ -479,6 +508,7 @@ export const MethodologyWorkload = Schema.Struct({
 });
 
 export const MethodologyResponse = Schema.Struct({
+  model_costs: Schema.optionalKey(Schema.String),
   pricing_version: Schema.String,
   pricing_table: Schema.Array(MethodologyPricingRow),
   last_verified_prices: Schema.optionalKey(Schema.Array(MethodologyPricingRow)),

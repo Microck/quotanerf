@@ -46,7 +46,7 @@ export const loadCatalog = Effect.fn("Pricing.load")(function* () {
       return rates ? [{ ...burst, rates }] : [];
     });
   }
-  return { version, frozen, latest, priced };
+  return { version, frozen, latest, priced, rate };
 });
 
 function rows(table: string) {

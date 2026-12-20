@@ -18,6 +18,7 @@ import {
   HeatmapResponse,
   MAX_BURST_SPAN_MS,
   median,
+  ModelCostDay,
   minReportDelta,
   NERF_SHIFT_THRESHOLD_PCT,
   PLAN_TIER_CATALOG,
@@ -45,6 +46,32 @@ import {
   type StorageError,
 } from "./storage.ts";
 import { loadCatalog } from "./catalog.ts";
+import { costSeries } from "./model-costs.ts";
+
+const CostCodec = Schema.fromJsonString(Schema.Array(ModelCostDay));
+
+const dailyCosts = Effect.fn("Aggregator.dailyCosts")(function* (
+  cache: CacheStoreInterface, catalog: Effect.Success<ReturnType<typeof loadCatalog>>,
+  provider: Provider, window: WindowType, now: string,
+  grouped?: ReturnType<typeof groupBySlice>,
+) {
+  const key = `cost:v1:${catalog.version}:${provider}:${window}:${now.slice(0, 10)}`;
+  const cached = yield* readCachedJson(cache, key, CostCodec).pipe(Effect.orElseSucceed(() => null));
+  if (cached) return cached;
+  const store = yield* BurstStore;
+  const slices = grouped ?? groupBySlice(yield* store.queryBursts({
+    provider, window_type: window, since_bucket_utc: shiftIsoHours(now, -30 * 24),
+  }));
+  const rows = [...slices.values()].filter(s => s[0]?.provider === provider && s[0].window_type === window);
+  const result = costSeries(rows, now, catalog.rate, eligibleReports);
+  yield* cache.put(key, JSON.stringify(result), 90000).pipe(Effect.ignore);
+  return result;
+});
+
+function costRange(points: readonly ModelCostDay[], plan: PlanTier, range: TimeRange, now: string) {
+  const since = shiftIsoHours(now, -24 * rangeDays(range)).slice(0, 10);
+  return points.filter(p => p.plan_tier === plan && p.day >= since);
+}
 
 function summaryKey(version: string) {
   return `dashboard:v8:summary:${version}`;
@@ -57,7 +84,7 @@ function cacheKeyTimeseries(
   windowType: WindowType,
   range: TimeRange,
 ): string {
-  return `dashboard:v8:ts:${version}:${provider}:${planTier}:${windowType}:${range}`;
+  return `dashboard:v9:ts:${version}:${provider}:${planTier}:${windowType}:${range}`;
 }
 
 function cacheKeyHeatmap(
@@ -496,6 +523,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
   const summaries: Array<ProviderTierSummary> = [];
   const activeAlerts: Array<NerfAlert> = [];
   const cacheWrites: Array<{ readonly key: string; readonly value: string; readonly ttl: number }> = [];
+  const costs = new Map<string, readonly ModelCostDay[]>();
   let hourlyRowsWritten = 0;
   let slicesProcessed = 0;
 
@@ -585,6 +613,10 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
         ttl: 7200,
       });
 
+      const group = tierMeta.provider + "|" + windowType;
+      if (!costs.has(group)) {
+        costs.set(group, yield* dailyCosts(cache, catalog, tierMeta.provider, windowType, ts, burstsBySlice));
+      }
       for (const range of ["7d", "30d"] as const) {
         const cutoff = shiftIsoHours(ts, -rangeDays(range) * 24);
         const rangeRows = rows.filter((r) => r.bucket_utc >= cutoff);
@@ -596,6 +628,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
           range,
           generated_at: ts,
           pricing_version: catalog.version,
+          model_costs: costRange(costs.get(group)!, tierMeta.tier, range, ts),
           points: rangeRows.map(toTimeseriesPoint),
           beta_current: summary.beta_q25,
           beta_baseline_7d: summary.beta_baseline_7d,
@@ -827,6 +860,10 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
     generated_at: nowIso,
     pricing_version: catalog.version,
     points,
+    model_costs: costRange(
+      yield* dailyCosts(cache, catalog, params.provider, params.windowType, nowIso),
+      params.planTier, params.range, nowIso,
+    ),
     beta_current: summary.beta_q25,
     beta_baseline_7d: summary.beta_baseline_7d,
     verbosity: [...buildVerbosityTrends(bursts)],
@@ -872,6 +909,13 @@ export const buildMethodologyDocument = Effect.fn("Pricing.methodology")(functio
     pricing_table: [...catalog.frozen.values()],
     last_verified_prices: [...catalog.latest.values()],
     reference_workloads: REFERENCE_WORKLOADS,
+    model_costs: "Shadow only. Up to 29 complete UTC days of window percentage points per million tokens. " +
+      "Joint Q25 fit of frozen API spend shares including mixed models, with price shrinkage, shared model rates, " +
+      "plan scale and shrunk installation effects. Equal contributor weight. Five contributors per cell, " +
+      "weak support gets wide bounds. Residual and rounding sensitivity bands are not confidence intervals. " +
+      "Latest day vs prior week uses only full-tenure on-time reports. A rise requires 20% and separated bands. " +
+      "Partial requires a minority above 20% whose Wilson lower bound beats historical daily P90 by 5 points. " +
+      "Effect IQR in percentage points. Change histogram edges in percent are -20, 0, 20, 50.",
     estimator: {
       model: "delta_q_i = sum_k beta_k * T_ik + U_i - E_i + eps_i",
       quantiles: [0.2, 0.25, 0.3, 0.5],

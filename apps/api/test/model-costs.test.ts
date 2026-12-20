@@ -1,0 +1,92 @@
+import { describe, expect, it } from "vitest";
+import { resolveTokenPrices, type StoredBurst } from "@quotanerf/shared";
+import { eligibleReports } from "../src/services/aggregator.ts";
+import { costSeries } from "../src/services/model-costs.ts";
+
+import { burst, history, end } from "./cost-fixture.ts";
+const run = (...slices: StoredBurst[][]) => costSeries(slices, end, resolveTokenPrices, eligibleReports).at(-1)!;
+
+describe("daily model costs", () => {
+  it("learns non-list prices from mixed v2 equations across plans", () => {
+    const rows = Array.from({ length: 60 }, (_, id) => {
+      const x = id % 2 === 0 ? 0.98 : 0.02;
+      const model = (name: string, n: number) => ({
+        model: name,
+        input_tokens: Math.round(n * 1e6),
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        turns: 1,
+        reasoning_effort: "high" as const,
+      });
+      return {
+        ...burst(1, id, 10 * x + 6 * (1 - x)),
+        schema_version: 2 as const,
+        model: "mixed",
+        models: [model("gpt-5.3-codex", x), model("gpt-5.4-mini", 1 - x)],
+      };
+    });
+    const other = rows.map((r) => ({ ...r, plan_tier: "pro_100" as const, delta_pct: r.delta_pct / 2 }));
+    const series = costSeries([rows, other], end, resolveTokenPrices, eligibleReports);
+    expect(series[0]!.costs[0]!.pct_per_1m).toBeCloseTo(10, 0);
+    expect(series[0]!.costs[1]!.pct_per_1m).toBeCloseTo(6, 0);
+    expect(series[1]!.plan_multiplier / series[0]!.plan_multiplier).toBeCloseTo(0.5);
+    expect(series[0]!.changes).toBeNull();
+    expect(JSON.stringify(series)).not.toContain("private-");
+  });
+  it("separates input, cache, output and reasoning, with one-sided external usage", () => {
+    const counts = [
+      "delta_input_tokens",
+      "delta_cached_tokens",
+      "delta_cache_write_tokens",
+      "delta_output_tokens",
+      "delta_reasoning_tokens",
+    ];
+    const expected = [10, 4, 12, 30, 40];
+    const rows = counts.flatMap((field, i) =>
+      Array.from({ length: 20 }, (_, id) => ({
+        ...burst(1, i * 20 + id, expected[i]! + (id % 4 === 0 ? 10 : 0)),
+        delta_input_tokens: 0,
+        [field]: 1000000,
+      })),
+    );
+    const costs = run(rows).costs;
+    expect(costs).toHaveLength(5);
+    for (const [i, c] of costs.entries()) {
+      expect(c.weak).toBe(false);
+      expect(c.pct_per_1m).toBeCloseTo(expected[i]!, 0);
+    }
+  });
+  it("suppresses tiny cohorts and widens collinear and sparse intervals", () => {
+    expect(run(history(0).slice(0, 4))).toBeUndefined();
+    const weak = run(history(0).slice(0, 6)).costs[0]!;
+    expect(weak.low).toBe(0);
+    expect(weak.high).toBeGreaterThan(20);
+    const fixed = history(20).map((r) => ({ ...r, delta_cached_tokens: 1000000 }));
+    expect(run(fixed).costs.every((c) => c.weak)).toBe(true);
+    expect(run(fixed).shadow_alerts.some((a) => a.kind === "rise")).toBe(false);
+  });
+  it("distinguishes minority and broad rises from noise and recurring background", () => {
+    const partial = run(history(6));
+    expect(partial.changes?.histogram).toEqual([0, 0, 14, 6, 0]);
+    expect(partial.shadow_alerts.map((a) => a.kind)).toEqual(["partial"]);
+    expect(run(history(20)).shadow_alerts.map((a) => a.kind)).toEqual(["rise"]);
+    expect(run(history(6, 6)).shadow_alerts).toEqual([]);
+    expect(run(history(0).map((r, i) => ({ ...r, delta_pct: 10 + Math.sin(i) * 0.4 }))).shadow_alerts).toEqual([]);
+  });
+  it("fresh keys and delayed uploads can neither hide nor manufacture a signal", () => {
+    for (const n of [0, 6]) {
+      const rows = history(n);
+      const extras = Array.from({ length: 60 }, (_, i) => burst(1, i + 30, n ? 5 : 30));
+      const late = extras.map((r) => ({
+        ...burst(5, Number(r.contributor_hash.slice(8))),
+        received_at: r.received_at,
+      }));
+      const result = run([...rows, ...extras, ...late]);
+      expect(result.costs[0]!.contributors).toBe(80);
+      expect(result.shadow_alerts).toEqual(run(rows).shadow_alerts);
+      expect(result.changes).toEqual(run(rows).changes);
+    }
+  });
+});

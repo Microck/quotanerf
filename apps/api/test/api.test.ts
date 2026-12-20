@@ -568,6 +568,8 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const tsJson = await decodeResponse(tsRes, TimeseriesResponse);
       expect(tsJson.points.length).toBeGreaterThan(20);
       expect(tsJson.beta_current).not.toBeNull();
+      expect(tsJson.model_costs?.at(-1)?.costs.length).toBeGreaterThan(0);
+      expect(JSON.stringify(tsJson.model_costs)).not.toContain("contributor_hash");
       expect(tsJson.verbosity.length).toBeGreaterThan(0);
 
       // Uncached 90d cache-miss timeseries at the same timestamp must report identical 7d baseline and 6h current betas
@@ -582,6 +584,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
         }).pipe(Effect.provide(appLayer)),
       );
       expect(ts90AtSameTime.points).toEqual(tsJson.points);
+      expect(ts90AtSameTime.model_costs).toEqual(tsJson.model_costs);
       expect(ts90AtSameTime.beta_baseline_7d).toEqual(tsJson.beta_baseline_7d);
       expect(ts90AtSameTime.beta_current).toEqual(tsJson.beta_current);
 

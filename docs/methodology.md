@@ -71,3 +71,33 @@ Only reports the server received within 24 hours of their end time can enter a c
 Each vote is weighted by how long the server has seen that installation report on time in that provider, plan and quota window over the last 30 days. Days are 24-hour periods counted from its first on-time report. The weight is 0 on the first day, so a new installation appears in the charts right away but has no say in the headline change or alerts. Each further day with an on-time report adds 1/6, up to full weight after seven such days. Keys created together gain weight a day at a time rather than all at once. The outlier filters for comparisons only look at weighted, on-time reports.
 
 A single matched installation can produce a comparison. The headline change is the weighted median of the per-installation changes. A median drop of at least 15% where the installations down by that much add up to a weight of at least five triggers a watch. Confirmation requires a weight of at least 25 and non-overlapping confidence intervals for the baseline and recent estimates. Alerts and summaries show the share of the vote from installations at full weight (`established_vote_share_pct` in the summary).
+
+## Daily model costs (shadow)
+
+The Tokens panel and `GET /api/v1/dashboard/timeseries` expose `model_costs` for the selected provider, plan and window. Each entry covers one complete UTC day. The 7d view includes up to seven points. The longer views include up to 29 from the hourly job's rolling 30 days. Missing days and cells mean insufficient data. A daily cache is shared across plans and ranges for each provider, window and pricing version. Later receipts can revise history on the next build. No new fields leave the machine.
+
+`pct_per_1m`, `low` and `high` are percentage points of that window per million tokens. At 10 points per million input and 30 per million output, 200,000 input and 100,000 output tokens predict 2 + 3 = 5 points. Cached input, cache writes and reasoning have their own coefficients. Each accepted v2 burst contributes a single equation with counts summed across effort bins per model. Legacy single-model bursts also contribute. Unpriced workloads are skipped.
+
+### Fit and uncertainty
+
+For each provider and window, divide the quota change by the burst's frozen API spend. Predict this ratio as the plan multiplier times the contributor effect times the sum of each model and token category's spend share multiplied by a learned correction. The resulting cost is the frozen price times the correction times the plan multiplier. Corrections start at one, stay positive and are shared across plans. A unit penalty toward one matters most for uncommon workloads. Compare plan multipliers within a fit. A multiplier half as large suggests twice the capacity for equal work. Disjoint workloads weaken this comparison.
+
+The fit alternates 20 smoothed asymmetric Q25 updates with plan and contributor updates. Each contributor has total weight one per plan, divided among their bursts. The plan scale is the lower quartile of contributors' median adjusted burn. The contributor effect uses the lower quartile of observed to predicted ratios, clipped to 0.33–3 and shrunk toward one with six pseudo-observations. This absorbs some persistent extra usage within the fit. New installations contribute immediately. The same effective contributor key as dashboard aggregation determines weighting, support and tenure. `effect_iqr_pct` is the difference between the 75th and 25th percentile multipliers times 100.
+
+Publication requires five contributors per plan and cell. Bands describe sensitivity, with no calibrated coverage guarantee. For spend-share design X and contributor weights W, conditional information is the reciprocal diagonal of the inverse of XᵀWX with a 1e-8 diagonal stabilizer. The half-width in correction units is 2.5 times the contributor-weighted RMS residual divided by the square root of that information, allowing at least half a quota step and 5% relative noise. Below ten contributors or two units of conditional information, or above 48 columns per plan, mark the cell weak and span zero to at least three times the estimate. Collinearity, coarse readings, changing workload and unobserved usage can dominate these bands.
+
+### Shadow decisions and replay
+
+Only the latest complete day carries comparisons. The existing headline, alerts and webhooks continue independently. Refit that day and the preceding seven days using only contributors at full tenure (seven on-time receipt days in the available history). Apply eligibility separately to those reports. Exclude future receipts and lags outside 0–24 hours. A cell rise requires at least 20%, two supported fits and a current lower bound above the previous upper bound.
+
+For each matched contributor compare Q25 burn relative to the baseline model mix in both periods. Skip current rows containing unseen terms. With at least ten matches publish counts in five percent-change bins split at −20, 0, 20 and 50 (edges included on the right-hand bin). Shares are fractions. Report the shifted group's median rise only with at least three rises of 20% or more. A partial signal needs that minimum, fewer than half shifted, and a two-standard-error Wilson lower bound above the historical 90th percentile by more than five percentage points. Reconstruct up to ten prior qualifying daily shares over the previous 21 days, each with its own preceding week, plan-local fit, receipt cutoff and tenure. Fewer than five qualifying days suppress partial signals. Overlapping comparisons are correlated. No contributor values or identifiers are published.
+
+Run `pnpm exec tsx apps/api/replay-costs.ts` offline. With 20 synthetic installations reporting for 20 days, increasing input cost from 10 to 14 on the final day produced these results.
+
+| Installations shifted | Existing 6h detector | Daily shadow |
+| --- | --- | --- |
+| 0 | No alert | No alert |
+| 6 | No alert | Partial |
+| 20 | Watching | Rise |
+
+An optional file argument accepts a JSON array of approved, sanitized StoredBurst fixtures with stable synthetic contributor keys and preserved receipt timing. Replay uses bundled frozen prices and reports aggregate decisions at UTC day boundaries. Keep inputs outside the repository. Public snapshots omit contributor links, receipt times and mixed-model counts. No suitable real history was available here. Synthetic recovery does not establish real-world false-positive rates. Before switching, compare coverage, false alarms in independently identified stable weeks, detection delay and missed known changes by plan and window on representative history.
