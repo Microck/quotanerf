@@ -97,7 +97,8 @@ function compareText(a: string, b: string): number {
 }
 
 function compareReadings(a: StreamReading, b: StreamReading): number {
-  return a.ts_ms - b.ts_ms;
+  return a.ts_ms - b.ts_ms || a.used_pct - b.used_pct ||
+    compareText(a.resets_at, b.resets_at) || compareText(a.plan_tier ?? "", b.plan_tier ?? "");
 }
 
 // Codex can round the same future reset to neighboring seconds.
@@ -268,25 +269,14 @@ export function buildBurstsFromStream(options: BuildStreamOptions): BuildStreamR
         continue;
       }
       const deltaPct = Number((current.used_pct - anchor.used_pct).toFixed(4));
+      // (opening minute, closing minute] is empty until the minute changes.
       if (deltaPct < minDelta) continue;
+      if (floorToMinuteMs(current.ts_ms) === floorToMinuteMs(anchor.ts_ms)) continue;
       const tokens = sumInterval(sortedBins, floorToMinuteMs(anchor.ts_ms), floorToMinuteMs(current.ts_ms));
       bursts.push(burstFor(options, windowType, planTier, anchor, current, deltaPct, tokens));
       anchor = current;
     }
-    chains[windowType] = { anchor, last_ts_ms: Math.max(previous?.last_ts_ms ?? 0, fresh[fresh.length - 1]!.ts_ms) };
+    chains[windowType] = { anchor, last_ts_ms: fresh[fresh.length - 1]!.ts_ms };
   }
   return { bursts, chains };
-}
-
-/** The earliest minute whose bins the next call may need for the given readings. */
-export function earliestBinMinuteMs(readings: ReadonlyArray<StreamReading>, chains: StreamChains | undefined): number | undefined {
-  let earliest: number | undefined;
-  for (const windowType of WINDOW_TYPES) {
-    const previous = chains?.[windowType];
-    const fresh = readings.filter(r => r.window_type === windowType && (previous === undefined || r.ts_ms > previous.last_ts_ms));
-    if (fresh.length === 0) continue;
-    const start = previous?.anchor.ts_ms ?? Math.min(...fresh.map(r => r.ts_ms));
-    earliest = Math.min(earliest ?? Number.POSITIVE_INFINITY, floorToMinuteMs(start));
-  }
-  return earliest;
 }

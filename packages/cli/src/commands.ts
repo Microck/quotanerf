@@ -17,6 +17,7 @@ import {
 import {
   readSentLog,
   uploadBursts,
+  validateTelemetryReport,
 } from "./client.ts";
 import {
   type CliConfig,
@@ -319,6 +320,26 @@ async function runSyncCommand(
     return;
   }
 
+  // Drop permanently invalid queued entries consistently with the Go runner
+  // so one corrupt or retired entry cannot wedge later uploads.
+  const invalidKeys = new Set<string>();
+  const validEntries: Array<UploadEntry> = [];
+  for (const entry of pendingEntries) {
+    if (validateTelemetryReport(entry.payload) === undefined) validEntries.push(entry);
+    else invalidKeys.add(entry.key);
+  }
+  if (invalidKeys.size > 0) {
+    await acknowledgePendingUploads(paths, invalidKeys, options.lock);
+  }
+  if (validEntries.length === 0) {
+    if (options.json) {
+      io.stdout(JSON.stringify({ uploaded: false, payload_count: 0 }));
+    } else {
+      io.stdout("No new usage ready to upload.");
+    }
+    return;
+  }
+
   const token = await readSigningKey(paths);
   if (token === null) {
     io.stderr("Sharing is enabled, but no signing key is stored. Run `quotanerf share enable`.");
@@ -326,15 +347,16 @@ async function runSyncCommand(
     return;
   }
 
+  const validPayloads = validEntries.map((entry) => entry.payload);
   const ingest = await Effect.runPromise(
     uploadBursts({
       apiBaseUrl: scan.config.api_base_url,
       signingKey: token,
-      payloads,
+      payloads: validPayloads,
       sentLogFile: paths.sentLogFile,
       onChunkUploaded: async (startIndex, count) => {
         const delivered = new Set(
-          pendingEntries.slice(startIndex, startIndex + count).map((e) => e.key),
+          validEntries.slice(startIndex, startIndex + count).map((e) => e.key),
         );
         await acknowledgePendingUploads(paths, delivered, options.lock);
       },
@@ -345,7 +367,7 @@ async function runSyncCommand(
     io.stdout(JSON.stringify({ uploaded: true, ...ingest }, null, 2));
   } else {
     io.stdout(
-      `Uploaded ${payloads.length} report(s). Bursts: ${ingest.accepted} accepted, ${ingest.diagnostics} diagnostic, ${ingest.excluded} excluded.`,
+      `Uploaded ${validPayloads.length} report(s). Bursts: ${ingest.accepted} accepted, ${ingest.diagnostics} diagnostic, ${ingest.excluded} excluded.`,
     );
   }
 }
@@ -495,20 +517,73 @@ async function configureSources(paths: CliPaths, enabled: CliConfig, detected: r
   return enabled;
 }
 
+function pauseSharingState(state: CliState, nowMs: number): CliState {
+  const { proxy: _proxy, proxy_error: _error, ...rest } = state;
+  return {
+    ...rest,
+    share_since_ms: Math.max(state.share_since_ms ?? 0, nowMs),
+    pending_anchors: [],
+    pending_turns: [],
+    pending_uploads: [],
+    pending_reports: [],
+    v2_streams: [],
+    emitted_bins: [],
+  };
+}
+
+async function disableSharing(paths: CliPaths, io: CliIo) {
+  const changed = await withSyncLock(paths, async lock => {
+    const [{ config, hash }, loaded] = await Promise.all([loadConfig(paths), loadState(paths)]);
+    const nowMs = Date.now();
+    await writeState(paths, pauseSharingState(loaded.state, nowMs), lock, loaded.hash, true);
+    await writeConfig(paths, { ...config, sharing_enabled: false, share_paused: true }, { lock, expected: hash });
+  });
+  if (!changed) {
+    process.exitCode = 1;
+    io.stderr("Sync in progress. Sharing settings unchanged. Retry the command.");
+    return;
+  }
+  io.stdout("Community sharing disabled. Paused activity will not be uploaded on resume. Local `quotanerf stats` continues working offline.");
+}
+
+async function resumeSharing(paths: CliPaths, io: CliIo, config: CliConfig, hadKey: boolean) {
+  const resumingFromPause = !config.sharing_enabled && (config.share_paused || hadKey);
+  const nowMs = Date.now();
+  const { share_paused: _clearedPause, ...baseConfig } = config;
+  let enabled: CliConfig = {
+    ...baseConfig,
+    sharing_enabled: true,
+  };
+  if (resumingFromPause) {
+    if (config.proxy) enabled = { ...enabled, proxy: { ...config.proxy, enabled_at: nowMs } };
+    const updated = await withSyncLock(paths, async lock => {
+      const loaded = await loadState(paths);
+      await writeState(paths, pauseSharingState(loaded.state, nowMs), lock, loaded.hash, true);
+    });
+    if (!updated) {
+      process.exitCode = 1;
+      io.stderr("Sync in progress. Sharing settings unchanged. Retry the command.");
+      return;
+    }
+  }
+  if (!config.sharing_enabled) {
+    io.stdout(resumingFromPause
+      ? "Resuming from now. Activity while sharing was paused will not be uploaded."
+      : "Existing local usage history will be included on the next sync.");
+  }
+  return enabled;
+}
+
 async function runShareCommand(
   paths: CliPaths,
   io: CliIo,
   action: string,
   options: ShareCommandOptions,
 ): Promise<void> {
+  if (action === "disable") return disableSharing(paths, io);
+
   const config = await readConfig(paths);
   const apiBaseUrl = options.apiUrl ?? config.api_base_url;
-
-  if (action === "disable") {
-    await writeConfig(paths, { ...config, sharing_enabled: false });
-    io.stdout("Community sharing disabled. Local `quotanerf stats` continues working offline.");
-    return;
-  }
 
   if (action === "status") {
     const [key, detected] = await Promise.all([readSigningKey(paths), detectInstalledClis(paths)]);
@@ -550,15 +625,18 @@ async function runShareCommand(
     process.exitCode = 2;
     return;
   }
-  if (!(await readSigningKey(paths))) {
+  const priorKey = await readSigningKey(paths);
+  if (!priorKey) {
     await writeSigningKey(paths, generateKeyPairSync("ed25519").privateKey.export({format: "der", type: "pkcs8"}).toString("hex"));
   }
 
+  // Legacy collectors only recorded sharing_enabled and retained their signing key.
+  const resumed = await resumeSharing(paths, io, config, priorKey !== null);
+  if (!resumed) return;
   let enabled: CliConfig = {
-    ...config,
+    ...resumed,
     auto_updates: options.updates === undefined ? config.auto_updates !== false : options.updates === "on",
     api_base_url: apiBaseUrl,
-    sharing_enabled: true,
     plan_tiers: nextTiers,
   };
   const detected = await detectInstalledClis(paths);
@@ -659,6 +737,7 @@ function resumeLocal(paths: CliPaths, state: CliState): CliState {
     pending_turns: state.pending_turns.filter(t => t.provider === "antigravity"),
     // Local Codex and Claude data starts again after a gap, so their server chains restart.
     v2_streams: (state.v2_streams ?? []).filter(p => p === "antigravity"),
+    emitted_bins: (state.emitted_bins ?? []).filter(b => b.provider === "antigravity"),
   };
 }
 

@@ -170,7 +170,8 @@ export const TokenMinuteBin = Schema.Struct({
   minute_utc: MinuteUtc,
   model: ModelId,
   reasoning_effort: ReasoningEffort,
-  cli_version: CliVersion,
+  // Bound the last variable-length field so a full 500-bin report fits the byte budget.
+  cli_version: CliVersion.check(Schema.isMaxLength(128)),
   input_tokens: NonNegTokenCount,
   cached_tokens: NonNegTokenCount,
   cache_write_tokens: NonNegTokenCount,
@@ -180,7 +181,7 @@ export const TokenMinuteBin = Schema.Struct({
 });
 export interface TokenMinuteBin extends Schema.Schema.Type<typeof TokenMinuteBin> {}
 
-export const MAX_REPORT_READINGS = 500;
+export const MAX_REPORT_READINGS = 100;
 export const MAX_REPORT_BINS = 500;
 
 /**
@@ -218,7 +219,8 @@ export function binKey(bin: Pick<TokenMinuteBin, "minute_utc" | "model" | "reaso
  * Checks a v2 report beyond its field shapes. Returns a reason when the report
  * contradicts itself, so the server can reject it without storing any part.
  */
-export function reportV2Problem(report: TelemetryPayloadV2): string | undefined {
+export function reportV2Problem(report: TelemetryPayloadV2, receivedAt?: string): string | undefined {
+  const latest = receivedAt === undefined ? Infinity : Date.parse(receivedAt) + 10 * 60_000;
   if (report.readings.length === 0 && report.bins.length === 0) return "report has no readings and no bins";
   const readings = new Set<string>();
   for (const reading of report.readings) {
@@ -226,6 +228,7 @@ export function reportV2Problem(report: TelemetryPayloadV2): string | undefined 
       return `plan_tier ${reading.plan_tier} does not belong to ${report.provider}`;
     }
     if (Number.isNaN(Date.parse(reading.ts)) || Number.isNaN(Date.parse(reading.resets_at))) return "invalid reading timestamp";
+    if (Date.parse(reading.ts) > latest) return "reading is in the future";
     const key = readingKey(reading);
     if (readings.has(key)) return "duplicate reading";
     readings.add(key);
@@ -233,6 +236,7 @@ export function reportV2Problem(report: TelemetryPayloadV2): string | undefined 
   const bins = new Set<string>();
   for (const bin of report.bins) {
     if (Number.isNaN(Date.parse(bin.minute_utc))) return "invalid bin minute";
+    if (Date.parse(bin.minute_utc) > latest) return "bin is in the future";
     const key = binKey(bin);
     if (bins.has(key)) return "duplicate bin";
     bins.add(key);
@@ -563,7 +567,20 @@ export function decodeStrictReportJson(
 export function decodeStrictBatchJson(
   jsonText: string,
 ): Effect.Effect<TelemetryBatchRequest, TelemetryValidationError> {
-  return decodeStrictJson(StrictBatchJson, jsonText);
+  return Effect.gen(function* () {
+    const batch = yield* decodeStrictJson(StrictBatchJson, jsonText);
+    let readings = 0;
+    let bins = 0;
+    for (const report of batch.bursts) {
+      if (!isReportV2(report)) continue;
+      readings += report.readings.length;
+      bins += report.bins.length;
+    }
+    if (readings > MAX_REPORT_READINGS || bins > MAX_REPORT_BINS) {
+      return yield* Effect.fail(new TelemetryValidationError({ message: "Too many readings or bins in one batch" }));
+    }
+    return batch;
+  });
 }
 
 export function getPlanTiersForProvider(provider: Provider): ReadonlyArray<PlanTierMeta> {
