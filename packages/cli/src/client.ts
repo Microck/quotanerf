@@ -3,12 +3,12 @@ import { appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { Effect, Option, Schema } from "effect";
 import {
-  decodeStrictTelemetryJson,
+  decodeStrictReportJson,
   formatUtcIso,
   IngestResponse,
   MAX_INGEST_BATCH_SIZE,
   type IngestBurstOutcome,
-  type TelemetryPayload,
+  type TelemetryReport,
 } from "@quotanerf/shared";
 import { assertPathNotCredential } from "./paths.ts";
 
@@ -158,14 +158,14 @@ function appendSentLog(params: {
 export function uploadBursts(params: {
   readonly apiBaseUrl: string;
   readonly signingKey: string;
-  readonly payloads: ReadonlyArray<TelemetryPayload>;
+  readonly payloads: ReadonlyArray<TelemetryReport>;
   readonly sentLogFile: string;
   readonly onChunkUploaded?: (startIndex: number, count: number) => Promise<void>;
 }): Effect.Effect<IngestResponse, ApiClientError> {
   return Effect.gen(function* () {
-    const validated: Array<TelemetryPayload> = [];
+    const validated: Array<TelemetryReport> = [];
     for (const p of params.payloads) {
-      const checked = yield* decodeStrictTelemetryJson(JSON.stringify(p)).pipe(
+      const checked = yield* decodeStrictReportJson(JSON.stringify(p)).pipe(
         Effect.mapError((err) => new ApiClientError({ operation: "ingest.validate", message: err.message })),
       );
       validated.push(checked);
