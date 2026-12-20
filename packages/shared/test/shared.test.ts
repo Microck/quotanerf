@@ -7,6 +7,7 @@ import {
   decodeStrictBatchJson,
   decodeStrictReportJson,
   estimateBurstImpliedUsd,
+  MAX_REPORT_BINS,
   MAX_REPORT_READINGS,
   reportV2Problem,
   resolveTokenPrices,
@@ -492,6 +493,9 @@ describe("Schema v2 reports", () => {
       const full = { ...report, readings: Array(MAX_REPORT_READINGS).fill(report.readings[0]) };
       const oversized = yield* Effect.exit(decodeStrictBatchJson(JSON.stringify({ bursts: [full, report] })));
       expect(oversized._tag).toBe("Failure");
+      const bins = Array(MAX_REPORT_BINS).fill(makeBin());
+      const excessBins = yield* Effect.exit(decodeStrictBatchJson(JSON.stringify({ bursts: [{ ...report, bins }, report] })));
+      expect(excessBins._tag).toBe("Failure");
 
       const rejected = [
         { ...report, hostname: "laptop" },
