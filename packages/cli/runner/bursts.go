@@ -22,7 +22,8 @@ func makeReport(c Config, tier string, a, b Quota, delta float64, turns []Turn) 
 		StartTs:  a.TimestampIso, EndTs: b.TimestampIso, DeltaPct: delta,
 		WindowResetsAtBucket: reset.UTC().Truncate(time.Hour).Format(time.RFC3339),
 		BucketUtc:            time.UnixMilli(b.TimestampMs).UTC().Truncate(time.Hour).Format(time.RFC3339),
-		Model:                cmp.Or(b.Model, a.Model, "unknown"), CliVersion: cmp.Or(b.CliVersion, a.CliVersion, "unknown"), ReasoningEffort: "unknown"}
+		Model:                cmp.Or(b.Model, a.Model, "unknown"), CliVersion: cmp.Or(b.CliVersion, a.CliVersion, "unknown"), ReasoningEffort: "unknown",
+		AccountTag: intervalAccountTag(a, b)}
 	weights := map[string]int64{}
 	best := int64(-1)
 	for _, t := range turns {

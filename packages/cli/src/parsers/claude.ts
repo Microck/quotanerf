@@ -4,6 +4,7 @@ import { Option, Schema } from "effect";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { formatUtcIso, type PlanTier } from "@quotanerf/shared";
+import { accountTag, claudeAccountIdentifier } from "../account-tag.ts";
 import type { ClaudeMessageWatermark, FileCursor } from "../config.ts";
 import { assertPathNotCredential } from "../paths.ts";
 import {
@@ -51,12 +52,30 @@ const ClaudeStatus = Schema.fromJsonString(Schema.Struct({
   loggedIn: Schema.Boolean,
   subscriptionType: Schema.optionalKey(Schema.NullOr(Schema.String)),
   planTier: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  orgId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  email: Schema.optionalKey(Schema.NullOr(Schema.String)),
 }));
 
 function signedInSubscription(text: string) {
   const decoded = Schema.decodeUnknownOption(ClaudeStatus)(text);
   if (Option.isNone(decoded) || !decoded.value.loggedIn) return undefined;
   return { subscription: decoded.value.subscriptionType?.toLowerCase(), planTier: decoded.value.planTier };
+}
+
+/**
+ * The user identifier behind Claude's account tag, kept in memory only. Undefined when
+ * signed out. See claudeAccountIdentifier for why Team seats add the email.
+ */
+export function claudeIdentifierFromStatus(text: string | undefined): ReadonlyArray<string | undefined> | undefined {
+  const decoded = Schema.decodeUnknownOption(ClaudeStatus)(text ?? "");
+  if (Option.isNone(decoded) || !decoded.value.loggedIn) return undefined;
+  const { subscriptionType, orgId, email } = decoded.value;
+  return claudeAccountIdentifier(subscriptionType, orgId, email);
+}
+
+export function claudeAccountTag(statusText: string | undefined, weeklyResetIso: string | undefined): string | undefined {
+  const identifier = claudeIdentifierFromStatus(statusText);
+  return identifier === undefined ? undefined : accountTag("claude", weeklyResetIso, identifier);
 }
 
 // Team seats report subscriptionType "team" with planTier "other" for both Standard
@@ -112,7 +131,7 @@ export async function queryClaude(args: string[], timeout: number) {
   }
 }
 
-async function readClaudeStatus(): Promise<string | undefined> {
+export async function readClaudeStatus(): Promise<string | undefined> {
   try {
     const { stdout } = await queryClaude(["auth", "status", "--json"], 3000);
     return stdout;
@@ -193,6 +212,7 @@ export async function recordClaudeStatusLineSnapshot(
   quotaFilePath: string,
   nowDate?: Date,
   readPlan?: () => Promise<PlanTier | undefined>,
+  readIdentifier?: () => Promise<ReadonlyArray<string | undefined> | undefined>,
 ): Promise<number> {
   assertPathNotCredential(quotaFilePath);
   const decoded = Schema.decodeUnknownOption(ClaudeStatusLineJson)(stdinJson);
@@ -204,6 +224,12 @@ export async function recordClaudeStatusLineSnapshot(
 
   const ts = formatUtcIso(nowDate ?? new Date());
   const plan = await readPlan?.();
+  const identifier = await readIdentifier?.();
+  const weekly = limits.seven_day;
+  // Both windows carry the tag of the weekly window, the only one that rotates it.
+  const tag = identifier === undefined || !weekly || !(weekly.resets_at > 0)
+    ? undefined
+    : accountTag("claude", unixSecondsToIsoUtc(weekly.resets_at), identifier);
   const model = normalizeModelId(data.model?.id);
   const cliVersion = normalizeCliVersion(data.version);
   const lines: Array<string> = [];
@@ -222,6 +248,7 @@ export async function recordClaudeStatusLineSnapshot(
           model,
           cli_version: cliVersion,
           detected_plan_tier: plan,
+          account_tag: tag,
         }),
       );
     }

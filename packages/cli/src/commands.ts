@@ -32,9 +32,11 @@ import {
   writeSigningKey,
 } from "./config.ts";
 import {
-  detectClaudePlan,
+  claudeIdentifierFromStatus,
+  claudePlanFromStatus,
   detectClaudeTeam,
   installClaudeStatusLineHook,
+  readClaudeStatus,
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
 } from "./parsers/claude.ts";
@@ -575,11 +577,14 @@ async function runShareCommand(
 
 async function runClaudeHookCommand(paths: CliPaths, io: CliIo, chainCmd?: string): Promise<void> {
   const stdinText = await io.readStdin();
+  // One status call serves both the plan and the account tag. Its output stays in memory.
+  let status: Promise<string | undefined> | undefined;
+  const readStatus = () => (status ??= readClaudeStatus());
   const snapshot = recordClaudeStatusLineSnapshot(stdinText, paths.claudeQuotaFile, undefined, async () => {
     const config = await readConfig(paths);
-    if (!config.plan_tiers.claude) return detectClaudePlan();
+    if (!config.plan_tiers.claude) return claudePlanFromStatus(await readStatus() ?? "");
     return undefined;
-  }).catch(() => 0);
+  }, async () => claudeIdentifierFromStatus(await readStatus())).catch(() => 0);
 
   if (chainCmd !== undefined && chainCmd.trim().length > 0) {
     await new Promise<void>((resolve) => {

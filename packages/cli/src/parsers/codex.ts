@@ -1,6 +1,9 @@
 import { Option, Schema } from "effect";
+import { open, stat } from "node:fs/promises";
 import { formatUtcIso, type PlanTier, type WindowType } from "@quotanerf/shared";
+import { accountTag } from "../account-tag.ts";
 import type { FileCursor } from "../config.ts";
+import { assertPathNotCredential } from "../paths.ts";
 import {
   normalizeCliVersion,
   normalizeModelId,
@@ -58,6 +61,7 @@ const CodexPayload = Schema.Struct({
   model_name: Schema.optionalKey(Schema.NullOr(Schema.String)),
   type: Schema.optionalKey(Schema.String),
   cli_version: Schema.optionalKey(Schema.String),
+  creator_user_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
   model: Schema.optionalKey(Schema.NullOr(Schema.String)),
   effort: Schema.optionalKey(Schema.String),
   collaboration_mode: Schema.optionalKey(
@@ -127,6 +131,8 @@ interface MutableCodexFileState {
   lastTotalCached: number;
   lastTotalOutput: number;
   lastTotalReasoning: number;
+  // Held in memory for this scan only. Only the derived account tag is stored or sent.
+  userId: string | undefined;
 }
 
 interface RawTokenCounts {
@@ -241,6 +247,9 @@ function appendRateSnapshots(
 ): PlanTier | undefined {
   const tier = mapCodexPlanType(rateLimits.plan_type);
   const windows = [rateLimits.primary, rateLimits.secondary];
+  // Every reading of this event, 5h included, is tagged with the weekly reset.
+  const weekly = windows.find(win => win != null && win.resets_at > 0 && classifyWindowMinutes(win.window_minutes) === "7d");
+  const tag = weekly == null ? undefined : accountTag("codex", unixSecondsToIsoUtc(weekly.resets_at), [fileState.userId]);
   for (const win of windows) {
     if (win === null || win === undefined) continue;
     const windowType = classifyWindowMinutes(win.window_minutes);
@@ -255,6 +264,7 @@ function appendRateSnapshots(
       detected_plan_tier: tier,
       model: fileState.normalizedModel,
       cli_version: fileState.normalizedCliVersion,
+      account_tag: tag,
     });
   }
   return tier;
@@ -301,6 +311,7 @@ function processCodexLine(
       fileState.cliVersion = payload.cli_version;
       fileState.normalizedCliVersion = normalizeCliVersion(payload.cli_version);
     }
+    if (payload.creator_user_id) fileState.userId = payload.creator_user_id;
     return undefined;
   }
 
@@ -342,7 +353,35 @@ function initialCodexFileState(prev: FileCursor | undefined): MutableCodexFileSt
     lastTotalCached: prev?.last_total_cached ?? 0,
     lastTotalOutput: prev?.last_total_output ?? 0,
     lastTotalReasoning: prev?.last_total_reasoning ?? 0,
+    userId: undefined,
   };
+}
+
+const MAX_SESSION_META_BYTES = 1024 * 1024;
+
+/**
+ * session_meta is the first line of a rollout file, so a scan that resumes past it
+ * reads it again instead of storing the user ID in the cursor.
+ */
+async function readSessionMetaUserId(filePath: string): Promise<string | undefined> {
+  assertPathNotCredential(filePath);
+  const handle = await open(filePath, "r");
+  const parts: Array<Buffer> = [];
+  try {
+    for (let offset = 0; offset < MAX_SESSION_META_BYTES; offset += STREAM_CHUNK_BYTES) {
+      const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+      const end = chunk.subarray(0, bytesRead).indexOf(0x0a);
+      parts.push(chunk.subarray(0, end === -1 ? bytesRead : end));
+      if (end !== -1) break;
+      if (bytesRead < chunk.length) return undefined;
+    }
+  } finally {
+    await handle.close();
+  }
+  const decoded = Schema.decodeUnknownOption(CodexLineJson)(Buffer.concat(parts).toString("utf8").trim());
+  if (Option.isNone(decoded) || decoded.value.type !== "session_meta") return undefined;
+  return decoded.value.payload?.creator_user_id ?? undefined;
 }
 
 export async function scanCodexLogs(options: CodexScanOptions): Promise<ProviderScanResult> {
@@ -360,6 +399,10 @@ export async function scanCodexLogs(options: CodexScanOptions): Promise<Provider
   for (const filePath of files) {
     const prev = options.ignoreCursors === true ? undefined : options.cursors.get(filePath);
     const fileState = initialCodexFileState(prev);
+    if ((prev?.offset ?? 0) > 0) {
+      const fileSize = (await stat(filePath).catch(() => undefined))?.size ?? 0;
+      if (fileSize > (prev?.offset ?? 0)) fileState.userId = await readSessionMetaUserId(filePath).catch(() => undefined);
+    }
     const { bytesRead, nextOffset, fileSize } = await scanAppendedLines({
       filePath,
       previousOffset: prev?.offset ?? 0,
