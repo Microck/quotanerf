@@ -20,9 +20,13 @@ run this to see exactly what quotanerf would send. it won't upload anything.
 npx -y quotanerf --dry-run
 ```
 
-if the list is empty, check whether quotanerf recognized your plan and saw your quota change.
+if the list is empty, check whether quotanerf recognized your plan. the current minute and the previous minute wait for a later sync.
 
-each report includes your provider, plan, model, effort setting, cli version, session times, token counts, number of turns and how much quota you used. quotanerf signs each report locally. the server can link reports from the same install using a random id and the public key.
+for each provider, quotanerf sends timestamped quota readings (window, percentage used, reset time and plan when known). it also sends turn counts and token totals for each active utc minute, grouped by model, reasoning effort and cli version. input, cached input, cache writes, output and reasoning are counted separately. this can show when you were active, including minutes when your quota didn't change.
+
+the server combines these readings and counts into intervals called bursts. public snapshots show burst totals only. older collectors and CLIProxyAPI still send completed bursts.
+
+quotanerf signs each report locally. the server can link reports from the same install using a random id and the public key.
 
 your prompts, code, file names, credentials and private key stay on your machine.
 
