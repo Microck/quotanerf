@@ -1,5 +1,6 @@
 import { Effect, Option, Schema } from "effect";
 import {
+  BurstModelUsage,
   BurstStatus,
   NerfAlert,
   PlanTier,
@@ -9,11 +10,14 @@ import {
   SnapshotMetadata,
   StoredBurst,
   WindowType,
+  type StreamChains,
+  type WindowChainState,
 } from "@quotanerf/shared";
 import {
   StorageError,
   type BurstQuerySlice,
   type BurstStoreInterface,
+  type ReportStream,
 } from "../services/storage.ts";
 
 export type SqlPrimitive = string | number | null;
@@ -64,7 +68,7 @@ const RawBurstRowSchema = Schema.Struct({
   contributor_hash: Schema.String,
   machine_id: Schema.String,
   status: BurstStatus,
-  schema_version: Schema.Literal(1),
+  schema_version: Schema.Literals([1, 2]),
   provider: Provider,
   plan_tier: PlanTier,
   model: Schema.String,
@@ -83,7 +87,39 @@ const RawBurstRowSchema = Schema.Struct({
   delta_reasoning_tokens: Schema.Int,
   turns: Schema.Int,
   received_at: Schema.String,
+  models_json: Schema.NullOr(Schema.String),
 });
+
+const ModelsJson = Schema.fromJsonString(Schema.Array(BurstModelUsage));
+
+const BinRowSchema = Schema.Struct({
+  minute_ms: Schema.Int,
+  minute_utc: Schema.String,
+  model: Schema.String,
+  reasoning_effort: ReasoningEffort,
+  cli_version: Schema.String,
+  input_tokens: Schema.Int,
+  cached_tokens: Schema.Int,
+  cache_write_tokens: Schema.Int,
+  output_tokens: Schema.Int,
+  reasoning_tokens: Schema.Int,
+  turns: Schema.Int,
+});
+
+const ChainRowSchema = Schema.Struct({
+  window_type: WindowType,
+  last_ts_ms: Schema.Int,
+  anchor_ts: Schema.String,
+  anchor_used_pct: Schema.Finite,
+  anchor_resets_at: Schema.String,
+  anchor_plan_tier: Schema.String,
+});
+
+const decodePlanTier = Schema.decodeUnknownOption(PlanTier);
+
+function streamBinds(stream: ReportStream): ReadonlyArray<SqlPrimitive> {
+  return [stream.contributorHash, stream.machineId, stream.provider];
+}
 
 const HourlyAggregateRowSchema = Schema.Struct({
   provider: Provider,
@@ -136,7 +172,12 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
       Schema.Struct({ day: Schema.String, provider: Provider, model: Schema.String, reports: Schema.Int, rejected: Schema.Int }),
     ),
 
-    hasReporter: hash => sql.exists("SELECT 1 FROM raw_bursts WHERE contributor_hash = ? LIMIT 1", [hash]),
+    hasReporter: hash => sql.exists(
+      `SELECT 1 FROM raw_bursts WHERE contributor_hash = ?
+       UNION ALL SELECT 1 FROM quota_readings WHERE contributor_hash = ?
+       UNION ALL SELECT 1 FROM token_bins WHERE contributor_hash = ? LIMIT 1`,
+      [hash, hash, hash],
+    ),
     hasAcceptedVoteInHour: (params) =>
       sql.exists(
         `SELECT id FROM raw_bursts
@@ -177,8 +218,8 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
            provider, plan_tier, model, reasoning_effort, cli_version, window_type,
            window_resets_at_bucket, bucket_utc, start_ts, end_ts,
            delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
-           delta_output_tokens, delta_reasoning_tokens, turns, received_at
-         ) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+           delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json
+         ) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
         const makeBinds = (status: StoredBurst["status"]): ReadonlyArray<SqlPrimitive> => [
           burst.id,
           burst.contributor_hash,
@@ -203,6 +244,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
           burst.delta_reasoning_tokens,
           burst.turns,
           burst.received_at,
+          burst.models === undefined ? null : JSON.stringify(burst.models),
         ];
 
         const changes = yield* sql.run(insertSql, makeBinds(burst.status));
@@ -247,12 +289,109 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
                 provider, plan_tier, model, reasoning_effort, cli_version, window_type,
                 window_resets_at_bucket, bucket_utc, start_ts, end_ts,
                 delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
-                delta_output_tokens, delta_reasoning_tokens, turns, received_at
+                delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json
          FROM raw_bursts ${where} ORDER BY bucket_utc ASC, start_ts ASC`,
         binds,
         RawBurstRowSchema,
-      );
+      ).pipe(Effect.map(rows => rows.map(({ models_json, ...row }): StoredBurst => {
+        const models = models_json === null ? Option.none() : Schema.decodeUnknownOption(ModelsJson)(models_json);
+        return Option.isSome(models) ? { ...row, models: models.value } : row;
+      })));
     },
+
+    insertReadings: (stream, readings, receivedAt) => readings.length === 0 ? Effect.void : sql.run(
+      `INSERT OR IGNORE INTO quota_readings (
+         contributor_hash, machine_id, provider, window_type, ts, ts_ms, used_pct, resets_at, plan_tier, received_at
+       ) SELECT ?, ?, ?,
+         json_extract(value, '$.window_type'), json_extract(value, '$.ts'), json_extract(value, '$.ts_ms'),
+         json_extract(value, '$.used_pct'), json_extract(value, '$.resets_at'), json_extract(value, '$.plan_tier'), ?
+       FROM json_each(?)`,
+      [...streamBinds(stream), receivedAt, JSON.stringify(readings.map(r => ({
+        ...r, ts_ms: Date.parse(r.ts), plan_tier: r.plan_tier ?? "",
+      })))],
+    ).pipe(Effect.asVoid),
+
+    upsertBins: (stream, bins, receivedAt) => bins.length === 0 ? Effect.void : sql.run(
+      `INSERT INTO token_bins (
+         contributor_hash, machine_id, provider, minute_ms, minute_utc, model, reasoning_effort, cli_version,
+         input_tokens, cached_tokens, cache_write_tokens, output_tokens, reasoning_tokens, turns, received_at
+       ) SELECT ?, ?, ?,
+         json_extract(value, '$.minute_ms'), json_extract(value, '$.minute_utc'), json_extract(value, '$.model'),
+         json_extract(value, '$.reasoning_effort'), json_extract(value, '$.cli_version'),
+         json_extract(value, '$.input_tokens'), json_extract(value, '$.cached_tokens'),
+         json_extract(value, '$.cache_write_tokens'), json_extract(value, '$.output_tokens'),
+         json_extract(value, '$.reasoning_tokens'), json_extract(value, '$.turns'), ?
+       FROM json_each(?) WHERE true
+       ON CONFLICT(contributor_hash, machine_id, provider, minute_ms, model, reasoning_effort, cli_version) DO UPDATE SET
+         input_tokens = excluded.input_tokens,
+         cached_tokens = excluded.cached_tokens,
+         cache_write_tokens = excluded.cache_write_tokens,
+         output_tokens = excluded.output_tokens,
+         reasoning_tokens = excluded.reasoning_tokens,
+         turns = excluded.turns,
+         received_at = excluded.received_at`,
+      [...streamBinds(stream), receivedAt, JSON.stringify(bins.map(b => ({ ...b, minute_ms: Date.parse(b.minute_utc) })))],
+    ).pipe(Effect.asVoid),
+
+    queryBins: (stream, fromMinuteMs, toMinuteMs) => sql.all(
+      `SELECT minute_ms, minute_utc, model, reasoning_effort, cli_version,
+              input_tokens, cached_tokens, cache_write_tokens, output_tokens, reasoning_tokens, turns
+       FROM token_bins
+       WHERE contributor_hash = ? AND machine_id = ? AND provider = ? AND minute_ms >= ? AND minute_ms <= ?
+       ORDER BY minute_ms, model, reasoning_effort, cli_version`,
+      [...streamBinds(stream), fromMinuteMs, toMinuteMs],
+      BinRowSchema,
+    ),
+
+    loadChains: stream => sql.all(
+      `SELECT window_type, last_ts_ms, anchor_ts, anchor_used_pct, anchor_resets_at, anchor_plan_tier
+       FROM burst_chains WHERE contributor_hash = ? AND machine_id = ? AND provider = ?`,
+      streamBinds(stream),
+      ChainRowSchema,
+    ).pipe(Effect.map(rows => {
+      const chains: { -readonly [K in WindowType]?: WindowChainState } = {};
+      for (const row of rows) {
+        const tier = decodePlanTier(row.anchor_plan_tier);
+        chains[row.window_type] = {
+          last_ts_ms: row.last_ts_ms,
+          anchor: {
+            ts: row.anchor_ts,
+            ts_ms: Date.parse(row.anchor_ts),
+            window_type: row.window_type,
+            used_pct: row.anchor_used_pct,
+            resets_at: row.anchor_resets_at,
+            plan_tier: Option.isSome(tier) ? tier.value : null,
+          },
+        };
+      }
+      return chains satisfies StreamChains;
+    })),
+
+    saveChains: (stream, chains, updatedAt) => Effect.forEach(Object.values(chains), chain => sql.run(
+      `INSERT INTO burst_chains (
+         contributor_hash, machine_id, provider, window_type, last_ts_ms,
+         anchor_ts, anchor_used_pct, anchor_resets_at, anchor_plan_tier, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(contributor_hash, machine_id, provider, window_type) DO UPDATE SET
+         last_ts_ms = excluded.last_ts_ms,
+         anchor_ts = excluded.anchor_ts,
+         anchor_used_pct = excluded.anchor_used_pct,
+         anchor_resets_at = excluded.anchor_resets_at,
+         anchor_plan_tier = excluded.anchor_plan_tier,
+         updated_at = excluded.updated_at`,
+      [...streamBinds(stream), chain.anchor.window_type, chain.last_ts_ms, chain.anchor.ts,
+        chain.anchor.used_pct, chain.anchor.resets_at, chain.anchor.plan_tier ?? "", updatedAt],
+    ), { discard: true }),
+
+    hasRestart: receipt => sql.exists("SELECT 1 FROM stream_restarts WHERE receipt = ?", [receipt]),
+    rememberRestart: (receipt, receivedAt) => sql.run(
+      "INSERT OR IGNORE INTO stream_restarts (receipt, received_at) VALUES (?, ?)", [receipt, receivedAt],
+    ).pipe(Effect.asVoid),
+
+    resetChains: stream => sql.run(
+      "DELETE FROM burst_chains WHERE contributor_hash = ? AND machine_id = ? AND provider = ?",
+      streamBinds(stream),
+    ).pipe(Effect.asVoid),
 
     upsertHourlyAggregates: (rows, pricingVersion) =>
       sql.run(

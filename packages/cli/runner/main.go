@@ -51,9 +51,10 @@ func (r Report) valid() bool {
 	return r.DeltaPct >= 0 && r.DeltaPct <= 100 && r.Turns >= 0 && r.Turns <= 10000
 }
 
-func post(client *http.Client, endpoint, token string, reports []Report) (int, error) {
+// post sends v1 bursts and v2 reports. The array keeps its v1 name.
+func post(client *http.Client, endpoint, token string, reports []any) (int, error) {
 	body, err := json.Marshal(struct {
-		Bursts []Report `json:"bursts"`
+		Bursts []any `json:"bursts"`
 	}{reports})
 	if err != nil {
 		return 0, err
@@ -140,17 +141,28 @@ func (s *State) deliver(endpoint, token, statePath, logPath string) error {
 			validUploads = append(validUploads, item)
 		}
 	}
-	if len(validUploads) != len(s.PendingUploads) {
-		s.PendingUploads = validUploads
+	validReports := s.PendingReports[:0]
+	for _, item := range s.PendingReports {
+		if item.Payload.valid() {
+			validReports = append(validReports, item)
+		}
+	}
+	if len(validUploads) != len(s.PendingUploads) || len(validReports) != len(s.PendingReports) {
+		s.PendingUploads, s.PendingReports = validUploads, validReports
 		if err := s.save(statePath); err != nil {
 			return err
 		}
 	}
-	for len(s.PendingUploads) > 0 {
-		batch := s.PendingUploads[:min(32, len(s.PendingUploads))]
-		reports := make([]Report, len(batch))
-		for i, item := range batch {
-			reports[i] = item.Payload
+	// v1 bursts go first, then v2 reports, in batches of up to 32 entries.
+	for len(s.PendingUploads)+len(s.PendingReports) > 0 {
+		v1 := min(32, len(s.PendingUploads))
+		v2 := min(32-v1, len(s.PendingReports))
+		reports := make([]any, 0, v1+v2)
+		for _, item := range s.PendingUploads[:v1] {
+			reports = append(reports, item.Payload)
+		}
+		for _, item := range s.PendingReports[:v2] {
+			reports = append(reports, item.Payload)
 		}
 		status, err := post(client, endpoint, token, reports)
 		if err != nil {
@@ -174,7 +186,8 @@ func (s *State) deliver(endpoint, token, statePath, logPath string) error {
 		if closeErr != nil {
 			return closeErr
 		}
-		s.PendingUploads = s.PendingUploads[len(batch):]
+		s.PendingUploads = s.PendingUploads[v1:]
+		s.PendingReports = s.PendingReports[v2:]
 		if err := s.save(statePath); err != nil {
 			return err
 		}
@@ -258,8 +271,10 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 		// Never settle old local anchors against proxy usage.
 		s.PendingTurns = slices.DeleteFunc(s.PendingTurns, func(t Turn) bool { return t.Provider != "antigravity" })
 		s.PendingAnchors = slices.DeleteFunc(s.PendingAnchors, func(q Quota) bool { return q.Provider != "antigravity" })
+		// Local Codex and Claude data resumes after a gap, so their server chains restart.
+		s.V2Streams = slices.DeleteFunc(s.V2Streams, func(p string) bool { return p != "antigravity" })
 	}
-	s.settle(c, turns, quotas)
+	s.collectReports(c, turns, quotas, time.Now().UnixMilli())
 	s.ProxyError = ""
 	if c.Proxy != nil {
 		if err := s.collectProxy(c, statePath); err != nil {
@@ -270,7 +285,7 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 	if err := s.save(statePath); err != nil {
 		return err
 	}
-	if !c.SharingEnabled || len(s.PendingUploads) == 0 {
+	if !c.SharingEnabled || len(s.PendingUploads)+len(s.PendingReports) == 0 {
 		return nil
 	}
 	tokenPath := filepath.Join(conf, "reporter.key")

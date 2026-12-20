@@ -45,8 +45,10 @@ import {
   collectionHealth,
   detectInstalledClis,
   type DetectedProviderCli,
+  previewBursts,
   scanLocalProviders,
   summarizeLocalStats,
+  type UploadEntry,
 } from "./scanner.ts";
 import { configureAgyStatus } from "./parsers/antigravity.ts";
 import { installPiExtension, removePiExtension } from "./parsers/omp.ts";
@@ -107,7 +109,9 @@ async function runDryRunInspect(paths: CliPaths, io: CliIo, providerArg?: string
     pollAgy: false,
   });
 
-  const payloads = scan.bursts.map((b) => b.payload);
+  const payloads = [...scan.state.pending_uploads, ...(scan.state.pending_reports ?? [])]
+    .map(entry => entry.payload)
+    .filter(payload => !providers || providers.includes(payload.provider));
   io.stdout(
     JSON.stringify(
       {
@@ -136,11 +140,11 @@ async function runStatsCommand(
     paths,
     providers,
     dryRun: true,
+    fullHistory: true,
     pollAgy: false,
   });
 
-  const allPayloads = scan.bursts.map((b) => b.payload);
-  let stats = summarizeLocalStats(scan.scans, allPayloads);
+  let stats = summarizeLocalStats(scan.scans, previewBursts(scan.reports));
   if (windowArg === "5h" || windowArg === "7d") {
     stats = stats.filter((s) => s.window_type === windowArg);
   }
@@ -278,9 +282,7 @@ async function runSyncCommand(
     pollOmp: options.pollOmp,
   });
   if (!options.dryRun && scan.state.proxy_error) io.stderr(scan.state.proxy_error);
-  const pendingEntries = options.dryRun
-    ? scan.bursts.map((b) => ({ key: b.key, payload: b.payload }))
-    : scan.state.pending_uploads;
+  const pendingEntries: ReadonlyArray<UploadEntry> = [...scan.state.pending_uploads, ...(scan.state.pending_reports ?? [])];
   const payloads = pendingEntries.map((entry) => entry.payload);
 
   if (options.dryRun || !scan.config.sharing_enabled) {
@@ -302,7 +304,7 @@ async function runSyncCommand(
       io.stdout(JSON.stringify({ dry_run: true, payloads }, null, 2));
     } else {
       io.stdout(
-        `Local scan complete (${scan.bursts.length} new, ${payloads.length} queued). Sharing is disabled; nothing uploaded.`,
+        `Local scan complete (${scan.reports.length} new, ${payloads.length} queued). Sharing is disabled; nothing uploaded.`,
       );
     }
     return;
@@ -312,7 +314,7 @@ async function runSyncCommand(
     if (options.json) {
       io.stdout(JSON.stringify({ uploaded: false, payload_count: 0 }));
     } else {
-      io.stdout("No new settled bursts ready to upload.");
+      io.stdout("No new usage ready to upload.");
     }
     return;
   }
@@ -343,7 +345,7 @@ async function runSyncCommand(
     io.stdout(JSON.stringify({ uploaded: true, ...ingest }, null, 2));
   } else {
     io.stdout(
-      `Uploaded ${payloads.length} burst(s): ${ingest.accepted} accepted, ${ingest.diagnostics} diagnostic, ${ingest.excluded} excluded.`,
+      `Uploaded ${payloads.length} report(s). Bursts: ${ingest.accepted} accepted, ${ingest.diagnostics} diagnostic, ${ingest.excluded} excluded.`,
     );
   }
 }
@@ -655,6 +657,8 @@ function resumeLocal(paths: CliPaths, state: CliState): CliState {
     claude_watermarks: [], omp_seen: [], omp_floor_ms: 0,
     pending_anchors: state.pending_anchors.filter(q => q.provider === "antigravity"),
     pending_turns: state.pending_turns.filter(t => t.provider === "antigravity"),
+    // Local Codex and Claude data starts again after a gap, so their server chains restart.
+    v2_streams: (state.v2_streams ?? []).filter(p => p === "antigravity"),
   };
 }
 
@@ -732,7 +736,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
 
   const syncCommand = define({
     name: "sync",
-    description: "Read newly appended log bytes and upload settled bursts if sharing is enabled",
+    description: "Read newly appended log bytes and upload usage reports if sharing is enabled",
     args: {
       "dry-run": { type: "boolean", description: "Do not persist cursors or upload" },
       "no-poll-agy": { type: "boolean", description: "Skip running `agy usage --json` during sync" },

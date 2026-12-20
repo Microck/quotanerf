@@ -140,10 +140,111 @@ export const TelemetryPayload = Schema.Struct({
 });
 export interface TelemetryPayload extends Schema.Schema.Type<typeof TelemetryPayload> {}
 
+const MinuteUtc = Schema.String.check(
+  Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00Z$/),
+);
+
+const UsedPct = Schema.Finite.check(
+  Schema.isBetween({ minimum: 0, maximum: 100 }),
+);
+
+/**
+ * One absolute quota reading as the provider reported it. `plan_tier` is the tier
+ * the collector resolved for this reading (configured override, else detected),
+ * or null when it could not tell.
+ */
+export const QuotaReading = Schema.Struct({
+  ts: IsoUtcTimestamp,
+  window_type: WindowType,
+  used_pct: UsedPct,
+  resets_at: IsoUtcTimestamp,
+  plan_tier: Schema.NullOr(PlanTier),
+});
+export interface QuotaReading extends Schema.Schema.Type<typeof QuotaReading> {}
+
+/**
+ * Token counts for one active UTC minute, one model, one reasoning effort and one
+ * provider CLI version. Reasoning stays separate even where it is priced as output.
+ */
+export const TokenMinuteBin = Schema.Struct({
+  minute_utc: MinuteUtc,
+  model: ModelId,
+  reasoning_effort: ReasoningEffort,
+  cli_version: CliVersion,
+  input_tokens: NonNegTokenCount,
+  cached_tokens: NonNegTokenCount,
+  cache_write_tokens: NonNegTokenCount,
+  output_tokens: NonNegTokenCount,
+  reasoning_tokens: NonNegTokenCount,
+  turns: TurnCount,
+});
+export interface TokenMinuteBin extends Schema.Schema.Type<typeof TokenMinuteBin> {}
+
+export const MAX_REPORT_READINGS = 500;
+export const MAX_REPORT_BINS = 500;
+
+/**
+ * Schema v2: the ingredients of bursts instead of bursts. The server builds bursts
+ * from the stream of readings and bins of each installation and provider.
+ * `restart` tells the server that the collector's view has a gap before this report
+ * (first v2 report, proxy switch), so no burst may start before its first reading.
+ */
+export const TelemetryPayloadV2 = Schema.Struct({
+  schema_version: Schema.Literal(2),
+  provider: Provider,
+  machine_id: MachineId,
+  restart: Schema.optionalKey(Schema.Literal(true)),
+  readings: Schema.Array(QuotaReading).check(Schema.isMaxLength(MAX_REPORT_READINGS)),
+  bins: Schema.Array(TokenMinuteBin).check(Schema.isMaxLength(MAX_REPORT_BINS)),
+});
+export interface TelemetryPayloadV2 extends Schema.Schema.Type<typeof TelemetryPayloadV2> {}
+
+export const TelemetryReport = Schema.Union([TelemetryPayload, TelemetryPayloadV2]);
+export type TelemetryReport = TelemetryPayload | TelemetryPayloadV2;
+
+export function isReportV2(report: TelemetryReport): report is TelemetryPayloadV2 {
+  return report.schema_version === 2;
+}
+
+export function readingKey(reading: QuotaReading): string {
+  return `${reading.window_type}|${reading.ts}|${reading.used_pct}|${reading.resets_at}|${reading.plan_tier ?? ""}`;
+}
+
+export function binKey(bin: Pick<TokenMinuteBin, "minute_utc" | "model" | "reasoning_effort" | "cli_version">): string {
+  return `${bin.minute_utc}|${bin.model}|${bin.reasoning_effort}|${bin.cli_version}`;
+}
+
+/**
+ * Checks a v2 report beyond its field shapes. Returns a reason when the report
+ * contradicts itself, so the server can reject it without storing any part.
+ */
+export function reportV2Problem(report: TelemetryPayloadV2): string | undefined {
+  if (report.readings.length === 0 && report.bins.length === 0) return "report has no readings and no bins";
+  const readings = new Set<string>();
+  for (const reading of report.readings) {
+    if (reading.plan_tier !== null && !isPlanTierForProvider(report.provider, reading.plan_tier)) {
+      return `plan_tier ${reading.plan_tier} does not belong to ${report.provider}`;
+    }
+    if (Number.isNaN(Date.parse(reading.ts)) || Number.isNaN(Date.parse(reading.resets_at))) return "invalid reading timestamp";
+    const key = readingKey(reading);
+    if (readings.has(key)) return "duplicate reading";
+    readings.add(key);
+  }
+  const bins = new Set<string>();
+  for (const bin of report.bins) {
+    if (Number.isNaN(Date.parse(bin.minute_utc))) return "invalid bin minute";
+    const key = binKey(bin);
+    if (bins.has(key)) return "duplicate bin";
+    bins.add(key);
+  }
+  return undefined;
+}
+
 export const MAX_INGEST_BATCH_SIZE = 32;
 
+/** `bursts` keeps its v1 name. Each entry is a v1 burst or a v2 report. */
 export const TelemetryBatchRequest = Schema.Struct({
-  bursts: Schema.Array(TelemetryPayload).check(
+  bursts: Schema.Array(TelemetryReport).check(
     Schema.isBetweenLength(1, MAX_INGEST_BATCH_SIZE),
   ),
 });
@@ -153,13 +254,32 @@ export const TIME_RANGES = ["7d", "30d", "90d"] as const;
 export const TimeRange = Schema.Literals(TIME_RANGES);
 export type TimeRange = typeof TimeRange.Type;
 
+/** Tokens of one model and reasoning effort inside a burst built from v2 reports. */
+export const BurstModelUsage = Schema.Struct({
+  model: ModelId,
+  reasoning_effort: ReasoningEffort,
+  input_tokens: NonNegTokenCount,
+  cached_tokens: NonNegTokenCount,
+  cache_write_tokens: NonNegTokenCount,
+  output_tokens: NonNegTokenCount,
+  reasoning_tokens: NonNegTokenCount,
+  turns: TurnCount,
+});
+export interface BurstModelUsage extends Schema.Schema.Type<typeof BurstModelUsage> {}
+
+/**
+ * schema_version 1 rows came from a v1 client burst. schema_version 2 rows were
+ * built on the server from v2 readings and bins, and carry a per-model breakdown.
+ */
 export const StoredBurst = Schema.Struct({
   ...TelemetryPayload.fields,
+  schema_version: Schema.Literals([1, 2]),
   id: Schema.NonEmptyString,
   contributor_hash: Schema.NonEmptyString,
   status: BurstStatus,
   received_at: IsoUtcTimestamp,
   delta_cache_write_tokens: NonNegTokenCount,
+  models: Schema.optionalKey(Schema.Array(BurstModelUsage)),
 });
 export interface StoredBurst extends Schema.Schema.Type<typeof StoredBurst> {}
 
@@ -377,6 +497,7 @@ export const MethodologyResponse = Schema.Struct({
 export interface MethodologyResponse extends Schema.Schema.Type<typeof MethodologyResponse> {}
 
 const StrictTelemetryJson = Schema.fromJsonString(TelemetryPayload);
+const StrictReportJson = Schema.fromJsonString(TelemetryReport);
 const StrictBatchJson = Schema.fromJsonString(TelemetryBatchRequest);
 
 function decodeStrictJson<T>(
@@ -398,6 +519,13 @@ export function decodeStrictTelemetryJson(
   jsonText: string,
 ): Effect.Effect<TelemetryPayload, TelemetryValidationError> {
   return decodeStrictJson(StrictTelemetryJson, jsonText);
+}
+
+/** Decode a v1 burst or a v2 report, rejecting excess fields at every level. */
+export function decodeStrictReportJson(
+  jsonText: string,
+): Effect.Effect<TelemetryReport, TelemetryValidationError> {
+  return decodeStrictJson(StrictReportJson, jsonText);
 }
 
 export function decodeStrictBatchJson(

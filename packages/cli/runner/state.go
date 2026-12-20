@@ -122,10 +122,17 @@ type State struct {
 	OmpSeen          []OmpMark        `json:"omp_seen,omitempty"`
 	OmpFloorMs       int64            `json:"omp_floor_ms,omitempty"`
 	EmittedBurstKeys []string         `json:"emitted_burst_keys"`
-	PendingAnchors   []Quota          `json:"pending_anchors"`
-	PendingTurns     []Turn           `json:"pending_turns"`
-	PendingUploads   []Entry          `json:"pending_uploads"`
-	LastSyncAt       string           `json:"last_sync_at,omitempty"`
+	// Readings and turns not uploaded yet. Before schema v2 these were the burst
+	// anchors and unconsumed turns, which were not uploaded either.
+	PendingAnchors []Quota `json:"pending_anchors"`
+	PendingTurns   []Turn  `json:"pending_turns"`
+	// v1 bursts: CLIProxyAPI reports and reports queued before schema v2.
+	PendingUploads []Entry `json:"pending_uploads"`
+	// v2 reports. Older collectors drop both fields below, so the next v2 report
+	// restarts the server's burst chain.
+	PendingReports []EntryV2 `json:"pending_reports,omitempty"`
+	V2Streams      []string  `json:"v2_streams,omitempty"`
+	LastSyncAt     string    `json:"last_sync_at,omitempty"`
 }
 
 type Config struct {

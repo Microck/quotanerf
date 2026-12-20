@@ -7,8 +7,9 @@ import (
 	"time"
 )
 
-// Keep these rules in sync with burst-builder.ts. The benchmark compares both
-// implementations on the same input before reporting any memory measurements.
+// Since schema v2, local data goes out as readings and bins (reports.go) and the
+// server builds bursts. These v1 rules remain for CLIProxyAPI intervals.
+// Keep them in sync with burst-builder.ts.
 var providerPlans = map[string][]string{
 	"codex":       {"plus_20", "pro_100", "pro_200", "pro_500"},
 	"claude":      {"claude_pro_20", "claude_max_100", "claude_max_200", "claude_team_standard", "claude_team_premium"},
@@ -139,6 +140,11 @@ func (s *State) settle(c Config, fresh []Turn, readings []Quota) {
 			}
 		}
 	}
+	s.trim()
+}
+
+// trim bounds the dedupe sets without dropping keys of queued uploads.
+func (s *State) trim() {
 	if len(s.ClaudeWatermarks) > 500 {
 		s.ClaudeWatermarks = s.ClaudeWatermarks[len(s.ClaudeWatermarks)-500:]
 	}

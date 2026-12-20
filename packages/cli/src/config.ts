@@ -8,6 +8,7 @@ import {
   Provider,
   ReasoningEffort,
   TelemetryPayload,
+  TelemetryPayloadV2,
   WindowType,
   type Provider as ProviderType,
 } from "@quotanerf/shared";
@@ -107,6 +108,12 @@ export const PendingUploadEntry = Schema.Struct({
 });
 export interface PendingUploadEntry extends Schema.Schema.Type<typeof PendingUploadEntry> {}
 
+export const PendingReportEntry = Schema.Struct({
+  key: Schema.NonEmptyString,
+  payload: TelemetryPayloadV2,
+});
+export interface PendingReportEntry extends Schema.Schema.Type<typeof PendingReportEntry> {}
+
 export const ProxyCursor = Schema.Struct({
   incomplete: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.Finite))),
   checked_ms: Schema.Finite,
@@ -130,9 +137,17 @@ export const CliState = Schema.Struct({
   omp_seen: Schema.optionalKey(Schema.Array(OmpMark)),
   omp_floor_ms: Schema.optionalKey(Schema.Finite),
   emitted_burst_keys: Schema.Array(Schema.String),
+  // Readings and turns not uploaded yet. Collectors before schema v2 used the same
+  // fields for burst anchors and unconsumed turns, which are also not uploaded yet.
   pending_anchors: Schema.Array(StoredQuotaAnchor),
   pending_turns: Schema.Array(StoredTurnEvent),
+  // v1 bursts: CLIProxyAPI reports and reports queued before schema v2.
   pending_uploads: Schema.Array(PendingUploadEntry),
+  // v2 reports waiting for upload. Older collectors ignore and drop both fields below,
+  // and the next v2 report then restarts the server's burst chain.
+  pending_reports: Schema.optionalKey(Schema.Array(PendingReportEntry)),
+  // Providers whose server-side burst chain continues from the last uploaded report.
+  v2_streams: Schema.optionalKey(Schema.Array(Provider)),
   last_sync_at: Schema.optionalKey(Schema.String),
 });
 export interface CliState extends Schema.Schema.Type<typeof CliState> {}

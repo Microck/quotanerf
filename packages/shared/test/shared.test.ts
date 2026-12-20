@@ -1,6 +1,21 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import {
+  blendTokenPrices,
+  buildBurstsFromStream,
+  computeTokenUsd,
+  decodeStrictBatchJson,
+  decodeStrictReportJson,
+  estimateBurstImpliedUsd,
+  MAX_REPORT_READINGS,
+  reportV2Problem,
+  resolveTokenPrices,
+  toStreamBin,
+  toStreamReading,
+  type QuotaReading,
+  type StreamChains,
+  type TelemetryPayloadV2,
+  type TokenMinuteBin,
   buildPeakOffPeakHeatmap,
   buildVerbosityTrends,
   classifyIncomingBurst,
@@ -418,5 +433,186 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       }],
     );
     expect(postReset7d.status).toBe("accepted");
+  });
+});
+
+function makeReportV2(overrides?: Partial<TelemetryPayloadV2>): TelemetryPayloadV2 {
+  return {
+    schema_version: 2,
+    provider: "claude",
+    machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+    readings: [
+      { ts: "2026-12-15T14:00:30Z", window_type: "5h", used_pct: 10, resets_at: "2026-12-15T18:00:00Z", plan_tier: "claude_max_100" },
+      { ts: "2026-12-15T14:20:30Z", window_type: "5h", used_pct: 14, resets_at: "2026-12-15T18:00:00Z", plan_tier: "claude_max_100" },
+    ],
+    bins: [makeBin({ minute_utc: "2026-12-15T14:05:00Z" })],
+    ...overrides,
+  };
+}
+
+function makeBin(overrides?: Partial<TokenMinuteBin>): TokenMinuteBin {
+  return {
+    minute_utc: "2026-12-15T14:05:00Z",
+    model: "claude-sonnet-4-6",
+    reasoning_effort: "unknown",
+    cli_version: "2.1.312",
+    input_tokens: 1_000,
+    cached_tokens: 20_000,
+    cache_write_tokens: 3_000,
+    output_tokens: 500,
+    reasoning_tokens: 0,
+    turns: 2,
+    ...overrides,
+  };
+}
+
+const reading = (ts: string, used: number, extra?: Partial<QuotaReading>): QuotaReading => ({
+  ts, window_type: "5h", used_pct: used, resets_at: "2026-12-15T18:00:00Z", plan_tier: "claude_max_100", ...extra,
+});
+
+function buildFrom(readings: ReadonlyArray<QuotaReading>, bins: ReadonlyArray<TokenMinuteBin>, chains?: StreamChains) {
+  return buildBurstsFromStream({
+    provider: "claude",
+    machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+    readings: readings.map(toStreamReading),
+    bins: bins.map(toStreamBin),
+    chains,
+  });
+}
+
+describe("Schema v2 reports", () => {
+  it.effect("accepts a v2 report next to v1 bursts and keeps both strict", () =>
+    Effect.gen(function* () {
+      const report = makeReportV2();
+      expect(yield* decodeStrictReportJson(JSON.stringify(report))).toEqual(report);
+      expect((yield* decodeStrictReportJson(JSON.stringify(makePayload()))).schema_version).toBe(1);
+      const batch = yield* decodeStrictBatchJson(JSON.stringify({ bursts: [makePayload(), report, { ...report, restart: true }] }));
+      expect(batch.bursts.map(b => b.schema_version)).toEqual([1, 2, 2]);
+
+      const rejected = [
+        { ...report, hostname: "laptop" },
+        { ...report, restart: false },
+        { ...report, readings: [{ ...report.readings[0], prompt: "fix auth" }] },
+        { ...report, bins: [{ ...makeBin(), cwd: "/home/dev/repo" }] },
+        { ...report, bins: [makeBin({ minute_utc: "2026-12-15T14:05:30Z" })] },
+        { ...report, bins: [makeBin({ model: "/home/dev/model" })] },
+        { ...report, bins: [makeBin({ output_tokens: -1 })] },
+        { ...report, readings: [reading("2026-12-15T14:00:30Z", 100.5)] },
+        { ...report, readings: [reading("2026-12-15 14:00:30", 10)] },
+        { ...report, readings: Array.from({ length: MAX_REPORT_READINGS + 1 }, (_, i) => reading(new Date(Date.UTC(2026, 11, 15, 14, 0, i)).toISOString(), 10)) },
+        { ...report, schema_version: 3 },
+        // v1 fields cannot ride along on a v2 report.
+        { ...report, delta_pct: 5 },
+      ];
+      for (const bad of rejected) {
+        const exit = yield* decodeStrictReportJson(JSON.stringify(bad)).pipe(Effect.exit);
+        expect(exit._tag).toBe("Failure");
+      }
+    }),
+  );
+
+  it("rejects reports that contradict themselves", () => {
+    expect(reportV2Problem(makeReportV2())).toBeUndefined();
+    expect(reportV2Problem(makeReportV2({ readings: [], bins: [] }))).toContain("no readings");
+    expect(reportV2Problem(makeReportV2({ readings: [reading("2026-12-15T14:00:30Z", 10, { plan_tier: "pro_200" })] })))
+      .toContain("does not belong");
+    const twice = reading("2026-12-15T14:00:30Z", 10);
+    expect(reportV2Problem(makeReportV2({ readings: [twice, twice] }))).toBe("duplicate reading");
+    expect(reportV2Problem(makeReportV2({ bins: [makeBin(), makeBin({ output_tokens: 9 })] }))).toBe("duplicate bin");
+    // Different efforts of one model in one minute are separate bins.
+    expect(reportV2Problem(makeReportV2({ bins: [makeBin(), makeBin({ reasoning_effort: "high" })] }))).toBeUndefined();
+  });
+});
+
+describe("Server-side burst builder", () => {
+  it("applies the minimum delta, span, reset, plan, decay and saturation rules", () => {
+    const bins = [makeBin({ minute_utc: "2026-12-15T14:05:00Z" }), makeBin({ minute_utc: "2026-12-15T14:25:00Z" })];
+    // +1 waits, +4 from the kept anchor reports.
+    const kept = buildFrom([reading("2026-12-15T14:00:30Z", 10), reading("2026-12-15T14:10:30Z", 11), reading("2026-12-15T14:30:30Z", 14)], bins);
+    expect(kept.bursts.map(b => [b.payload.start_ts, b.payload.end_ts, b.payload.delta_pct, b.payload.turns]))
+      .toEqual([["2026-12-15T14:00:30Z", "2026-12-15T14:30:30Z", 4, 4]]);
+    expect(kept.bursts[0]?.payload).toMatchObject({
+      schema_version: 2, plan_tier: "claude_max_100", model: "claude-sonnet-4-6", cli_version: "2.1.312",
+      bucket_utc: "2026-12-15T14:00:00Z", window_resets_at_bucket: "2026-12-15T18:00:00Z",
+      delta_input_tokens: 2_000, delta_cache_write_tokens: 6_000,
+    });
+
+    const breaks: Array<[string, ReadonlyArray<QuotaReading>]> = [
+      ["span over 3h", [reading("2026-12-15T10:00:00Z", 10), reading("2026-12-15T13:00:01Z", 20)]],
+      ["reset changed", [reading("2026-12-15T14:00:30Z", 10), reading("2026-12-15T14:30:30Z", 20, { resets_at: "2026-12-15T19:00:00Z" })]],
+      ["plan changed", [reading("2026-12-15T14:00:30Z", 10), reading("2026-12-15T14:30:30Z", 20, { plan_tier: "claude_max_200" })]],
+      ["plan unknown", [reading("2026-12-15T14:00:30Z", 10, { plan_tier: null }), reading("2026-12-15T14:30:30Z", 20, { plan_tier: null })]],
+      ["rolling decay", [reading("2026-12-15T14:00:30Z", 30), reading("2026-12-15T14:30:30Z", 20)]],
+      ["saturated", [reading("2026-12-15T14:00:30Z", 90), reading("2026-12-15T14:30:30Z", 100)]],
+    ];
+    for (const [label, readings] of breaks) {
+      const result = buildFrom(readings, bins);
+      expect(result.bursts, label).toEqual([]);
+      // The later reading becomes the next anchor.
+      expect(result.chains["5h"]?.anchor.ts, label).toBe(readings[1]?.ts);
+    }
+  });
+
+  it("attributes each bin to exactly one burst by minute and continues the chain across uploads", () => {
+    const readings = [
+      reading("2026-12-15T14:00:30Z", 10),
+      reading("2026-12-15T14:10:30Z", 13),
+      reading("2026-12-15T14:20:30Z", 16),
+      reading("2026-12-15T14:30:30Z", 19),
+    ];
+    const bins = ["14:00", "14:05", "14:10", "14:15", "14:20", "14:30"].map((m, i) =>
+      makeBin({ minute_utc: `2026-12-15T${m}:00Z`, input_tokens: 10 ** i }));
+    const whole = buildFrom(readings, bins);
+    // The anchor's own minute belongs to the burst that ended there; the closing minute to this one.
+    expect(whole.bursts.map(b => b.payload.delta_input_tokens)).toEqual([10 + 100, 1_000 + 10_000, 100_000]);
+
+    const first = buildFrom(readings.slice(0, 2), bins.slice(0, 3));
+    const second = buildFrom(readings.slice(2), bins, first.chains);
+    expect([...first.bursts, ...second.bursts]).toEqual(whole.bursts);
+    // Readings at or before the processed point are not replayed.
+    expect(buildFrom(readings, bins, whole.chains).bursts).toEqual([]);
+  });
+
+  it("keeps a per-model breakdown and labels multi-model bursts like v1", () => {
+    const result = buildFrom([reading("2026-12-15T14:00:30Z", 10), reading("2026-12-15T14:30:30Z", 14)], [
+      makeBin({ minute_utc: "2026-12-15T14:05:00Z", output_tokens: 9_000 }),
+      makeBin({ minute_utc: "2026-12-15T14:06:00Z", model: "claude-haiku-4-5", input_tokens: 400, cached_tokens: 0, cache_write_tokens: 0, output_tokens: 100, turns: 1 }),
+      makeBin({ minute_utc: "2026-12-15T14:07:00Z", reasoning_effort: "high", output_tokens: 1_000 }),
+    ]);
+    const burst = result.bursts[0]!;
+    expect(burst.payload.model).toBe("mixed");
+    expect(burst.payload.reasoning_effort).toBe("unknown");
+    expect(burst.models.map(m => [m.model, m.reasoning_effort, m.output_tokens, m.turns])).toEqual([
+      ["claude-haiku-4-5", "unknown", 100, 1],
+      ["claude-sonnet-4-6", "high", 1_000, 2],
+      ["claude-sonnet-4-6", "unknown", 9_000, 2],
+    ]);
+    expect(burst.payload.delta_output_tokens).toBe(10_100);
+  });
+
+  it("prices a multi-model burst per model", () => {
+    const sonnet = resolveTokenPrices("claude", "claude-sonnet-4-6")!;
+    const haiku = resolveTokenPrices("claude", "claude-haiku-4-5")!;
+    const usage = (model: string, input: number, cached: number, write: number, output: number) => ({
+      model, input_tokens: input, cached_tokens: cached, cache_write_tokens: write, output_tokens: output, reasoning_tokens: 0,
+    });
+    const models = [usage("claude-sonnet-4-6", 80_000, 900_000, 60_000, 18_000), usage("claude-haiku-4-5", 50_000, 0, 0, 4_000)];
+    const blended = blendTokenPrices(models, model => resolveTokenPrices("claude", model))!;
+    const totals = {
+      delta_input_tokens: 130_000, delta_cached_tokens: 900_000, delta_cache_write_tokens: 60_000,
+      delta_output_tokens: 22_000, delta_reasoning_tokens: 0,
+    };
+    const perModel = models.reduce((sum, m, i) => sum + computeTokenUsd({
+      delta_input_tokens: m.input_tokens, delta_cached_tokens: m.cached_tokens, delta_cache_write_tokens: m.cache_write_tokens,
+      delta_output_tokens: m.output_tokens, delta_reasoning_tokens: 0,
+    }, i === 0 ? sonnet : haiku), 0);
+    expect(computeTokenUsd(totals, blended)).toBeCloseTo(perModel, 10);
+    // Pricing everything as Sonnet would overstate the Haiku share.
+    expect(computeTokenUsd(totals, sonnet)).toBeGreaterThan(perModel);
+    expect(estimateBurstImpliedUsd({ ...totals, contributor_hash: "a", model: "mixed", delta_pct: 2, rates: blended }, "claude"))
+      .toBeCloseTo((perModel / 2) * 100, 1);
+    // A model without a known rate makes the whole burst unpriceable.
+    expect(blendTokenPrices([...models, usage("claude-unknown-9", 1, 0, 0, 0)], model => resolveTokenPrices("claude", model))).toBeUndefined();
+    expect(blendTokenPrices([...models, usage("claude-unknown-9", 0, 0, 0, 0)], model => resolveTokenPrices("claude", model))).toEqual(blended);
   });
 });

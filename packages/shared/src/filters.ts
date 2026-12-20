@@ -11,6 +11,9 @@ export interface ExistingBurstInterval {
   readonly status: BurstStatus;
 }
 
+/** Any burst with v1 fields, whether a v1 client or the server built it. */
+export type BurstInput = Omit<TelemetryPayload, "schema_version">;
+
 export interface BurstClassification {
   readonly status: BurstStatus;
   readonly reason?: string;
@@ -61,7 +64,7 @@ export function intervalsOverlap(
  * and multi-machine exact interval-overlap checks before storing a burst.
  */
 export function classifyIncomingBurst(
-  incoming: TelemetryPayload,
+  incoming: BurstInput,
   existingForContributor: ReadonlyArray<ExistingBurstInterval>,
 ): BurstClassification {
   const startMs = Date.parse(incoming.start_ts);
@@ -108,7 +111,7 @@ export function classifyIncomingBurst(
 }
 
 function checkExistingIntervals(
-  incoming: TelemetryPayload,
+  incoming: BurstInput,
   startMs: number,
   endMs: number,
   existingForContributor: ReadonlyArray<ExistingBurstInterval>,

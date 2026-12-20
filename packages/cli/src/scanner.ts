@@ -6,7 +6,6 @@ import path from "node:path";
 import { Option, Schema } from "effect";
 import { promisify } from "node:util";
 import {
-  MIN_REPORT_DELTA,
   computeTokenUsd,
   totalTokensOf,
   fitWeightedQuantileRegression,
@@ -15,11 +14,23 @@ import {
   resolveTokenPrices,
   WINDOW_TYPES,
   Provider,
-  type TelemetryPayload,
+  QuotaReading,
+  blendTokenPrices,
+  buildBurstsFromStream,
+  isReportV2,
+  toStreamBin,
+  toStreamReading,
+  type BurstInput,
+  type BurstModelUsage,
+  type PlanTier,
+  type StreamBin,
+  type StreamReading,
+  type TelemetryReport,
   type WindowType,
 } from "@quotanerf/shared";
-import { buildSettledBurstsWithCarryover, type BuiltBurstEntry } from "./burst-builder.ts";
+import { buildReports } from "./report-builder.ts";
 import {
+  createEmptyState,
   getConfiguredPlanTier,
   loadState,
   readConfig,
@@ -29,7 +40,7 @@ import {
   type CliConfig,
   type CliState,
   type FileCursor,
-  type PendingUploadEntry,
+  type PendingReportEntry,
   type StoredQuotaAnchor,
   type StoredTurnEvent,
 } from "./config.ts";
@@ -133,6 +144,30 @@ const UploadReceipt = Schema.fromJsonString(Schema.Struct({
   }),
 }));
 
+const UploadReceiptV2 = Schema.fromJsonString(Schema.Struct({
+  sent_at: Schema.String,
+  status: Schema.Int,
+  payload: Schema.Struct({
+    schema_version: Schema.Literal(2),
+    provider: Provider,
+    readings: Schema.Array(QuotaReading),
+    bins: Schema.Array(Schema.Struct({ minute_utc: Schema.String })),
+  }),
+}));
+
+interface LatestReading {
+  readonly ms: number;
+  readonly used: number;
+  readonly resetsAt: string;
+  readonly tier: PlanTier | undefined;
+}
+
+function newerReading(current: LatestReading | undefined, reading: QuotaReading): LatestReading {
+  const ms = Date.parse(reading.ts);
+  if (current && current.ms >= ms) return current;
+  return { ms, used: reading.used_pct, resetsAt: reading.resets_at, tier: reading.plan_tier ?? undefined };
+}
+
 const probeAdvice = new Map(Object.entries({
   unsafe_folder: "Claude needs an empty, private claude-usage directory in the QuotaNerf data folder.",
   signed_out: "Sign in to Claude Code on this machine.",
@@ -145,10 +180,31 @@ const probeAdvice = new Map(Object.entries({
 export async function collectionHealth(paths: CliPaths, config: CliConfig, detected: readonly DetectedProviderCli[]) {
   const state = await readState(paths);
   const decodeReceipt = Schema.decodeUnknownOption(UploadReceipt);
+  const decodeReceiptV2 = Schema.decodeUnknownOption(UploadReceiptV2);
   const receipts = new Map<Provider, { sent: string; usage: string; quotaOnly: boolean }>();
+  const latest = new Map<Provider, LatestReading>();
+  const noteReadings = (provider: Provider, readings: ReadonlyArray<QuotaReading>) => {
+    for (const reading of readings) latest.set(provider, newerReading(latest.get(provider), reading));
+  };
   await scanAppendedLines({
     filePath: paths.sentLogFile, previousOffset: 0,
     onLine: line => {
+      const v2 = decodeReceiptV2(line);
+      if (Option.isSome(v2)) {
+        const { payload, sent_at, status } = v2.value;
+        if (status < 200 || status >= 300) return;
+        noteReadings(payload.provider, payload.readings);
+        const usage = [...payload.readings.map(r => r.ts), ...payload.bins.map(b => b.minute_utc)]
+          .reduce((a, b) => (Date.parse(a) >= Date.parse(b) ? a : b), "1970-01-01T00:00:00Z");
+        const previous = receipts.get(payload.provider);
+        if (previous && Date.parse(previous.usage) > Date.parse(usage)) {
+          previous.sent = sent_at;
+          return;
+        }
+        // The server decides which readings form a report, so there is nothing to call quota-only here.
+        receipts.set(payload.provider, { sent: sent_at, usage, quotaOnly: false });
+        return;
+      }
       const row = decodeReceipt(line);
       if (Option.isNone(row)) return;
       const { payload, sent_at, status } = row.value;
@@ -163,16 +219,22 @@ export async function collectionHealth(paths: CliPaths, config: CliConfig, detec
   }).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });
+  for (const entry of state.pending_reports ?? []) noteReadings(entry.payload.provider, entry.payload.readings);
+  for (const q of state.pending_anchors) {
+    const current = latest.get(q.provider);
+    if (current && current.ms >= q.timestamp_ms) continue;
+    latest.set(q.provider, { ms: q.timestamp_ms, used: q.used_percent, resetsAt: q.resets_at_iso, tier: q.detected_plan_tier });
+  }
   const now = Date.now();
   const providers = Object.fromEntries(detected.map(({ provider, source }) => {
     const receipt = receipts.get(provider);
-    const anchor = state.pending_anchors.filter(q => q.provider === provider)
-      .sort((a, b) => b.timestamp_ms - a.timestamp_ms)[0];
-    const sample = state.last_quota_ms?.[provider] ?? anchor?.timestamp_ms;
-    const queued = state.pending_uploads.filter(entry => entry.payload.provider === provider).length;
+    const anchor = latest.get(provider);
+    const sample = state.last_quota_ms?.[provider] ?? anchor?.ms;
+    const queued = [...state.pending_uploads, ...(state.pending_reports ?? [])]
+      .filter(entry => entry.payload.provider === provider).length;
     const tier = config.proxy && provider !== "antigravity"
       ? undefined
-      : config.plan_tiers[provider] ?? anchor?.detected_plan_tier;
+      : config.plan_tiers[provider] ?? anchor?.tier;
     const probe = provider === "claude" ? state.claude_probe : undefined;
     const advice = probe && probe.checked_ms >= (sample ?? 0) ? probeAdvice.get(probe.outcome) : undefined;
     function reason() {
@@ -184,14 +246,13 @@ export async function collectionHealth(paths: CliPaths, config: CliConfig, detec
       if (!sample) return "Waiting for a quota reading.";
       if (!tier) return "No recognized plan for the latest quota reading.";
       if (now - sample > 86400000) return "No new quota reading in the past 24 hours.";
-      if (anchor && anchor.used_percent >= 100 && Date.parse(anchor.resets_at_iso) > now) {
+      if (anchor && anchor.used >= 100 && Date.parse(anchor.resetsAt) > now) {
         return "Quota exhausted. Waiting for the next reset.";
       }
       if (receipt && now - Date.parse(receipt.usage) < 86400000) {
         return receipt.quotaOnly ? "Quota changed without matching local tokens. Sent for diagnostics only." : "Uploaded recent usage.";
       }
-      if (!state.pending_turns.some(turn => turn.provider === provider)) return "Waiting for local token usage after a quota reading.";
-      return `Waiting for a change of ${MIN_REPORT_DELTA["5h"]} percentage points in five hours or ${MIN_REPORT_DELTA["7d"]} in a week.`;
+      return "Waiting for the next sync to upload completed minutes.";
     }
     return [provider, {
       status: reason(), plan: tier ?? null, last_quota_at: sample ? new Date(sample).toISOString() : null,
@@ -306,12 +367,19 @@ function toStoredAnchor(q: QuotaSnapshotEvent): StoredQuotaAnchor {
   return anchor;
 }
 
+/** A queued upload: a v2 report from local logs or a v1 burst from CLIProxyAPI. */
+export interface UploadEntry {
+  readonly key: string;
+  readonly payload: TelemetryReport;
+}
+
 export interface FullLocalScanResult {
   readonly proxyAccounts?: number | undefined;
   readonly config: CliConfig;
   readonly state: CliState;
   readonly scans: ReadonlyArray<ProviderScanResult>;
-  readonly bursts: ReadonlyArray<BuiltBurstEntry>;
+  /** What this scan added to the upload queue (or would add, for a dry run). */
+  readonly reports: ReadonlyArray<UploadEntry>;
 }
 
 export interface ScanLocalOptions {
@@ -319,30 +387,51 @@ export interface ScanLocalOptions {
   readonly paths: CliPaths;
   readonly providers?: ReadonlyArray<Provider> | undefined;
   readonly dryRun?: boolean;
+  readonly fullHistory?: boolean;
   readonly pollAgy?: boolean;
   readonly pollOmp?: boolean;
-  readonly minDelta5h?: number;
-  readonly minDelta7d?: number;
+  /** Clock for the hold-back of the latest minutes. Defaults to now. */
+  readonly nowMs?: number;
 }
 
-/** Dry runs reread every log from the start, so they also start with no OMP marks. */
-function ompSeenStore(state: CliState, dryRun: boolean): OmpSeenStore {
-  return dryRun ? new OmpSeenStore([], 0) : new OmpSeenStore(state.omp_seen ?? [], state.omp_floor_ms ?? 0);
+function collectProvider(
+  scan: ProviderScanResult, state: CliState, config: CliConfig, nowMs: number, streaming: boolean,
+) {
+  // Pending readings and turns were never uploaded. Before schema v2 they were the
+  // burst anchors and unconsumed turns, so the first v2 report continues from them.
+  const mergedQuotas = dedupeQuotas(
+    state.pending_anchors.filter((a) => a.provider === scan.provider),
+    scan.quotas,
+  );
+  // All provider parsers advance byte cursors and message watermarks, so newly read
+  // turns are disjoint from prior pending_turns and must keep full event multiplicity.
+  const mergedTurns = [...state.pending_turns.filter((t) => t.provider === scan.provider), ...scan.turns];
+  return buildReports({
+    provider: scan.provider,
+    planTier: getConfiguredPlanTier(config, scan.provider),
+    machineId: config.machine_id,
+    turns: mergedTurns,
+    quotas: mergedQuotas,
+    nowMs,
+    streaming,
+  });
 }
 
 export async function scanLocalProviders(options: ScanLocalOptions): Promise<FullLocalScanResult> {
   const [config, loaded] = await Promise.all([readConfig(options.paths), loadState(options.paths)]);
-  const { state } = loaded;
-  const isDryRun = options.dryRun === true;
+  const fullHistory = options.dryRun === true && options.fullHistory === true;
+  // Stats rescan all local logs. Upload previews use the actual cursors and queue.
+  const state = fullHistory
+    ? { ...loaded.state, ...createEmptyState(), pending_reports: [], v2_streams: [], omp_seen: [], omp_floor_ms: 0 }
+    : loaded.state;
 
   const cursors = new Map<string, FileCursor>();
   for (const c of state.cursors) cursors.set(c.path, c);
 
   const watermarks = new Map<string, ClaudeMessageWatermark>();
   for (const w of state.claude_watermarks) watermarks.set(w.message_id, w);
-  const ompSeen = ompSeenStore(state, isDryRun);
+  const ompSeen = new OmpSeenStore(state.omp_seen ?? [], state.omp_floor_ms ?? 0);
 
-  const emittedKeys = new Set<string>(isDryRun ? [] : state.emitted_burst_keys);
   const targetProviders = options.providers ?? PROVIDERS;
   const targetSet = new Set<Provider>(targetProviders);
 
@@ -355,7 +444,7 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
         cursors,
         watermarks,
         ompSeen,
-        ignoreCursors: isDryRun,
+        ignoreCursors: fullHistory,
         pollAgy: options.pollAgy === true,
         pollOmp: options.pollOmp === true,
       }),
@@ -378,51 +467,24 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
     (t) => !targetSet.has(t.provider),
   );
 
-  const pendingUploadsMap = new Map<string, PendingUploadEntry>();
-  if (!isDryRun) {
-    for (const item of state.pending_uploads) {
-      pendingUploadsMap.set(item.key, item);
-    }
-  }
+  const nowMs = options.nowMs ?? Date.now();
+  const pendingReports: Array<PendingReportEntry> = [...(state.pending_reports ?? [])];
+  // A provider absent here has no continuous server-side chain: a new install, the
+  // switch from v1 bursts, an older collector in between, or a proxy switch.
+  const streams = new Set<Provider>((state.v2_streams ?? []).filter(p => !targetSet.has(p) || local.includes(p)));
 
-  const newlyBuilt: Array<BuiltBurstEntry> = [];
+  const newlyBuilt: Array<UploadEntry> = [];
   const lastQuota = { ...state.last_quota_ms };
   for (const scan of scans) {
     for (const q of scan.quotas) lastQuota[q.provider] = Math.max(lastQuota[q.provider] ?? 0, q.timestamp_ms);
-    const mergedQuotas = isDryRun
-      ? scan.quotas
-      : dedupeQuotas(
-          state.pending_anchors.filter((a) => a.provider === scan.provider),
-          scan.quotas,
-        );
-    // All provider parsers advance byte cursors and message watermarks, so newly read
-    // turns are disjoint from prior pending_turns and must keep full event multiplicity.
-    const mergedTurns = isDryRun
-      ? scan.turns
-      : [...state.pending_turns.filter((t) => t.provider === scan.provider), ...scan.turns];
-
-    const carried = buildSettledBurstsWithCarryover({
-      provider: scan.provider,
-      planTier: getConfiguredPlanTier(config, scan.provider),
-      machineId: config.machine_id,
-      turns: mergedTurns,
-      quotas: mergedQuotas,
-      emittedKeys,
-      minDelta5h: options.minDelta5h,
-      minDelta7d: options.minDelta7d,
-    });
-
-    for (const item of carried.bursts) {
+    const built = collectProvider(scan, state, config, nowMs, streams.has(scan.provider));
+    if (built.reports.length > 0) streams.add(scan.provider);
+    for (const item of built.reports) {
       newlyBuilt.push(item);
-      emittedKeys.add(item.key);
-      if (!isDryRun && !pendingUploadsMap.has(item.key)) {
-        pendingUploadsMap.set(item.key, { key: item.key, payload: item.payload });
-      }
+      pendingReports.push(item);
     }
-    if (!isDryRun) {
-      for (const anchor of carried.nextAnchors) nextAnchors.push(toStoredAnchor(anchor));
-      for (const turn of carried.remainingTurns) nextPendingTurns.push(turn);
-    }
+    for (const anchor of built.heldQuotas) nextAnchors.push(toStoredAnchor(anchor));
+    for (const turn of built.heldTurns) nextPendingTurns.push(turn);
   }
 
   const nextState: CliState = {
@@ -433,21 +495,21 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
     claude_watermarks: [...watermarks.values()],
     omp_seen: ompSeen.items,
     omp_floor_ms: ompSeen.floorMs,
-    emitted_burst_keys: [...emittedKeys],
     pending_anchors: nextAnchors,
     pending_turns: nextPendingTurns,
-    pending_uploads: [...pendingUploadsMap.values()],
+    pending_reports: pendingReports,
+    v2_streams: [...streams].sort(),
     last_sync_at: formatUtcIso(),
   };
 
-  const result = { config, state: nextState, scans, bursts: newlyBuilt };
+  const result = { config, state: nextState, scans, reports: newlyBuilt };
   const collected = local.length === targetProviders.length ? result :
     await withProxy(options, state, result, async () => {
       // Invalidate the old cursor before draining. Compare against our own checkpoint on lock loss.
       const { proxy: previous, ...rest } = nextState;
       if (previous) loaded.hash = await writeState(options.paths, rest, options.lock, loaded.hash);
     });
-  if (!isDryRun) await writeState(options.paths, collected.state, options.lock, loaded.hash);
+  if (!options.dryRun) await writeState(options.paths, collected.state, options.lock, loaded.hash);
   return collected;
 }
 
@@ -476,7 +538,6 @@ async function withProxy(options: ScanLocalOptions, state: CliState, local: Full
 }
 
 function mergeProxy(options: ScanLocalOptions, local: FullLocalScanResult, proxy: NonNullable<Awaited<ReturnType<typeof pollProxy>>>): FullLocalScanResult {
-  const dry = options.dryRun === true;
   const targets = options.providers ?? PROVIDERS;
   const scans = [...local.scans];
   const lastQuota = { ...local.state.last_quota_ms };
@@ -492,11 +553,11 @@ function mergeProxy(options: ScanLocalOptions, local: FullLocalScanResult, proxy
   const next = proxy.cursor ? { ...rest, proxy: proxy.cursor } :
     { ...rest, proxy_error: "CLIProxyAPI queue response incomplete. Starting a new baseline." };
   return {
-    config: local.config, scans, proxyAccounts: proxy.accounts, bursts: [...local.bursts, ...entries],
+    config: local.config, scans, proxyAccounts: proxy.accounts, reports: [...local.reports, ...entries],
     state: {
       ...next, last_quota_ms: lastQuota,
       emitted_burst_keys: [...seen, ...entries.map(e => e.key)],
-      pending_uploads: dry ? [] : [...next.pending_uploads, ...entries],
+      pending_uploads: [...next.pending_uploads, ...entries],
     },
   };
 }
@@ -512,7 +573,8 @@ export async function acknowledgePendingUploads(
   if (deliveredKeys.size === 0) return;
   const { state: current, hash } = await loadState(paths);
   const remaining = current.pending_uploads.filter((entry) => !deliveredKeys.has(entry.key));
-  await writeState(paths, { ...current, pending_uploads: remaining }, lock, hash);
+  const reports = (current.pending_reports ?? []).filter((entry) => !deliveredKeys.has(entry.key));
+  await writeState(paths, { ...current, pending_uploads: remaining, pending_reports: reports }, lock, hash);
 }
 
 export interface LocalProviderStatRow {
@@ -529,9 +591,42 @@ export interface LocalProviderStatRow {
   readonly latest_resets_at: string | null;
 }
 
+/** A burst for local statistics, with a per-model breakdown when built from v2 data. */
+export type LocalBurst = BurstInput & { readonly models?: ReadonlyArray<BurstModelUsage> | undefined };
+
+/**
+ * Preview the bursts the server would build from these uploads, with the same
+ * shared rules. v1 entries are already bursts.
+ */
+export function previewBursts(entries: ReadonlyArray<UploadEntry>): ReadonlyArray<LocalBurst> {
+  const bursts: Array<LocalBurst> = [];
+  const streams = new Map<string, { provider: Provider; machineId: string; readings: Array<StreamReading>; bins: Array<StreamBin> }>();
+  for (const { payload } of entries) {
+    if (!isReportV2(payload)) {
+      bursts.push(payload);
+      continue;
+    }
+    const id = `${payload.provider}:${payload.machine_id}`;
+    const stream = streams.get(id) ?? { provider: payload.provider, machineId: payload.machine_id, readings: [], bins: [] };
+    streams.set(id, stream);
+    stream.readings.push(...payload.readings.map(toStreamReading));
+    stream.bins.push(...payload.bins.map(toStreamBin));
+  }
+  for (const stream of streams.values()) {
+    for (const burst of buildBurstsFromStream(stream).bursts) bursts.push({ ...burst.payload, models: burst.models });
+  }
+  return bursts;
+}
+
+export function localBurstRates(burst: LocalBurst) {
+  return burst.models !== undefined && burst.models.length > 0
+    ? blendTokenPrices(burst.models, model => resolveTokenPrices(burst.provider, model))
+    : resolveTokenPrices(burst.provider, burst.model);
+}
+
 export function summarizeLocalStats(
   scans: ReadonlyArray<ProviderScanResult>,
-  payloads: ReadonlyArray<TelemetryPayload>,
+  payloads: ReadonlyArray<LocalBurst>,
 ): ReadonlyArray<LocalProviderStatRow> {
   const rows: Array<LocalProviderStatRow> = [];
 
@@ -551,10 +646,10 @@ export function summarizeLocalStats(
       for (const p of matching) {
         totalTurns += p.turns;
         totalDeltaPct += p.delta_pct;
-        const rates = resolveTokenPrices(p.provider, p.model);
+        const rates = localBurstRates(p);
         if (rates) {
           totalUsd += computeTokenUsd(p, rates);
-          localObs.push({ ...p, contributor_hash: "local" });
+          localObs.push({ ...p, contributor_hash: "local", rates });
         }
       }
 

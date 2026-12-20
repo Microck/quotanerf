@@ -1,7 +1,7 @@
 import { Effect, Option, Schema } from "effect";
 import {
-  MethodologyPricingRow, normalizePricingModel, PRICING_TABLE, PRICING_VERSION, PROVIDERS,
-  type Provider, type StoredBurst,
+  blendTokenPrices, MethodologyPricingRow, normalizePricingModel, PRICING_TABLE, PRICING_VERSION, PROVIDERS,
+  type Provider, type StoredBurst, type TokenPriceRates,
 } from "@quotanerf/shared";
 import { BurstStore, StorageError } from "./storage.ts";
 
@@ -33,9 +33,16 @@ export const loadCatalog = Effect.fn("Pricing.load")(function* () {
       }
     }
   }
+  function rate(provider: Provider, model: string): TokenPriceRates | undefined {
+    return frozen.get(key({ provider, model })) ?? frozen.get(provider + ":" + normalizePricingModel(model));
+  }
+  // Bursts built from v2 data carry tokens per model, so several models are priced
+  // each at its own rate. v1 bursts have one model, or `mixed`, which has no rate.
   function priced(bursts: readonly StoredBurst[]) {
     return bursts.flatMap(burst => {
-      const rates = frozen.get(key(burst)) ?? frozen.get(burst.provider + ":" + normalizePricingModel(burst.model));
+      const rates = burst.models !== undefined && burst.models.length > 0
+        ? blendTokenPrices(burst.models, model => rate(burst.provider, model))
+        : rate(burst.provider, burst.model);
       return rates ? [{ ...burst, rates }] : [];
     });
   }
