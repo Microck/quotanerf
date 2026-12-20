@@ -31,14 +31,69 @@ export interface NerfDetectionInput {
   readonly nowIso: string;
 }
 
-// Every accepted installation counts immediately at weight 1.
-export function reporterWeights(history: readonly StoredBurst[], _nowIso: string) {
-  const weights = new Map<string, number>();
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A burst only counts toward a paired comparison (headline % and alerts) when the server
+ * received it at most this long after it ended. Later uploads (first sync, a machine that
+ * was offline) stay stored and charted, but they are history the server did not see
+ * arrive, so they cannot form a baseline.
+ */
+export const ON_TIME_RECEIPT_HOURS = 24;
+/** Distinct days with on-time reports an installation needs to reach full vote weight. */
+export const TENURE_FULL_WEIGHT_DAYS = 7;
+/** Tenure only looks at bursts from this many days back; callers must pass at least this much history. */
+export const TENURE_LOOKBACK_DAYS = 30;
+
+/** True when the server received the burst within ON_TIME_RECEIPT_HOURS of its end. */
+export function receivedOnTime(row: StoredBurst): boolean {
+  const lagMs = Date.parse(row.received_at) - Date.parse(row.end_ts);
+  return Number.isFinite(lagMs) && lagMs <= ON_TIME_RECEIPT_HOURS * 60 * 60 * 1000;
+}
+
+/**
+ * Vote weight for an installation the server has seen reporting on time on `activeDays`
+ * distinct days. The first day earns nothing, so a key registered today has no say; each
+ * further day adds 1/(TENURE_FULL_WEIGHT_DAYS - 1) up to a cap of 1. Keys created together
+ * gain weight a day at a time instead of all at once after a fixed waiting period.
+ */
+export function tenureWeight(activeDays: number): number {
+  return Math.min(1, Math.max(0, activeDays - 1) / (TENURE_FULL_WEIGHT_DAYS - 1));
+}
+
+/**
+ * Per-installation vote weights from server-observed reporting history.
+ *
+ * Only accepted bursts received on time, at or before `nowIso`, from the last
+ * TENURE_LOOKBACK_DAYS (by bucket) count. Days are 24h periods counted from the
+ * installation's first such receipt, so reporting either side of midnight is still one day.
+ * Installations with no on-time history are absent (weight 0). Reused by every consumer
+ * of paired changes so the headline, alerts and rebuilds weigh votes identically.
+ */
+export function reporterWeights(history: readonly StoredBurst[], nowIso: string): Map<string, number> {
+  const now = Date.parse(nowIso);
+  const since = now - TENURE_LOOKBACK_DAYS * DAY_MS;
+  const receipts = new Map<string, number[]>();
   for (const row of history) {
-    if (row.status !== "accepted") continue;
-    weights.set(row.contributor_hash, 1);
+    if (row.status !== "accepted" || !receivedOnTime(row)) continue;
+    const received = Date.parse(row.received_at);
+    if (received > now || Date.parse(row.bucket_utc) < since) continue;
+    const list = receipts.get(row.contributor_hash);
+    if (list) list.push(received);
+    else receipts.set(row.contributor_hash, [received]);
+  }
+  const weights = new Map<string, number>();
+  for (const [id, times] of receipts) {
+    const first = times.reduce((a, b) => Math.min(a, b));
+    const days = new Set(times.map((t) => Math.floor((t - first) / DAY_MS))).size;
+    weights.set(id, tenureWeight(days));
   }
   return weights;
+}
+
+/** A burst that may enter a paired comparison: accepted, on time and from an installation with weight. */
+export function countsAsVote(row: StoredBurst, weights: ReadonlyMap<string, number>): boolean {
+  return row.status === "accepted" && (weights.get(row.contributor_hash) ?? 0) > 0 && receivedOnTime(row);
 }
 
 // Compare like workloads, then collapse all matching models into one vote per installation.
@@ -47,7 +102,7 @@ export function pairedChanges(base: readonly StoredBurst[], recent: readonly Sto
   for (const [rows, side] of [[base, "before"], [recent, "after"]] as const) {
     for (const row of rows) {
       const id = row.contributor_hash;
-      if (!weights.get(id) || row.status !== "accepted") continue;
+      if (!countsAsVote(row, weights)) continue;
       const key = JSON.stringify([id, row.provider, row.plan_tier, row.window_type, row.model, row.reasoning_effort]);
       const group = groups.get(key) ?? {id, before: [], after: []};
       group[side].push(row);
@@ -73,12 +128,15 @@ export function pairedChanges(base: readonly StoredBurst[], recent: readonly Sto
     .sort((a,b) => a.delta - b.delta);
   const shifted = votes.filter(v => v.delta <= NERF_SHIFT_THRESHOLD_PCT);
   const sum = (items: typeof votes) => items.reduce((total, vote) => total + vote.weight, 0);
-  let remaining = sum(votes) / 2;
+  const totalWeight = sum(votes);
+  let remaining = totalWeight / 2;
   const midpoint = votes.find(v => (remaining -= v.weight) <= 0);
   return {
     baselineRows, recentRows, total: votes.length, shifted: shifted.length,
     influence: Number(sum(shifted).toFixed(2)),
     matchedDeltaPct: midpoint ? Number(midpoint.delta.toFixed(2)) : null,
+    // Share of the total vote weight held by installations at full tenure weight.
+    establishedSharePct: totalWeight > 0 ? Math.round(sum(votes.filter(v => v.weight >= 1)) / totalWeight * 100) : null,
   };
 }
 
@@ -106,18 +164,21 @@ function evaluateSeverity(params: {
 /**
  * Compare a rolling 7-day baseline against the last 6 hours to detect silent quota nerfs.
  * Only triggers a confirmed public alert when >=25 independent contributors shift with non-overlapping 95% CIs.
+ * Contributor counts in the thresholds are tenure weights (see reporterWeights), so new
+ * installations cannot reach a watch or a quorum on their own.
  */
 export function detectNerfShift(input: NerfDetectionInput): NerfAlert | null {
+  const weights = input.weights ?? reporterWeights([...input.baselineBursts, ...input.recentBursts], input.nowIso);
+  // Only votes reach the outlier filter, so reports without weight cannot push real ones out.
   const baseCommunity = filterMadOutliers(
-    input.baselineBursts.filter((b) => b.status === "accepted"),
+    input.baselineBursts.filter((b) => countsAsVote(b, weights)),
     input.provider,
   ).accepted;
   const recentCommunity = filterMadOutliers(
-    input.recentBursts.filter((b) => b.status === "accepted"),
+    input.recentBursts.filter((b) => countsAsVote(b, weights)),
     input.provider,
   ).accepted;
 
-  const weights = input.weights ?? reporterWeights([...input.baselineBursts, ...input.recentBursts], input.nowIso);
   const shifts = pairedChanges(baseCommunity, recentCommunity, weights);
   const baseEst = estimateWindowValue(shifts.baselineRows, input.provider, { bootstrapSamples: 80, seed: 41 });
   const recentEst = estimateWindowValue(shifts.recentRows, input.provider, { bootstrapSamples: 80, seed: 43 });
@@ -159,7 +220,7 @@ export function detectNerfShift(input: NerfDetectionInput): NerfAlert | null {
     shifted_contributors: shifts.shifted,
     total_contributors: shifts.total,
     matched_delta_pct: shifts.matchedDeltaPct,
-    summary: `${input.provider} (${input.planTier}, ${input.windowType}) implied window value moved ${primaryDelta}% vs 7d baseline. ${qualifier}.`,
+    summary: `${input.provider} (${input.planTier}, ${input.windowType}) implied window value moved ${primaryDelta}% vs 7d baseline. ${qualifier}; ${shifts.establishedSharePct ?? 0}% of the vote is from established installations.`,
   };
 }
 

@@ -3,8 +3,12 @@ import {
   buildPeakOffPeakHeatmap,
   buildVerbosityTrends,
   COMMUNITY_QUORUM_CONTRIBUTORS,
+  countsAsVote,
+  ON_TIME_RECEIPT_HOURS,
   pairedChanges,
   reporterWeights,
+  TENURE_FULL_WEIGHT_DAYS,
+  TENURE_LOOKBACK_DAYS,
   DashboardEstimates,
   detectNerfShift,
   estimateBurstImpliedUsd,
@@ -247,7 +251,8 @@ function computeHourlyRow(
 
 // Exclude coordinated copies from estimates without erasing raw audit records.
 // The hourly cap already bounds an installation to one accepted report per slice.
-export function eligibleReports<T extends StoredBurst>(rows: readonly T[], nowIso: string, weights = reporterWeights(rows, nowIso)): T[] {
+// Vote weight is not applied here: new installations and late uploads still reach the charts.
+export function eligibleReports<T extends StoredBurst>(rows: readonly T[], nowIso: string): T[] {
   const copies = new Map<string, Set<string>>();
   const sessions = new Map<string, Set<string>>();
   const firstSeen = new Map<string, number>();
@@ -287,24 +292,36 @@ export function eligibleReports<T extends StoredBurst>(rows: readonly T[], nowIs
     const spanMs = Date.parse(r.end_ts) - Date.parse(r.start_ts);
     if (Number.isNaN(spanMs) || spanMs > MAX_BURST_SPAN_MS) return false;
     if (r.delta_pct < minReportDelta(r.provider, r.window_type)) return false;
-    if (!weights.get(id) || excluded.has(id) || start === undefined || (hits.get(id) ?? 0) >= 3) return false;
+    if (excluded.has(id) || start === undefined || (hits.get(id) ?? 0) >= 3) return false;
     if ((registrations.get(Math.floor(start/60000)) ?? 0) >= 25 && now-start < 7*86400_000) return false;
     return (volume.get(id) ?? 0) <= 24 || Date.parse(r.received_at) < now-3600_000;
   });
 }
 
-// "Now" is the last 6 hours only when at least this many installations reported in them;
+/**
+ * The reports paired comparisons (headline % and alerts) may use: on-time reports from
+ * installations with tenure weight, bounds-filtered among themselves. Computing the bounds
+ * without the other reports means installations without weight cannot move the filters
+ * that decide which votes survive. `rows` must be eligible and priced, not yet bounded.
+ */
+export function votingReports<T extends StoredBurst>(rows: readonly T[], weights: ReadonlyMap<string, number>, provider: Provider): T[] {
+  return withinSliceBounds(rows.filter((b) => countsAsVote(b, weights)), provider);
+}
+
+// "Now" is the last 6 hours only when at least this many voting installations reported in them;
 // otherwise it widens to the last 24 hours so one or two people cannot swing the headline.
 const NOW_MIN_CONTRIBUTORS = 10;
 // Require at least this many matched installations before showing a headline % swing.
 const HEADLINE_MIN_MATCHED = 5;
 
 /**
- * Headline numbers for one slice. `bursts7d` must be bounds-filtered.
+ * Headline numbers for one slice. `bursts7d` must be bounds-filtered, and `votes7d` must
+ * come from votingReports over the same reports.
  *
  * The headline % is the weighted median of per-installation paired changes (the same
  * statistic nerf detection uses), and "Now $" is the matched 7d baseline scaled by that
- * change, so the two always agree.
+ * change, so the two always agree. Only `votes7d` feeds the paired changes; `bursts7d`
+ * (every eligible report, late or new) feeds the counters and the "Now $" fallback.
  * Without matched installations there is no baseline or %, and "Now $" falls back to a
  * plain estimate over the recent window (or the whole 7 days).
  */
@@ -314,28 +331,31 @@ export function buildProviderTierSummary(
   windowType: WindowType,
   weights: ReadonlyMap<string, number>,
   bursts7d: ReadonlyArray<StoredBurst>,
+  votes7d: ReadonlyArray<StoredBurst>,
   alert: NerfAlert | null,
   nowIso: string,
 ): ProviderTierSummary {
   const accepted7d = bursts7d.filter((b) => b.status === "accepted");
   const diagnostics7d = bursts7d.filter((b) => b.status === "web_bleed_diagnostic");
   const comm7d = filterMadOutliers(accepted7d, provider).accepted;
+  const voting7d = votes7d.filter((b) => countsAsVote(b, weights));
 
   const since6h = shiftIsoHours(nowIso, -6);
-  const contributors6h = new Set(accepted7d.filter((b) => b.bucket_utc >= since6h).map((b) => b.contributor_hash));
-  const nowHours = contributors6h.size >= NOW_MIN_CONTRIBUTORS ? 6 : 24;
+  const voters6h = new Set(voting7d.filter((b) => b.bucket_utc >= since6h).map((b) => b.contributor_hash));
+  const nowHours = voters6h.size >= NOW_MIN_CONTRIBUTORS ? 6 : 24;
   const cutoff = shiftIsoHours(nowIso, -nowHours);
   const recentComm = filterMadOutliers(accepted7d.filter((b) => b.bucket_utc >= cutoff), provider).accepted;
+  const recentVotes = filterMadOutliers(voting7d.filter((b) => b.bucket_utc >= cutoff), provider).accepted;
 
   // "Yesterday" is the same-length window exactly one day earlier.
   const start = shiftIsoHours(nowIso, -24 - nowHours);
   const end = shiftIsoHours(nowIso, -24);
-  const yesterday = filterMadOutliers(accepted7d.filter(b =>
+  const yesterday = filterMadOutliers(voting7d.filter(b =>
     b.bucket_utc >= start && b.bucket_utc < end
   ), provider).accepted;
-  const baseline = filterMadOutliers(accepted7d.filter(b => b.bucket_utc < cutoff), provider).accepted;
-  const matched = pairedChanges(baseline, recentComm, weights);
-  const daily = pairedChanges(yesterday, recentComm, weights);
+  const baseline = filterMadOutliers(voting7d.filter(b => b.bucket_utc < cutoff), provider).accepted;
+  const matched = pairedChanges(baseline, recentVotes, weights);
+  const daily = pairedChanges(yesterday, recentVotes, weights);
   const hasMatched = matched.total >= HEADLINE_MIN_MATCHED;
   const hasDaily = daily.total >= HEADLINE_MIN_MATCHED;
   const baseRaw = hasMatched
@@ -377,6 +397,7 @@ export function buildProviderTierSummary(
     baseline_7d_usd: hasMatched ? base.q25 : null,
     delta_vs_7d_pct: hasMatched ? matched.matchedDeltaPct : null,
     matched_delta_pct: hasMatched ? matched.matchedDeltaPct : null,
+    established_vote_share_pct: hasMatched ? matched.establishedSharePct : null,
     unique_contributors_7d: new Set(comm7d.map((b) => b.contributor_hash)).size,
     accepted_bursts_7d: accepted7d.length,
     web_bleed_diagnostics_7d: diagnostics7d.length,
@@ -483,8 +504,10 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
       const rawSlice = burstsBySlice.get(`${tierMeta.provider}|${tierMeta.tier}|${windowType}`);
       if (!rawSlice) continue;
       const weights = reporterWeights(rawSlice, ts);
-      const sliceBursts = withinSliceBounds(catalog.priced(eligibleReports(rawSlice, ts, weights)), tierMeta.provider);
+      const eligible = catalog.priced(eligibleReports(rawSlice, ts));
+      const sliceBursts = withinSliceBounds(eligible, tierMeta.provider);
       if (!sliceBursts.length) continue;
+      const votes = votingReports(eligible, weights, tierMeta.provider);
       slicesProcessed += 1;
 
       const storedOld = new Map<string, HourlyAggregateRow>();
@@ -513,8 +536,9 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
       }
 
       const bursts7d = sliceBursts.filter((b) => b.bucket_utc >= since7d);
-      const baseline7dOnly = bursts7d.filter((b) => b.bucket_utc < since6h);
-      const recent6h = sliceBursts.filter((b) => b.bucket_utc >= since6h);
+      const votes7d = votes.filter((b) => b.bucket_utc >= since7d);
+      const baseline7dOnly = votes7d.filter((b) => b.bucket_utc < since6h);
+      const recent6h = votes.filter((b) => b.bucket_utc >= since6h);
 
       const alert = detectNerfShift({
         provider: tierMeta.provider,
@@ -542,6 +566,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
         windowType,
         weights,
         bursts7d,
+        votes7d,
         alert,
         ts,
       );
@@ -774,8 +799,14 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
     { concurrency: 2 },
   );
 
-  const weights = reporterWeights(rawBursts, nowIso);
-  const allPriced = withinSliceBounds(catalog.priced(eligibleReports(rawBursts, nowIso, weights)), params.provider);
+  // Weights and votes come from the same 30 days the hourly job reads, at any display range.
+  const since30d = shiftIsoHours(nowIso, -30 * 24);
+  const raw30d = rawBursts.filter(b => b.bucket_utc >= since30d);
+  const weights = reporterWeights(raw30d, nowIso);
+  const eligible = catalog.priced(eligibleReports(rawBursts, nowIso));
+  const allPriced = withinSliceBounds(eligible, params.provider);
+  const eligible30d = raw30d.length === rawBursts.length ? eligible : catalog.priced(eligibleReports(raw30d, nowIso));
+  const votes = votingReports(eligible30d, weights, params.provider);
   const bursts = allPriced.filter(b => b.bucket_utc >= since);
   // Older hours may predate this catalog and lie outside the hourly rebuild.
   // Windows near `since` reach back up to 24h, so build from allPriced and emit from `since`.
@@ -786,7 +817,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   const since7d = shiftIsoHours(nowIso, -7 * 24);
   const summary = buildProviderTierSummary(
     params.provider, params.planTier, params.windowType, weights,
-    bursts.filter(b => b.bucket_utc >= since7d), null, nowIso,
+    bursts.filter(b => b.bucket_utc >= since7d), votes.filter(b => b.bucket_utc >= since7d), null, nowIso,
   );
   const response: TimeseriesResponse = {
     provider: params.provider,
@@ -845,7 +876,11 @@ export const buildMethodologyDocument = Effect.fn("Pricing.methodology")(functio
       model: "delta_q_i = sum_k beta_k * T_ik + U_i - E_i + eps_i",
       quantiles: [0.2, 0.25, 0.3, 0.5],
       ci_method: "contributor-level block bootstrap 95% CI + IQR (P25-P75)",
-      weighting: "One matched change per installation, weighted by activity and reporting history",
+      weighting:
+        `One matched change per installation. Votes are weighted by server-observed tenure: 0 on the first day ` +
+        `an installation reports on time, then +1/${TENURE_FULL_WEIGHT_DAYS - 1} per further day with an on-time ` +
+        `report in the last ${TENURE_LOOKBACK_DAYS} days, capped at 1. Only reports received within ` +
+        `${ON_TIME_RECEIPT_HOURS}h of their end count toward a paired comparison; later uploads are charted only.`,
       outlier_filter: "3x MAD consistency-scaled per slice",
       overlap_filter: "exact [start_ts, end_ts] cross-machine interval overlap",
     },

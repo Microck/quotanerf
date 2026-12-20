@@ -64,6 +64,10 @@ For example, a Claude reading of 0.25 followed by 0.28 with the same reset gives
 
 ## Comparing installations and confirming a change
 
-Each accepted installation counts immediately. The server pairs earlier and recent observations from the same installation, provider, plan, quota window, model and reasoning effort. It combines matching workloads into one vote per installation. An installation identifies a signing key. Several installations can share one subscription.
+The server pairs earlier and recent observations from the same installation, provider, plan, quota window, model and reasoning effort. It combines matching workloads into one vote per installation. An installation identifies a signing key. Several installations can share one subscription.
 
-A single matched installation can produce a comparison. A median drop of at least 15% with at least five installations down by that much triggers a watch. Confirmation requires at least 25 such installations and non-overlapping confidence intervals for the baseline and recent estimates.
+Only reports the server received within 24 hours of their end time can enter a comparison. Later uploads, such as a first sync or a machine that was offline, are stored and appear in the charts and contributor counts, but they can't serve as a baseline or a recent observation.
+
+Each vote is weighted by how long the server has seen that installation report on time in that provider, plan and quota window over the last 30 days. Days are 24-hour periods counted from its first on-time report. The weight is 0 on the first day, so a new installation appears in the charts right away but has no say in the headline change or alerts. Each further day with an on-time report adds 1/6, up to full weight after seven such days. Keys created together gain weight a day at a time rather than all at once. The outlier filters for comparisons only look at weighted, on-time reports.
+
+A single matched installation can produce a comparison. The headline change is the weighted median of the per-installation changes. A median drop of at least 15% where the installations down by that much add up to a weight of at least five triggers a watch. Confirmation requires a weight of at least 25 and non-overlapping confidence intervals for the baseline and recent estimates. Alerts and summaries show the share of the vote from installations at full weight (`established_vote_share_pct` in the summary).
