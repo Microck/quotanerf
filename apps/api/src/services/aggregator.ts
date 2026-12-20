@@ -46,20 +46,20 @@ import {
   type StorageError,
 } from "./storage.ts";
 import { loadCatalog } from "./catalog.ts";
-import { costSeries } from "./model-costs.ts";
+import { costCloseDay, costSeries } from "./model-costs.ts";
 
 const CostCodec = Schema.fromJsonString(Schema.Array(ModelCostDay));
 
 function costKey(version: string, provider: Provider, window: WindowType, now: string) {
-  return `cost:v1:${version}:${provider}:${window}:${now.slice(0, 10)}`;
+  return `cost:v1:${version}:${provider}:${window}:${costCloseDay(now)}`;
 }
 
 function cachedCosts(cache: CacheStoreInterface, key: string) {
   return readCachedJson(cache, key, CostCodec).pipe(Effect.orElseSucceed(() => null));
 }
 
-// Both request and cron paths must pass the same contributor-normalized rows
-// used for aggregation. A separate raw read would count linked machines twice.
+// Cron-only daily cost fit over the contributor-normalized slices already loaded
+// by hourly aggregation. Cold GETs read this cache or return [].
 const fitDailyCosts = Effect.fn("Aggregator.fitDailyCosts")(function* (
   cache: CacheStoreInterface, key: string, catalog: Effect.Success<ReturnType<typeof loadCatalog>>,
   provider: Provider, window: WindowType, now: string, grouped: ReturnType<typeof groupBySlice>,
@@ -71,7 +71,7 @@ const fitDailyCosts = Effect.fn("Aggregator.fitDailyCosts")(function* (
 });
 
 function costRange(points: readonly ModelCostDay[], plan: PlanTier, range: TimeRange, now: string) {
-  const since = shiftIsoHours(now, -24 * rangeDays(range)).slice(0, 10);
+  const since = shiftIsoHours(costCloseDay(now) + "T00:00:00Z", -24 * rangeDays(range)).slice(0, 10);
   return points.filter(p => p.plan_tier === plan && p.day >= since);
 }
 
@@ -821,23 +821,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   const since = shiftIsoHours(nowIso, -rangeDays(params.range) * 24);
   const since30d = shiftIsoHours(nowIso, -30 * 24);
   const costCacheKey = costKey(catalog.version, params.provider, params.windowType, nowIso);
-  const daily = yield* cachedCosts(cache, costCacheKey);
-  const windowSlice = { provider: params.provider, window_type: params.windowType };
-  // Only a cold fit needs other plans, and only for the last 30 days.
-  const recent = store.queryBursts({
-    ...windowSlice, plan_tier: daily === null ? undefined : params.planTier, since_bucket_utc: since30d,
-  });
-  const history = since < since30d
-    ? Effect.all([
-        store.queryBursts({
-          ...windowSlice, plan_tier: params.planTier, since_bucket_utc: since, until_bucket_utc: since30d,
-        }),
-        recent,
-      ], { concurrency: 2 }).pipe(Effect.map(([older, newer]) => [
-        ...older.filter(b => b.bucket_utc < since30d), ...newer,
-      ]))
-    : recent;
-  const [rows, rawBursts] = yield* Effect.all(
+  const [rows, rawBursts, daily] = yield* Effect.all(
     [
       store.queryHourlyAggregates({
         provider: params.provider,
@@ -846,21 +830,23 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
         sinceBucketUtc: since,
         pricingVersion: catalog.version,
       }),
-      history,
+      store.queryBursts({
+        provider: params.provider,
+        plan_tier: params.planTier,
+        window_type: params.windowType,
+        since_bucket_utc: shiftIsoHours(nowIso, -Math.max(30, rangeDays(params.range)) * 24),
+      }),
+      cachedCosts(cache, costCacheKey),
     ],
-    { concurrency: 2 },
+    { concurrency: 3 },
   );
 
-  const modelCosts = daily ?? (yield* fitDailyCosts(
-    cache, costCacheKey, catalog, params.provider, params.windowType, nowIso, groupBySlice(rawBursts),
-  ));
-  // Weights and votes are specific to the requested plan, even when fitting across plans.
-  const planBursts = rawBursts.filter(b => b.plan_tier === params.planTier);
-  const raw30d = planBursts.filter(b => b.bucket_utc >= since30d);
+  // Weights and votes come from the same 30 days the hourly job reads, at any display range.
+  const raw30d = rawBursts.filter(b => b.bucket_utc >= since30d);
   const weights = reporterWeights(raw30d, nowIso);
-  const eligible = catalog.priced(eligibleReports(planBursts, nowIso));
+  const eligible = catalog.priced(eligibleReports(rawBursts, nowIso));
   const allPriced = withinSliceBounds(eligible, params.provider);
-  const eligible30d = raw30d.length === planBursts.length ? eligible : catalog.priced(eligibleReports(raw30d, nowIso));
+  const eligible30d = raw30d.length === rawBursts.length ? eligible : catalog.priced(eligibleReports(raw30d, nowIso));
   const votes = votingReports(eligible30d, weights, params.provider);
   const bursts = allPriced.filter(b => b.bucket_utc >= since);
   // Older hours may predate this catalog and lie outside the hourly rebuild.
@@ -882,7 +868,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
     generated_at: nowIso,
     pricing_version: catalog.version,
     points,
-    model_costs: costRange(modelCosts, params.planTier, params.range, nowIso),
+    model_costs: daily ? costRange(daily, params.planTier, params.range, nowIso) : [],
     beta_current: summary.beta_q25,
     beta_baseline_7d: summary.beta_baseline_7d,
     verbosity: [...buildVerbosityTrends(bursts)],
@@ -928,10 +914,11 @@ export const buildMethodologyDocument = Effect.fn("Pricing.methodology")(functio
     pricing_table: [...catalog.frozen.values()],
     last_verified_prices: [...catalog.latest.values()],
     reference_workloads: REFERENCE_WORKLOADS,
-    model_costs: "Shadow only. Up to 29 complete UTC days of window percentage points per million tokens. " +
+    model_costs: "Shadow only. Up to 29 complete UTC days of window percentage points per million tokens, " +
+      "computed by the hourly cron job after a 1h post-midnight close grace (cold reads return cached costs or []). " +
       "Joint Q25 fit of frozen API spend shares including mixed models, with price shrinkage, shared model rates, " +
       "plan scale and shrunk installation effects. Equal contributor weight. Five contributors per cell, " +
-      "weak support gets wide bounds. Residual and rounding sensitivity bands are not confidence intervals. " +
+      "weak support gets wide bounds. Robust median-based residual and rounding sensitivity bands are not confidence intervals. " +
       "Latest day vs prior week uses only full-tenure on-time reports. A rise requires 20% and separated bands. " +
       "Partial requires a minority above 20% whose Wilson lower bound beats historical daily P90 by 5 points. " +
       "Effect IQR in percentage points. Change histogram edges in percent are -20, 0, 20, 50.",

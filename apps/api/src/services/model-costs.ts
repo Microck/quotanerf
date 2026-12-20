@@ -15,7 +15,13 @@ const tokens = ["input", "cached_input", "cache_write", "output", "reasoning"] a
 type Cell = ModelCostDay["costs"][number];
 
 const DAY = 86400_000;
+const HOUR = 3600_000;
+export const COST_CLOSE_GRACE_HOURS = 1;
 const MIN = 5;
+
+export function costCloseDay(asOf: string) {
+  return new Date(Date.parse(asOf) - COST_CLOSE_GRACE_HOURS * HOUR).toISOString().slice(0, 10);
+}
 
 function quantile(values: number[], q: number) {
   return values.sort((a, b) => a - b)[Math.floor(values.length * q)]!;
@@ -147,15 +153,18 @@ function estimates(list: Row[], byId: Map<string, Row[]>, scale: number, beta: M
       cells.set(t.key, c);
     }
   const info = information(list, byId, [...cells.keys()]);
-  let variance = 0;
+  // Robust per-contributor scale so a single extreme residual cannot blow up bands.
+  const scales: number[] = [];
   for (const rows of byId.values()) {
-    for (const r of rows) {
+    const errors = rows.map((r) => {
       const expected = predict(r, beta);
       const residual = r.y / scale - expected;
       const rounding = (0.5 * expected) / r.delta;
-      variance += Math.max(residual ** 2, rounding ** 2, (0.05 * expected) ** 2) / rows.length;
-    }
+      return Math.max(Math.abs(residual), rounding, 0.05 * expected);
+    });
+    scales.push(median(errors));
   }
+  const noise = 1.4826 * median(scales);
   const costs: Cell[] = [];
   for (const [key, c] of cells) {
     if (c.ids.size < MIN) continue;
@@ -164,7 +173,7 @@ function estimates(list: Row[], byId: Map<string, Row[]>, scale: number, beta: M
     const weak = c.ids.size < 10 || support < 2;
     const width = weak
       ? Math.max(center, scale * c.term.price) * 2
-      : scale * c.term.price * 2.5 * Math.sqrt(variance / byId.size / support);
+      : (scale * c.term.price * 2.5 * noise) / Math.sqrt(support);
     costs.push({
       model: c.term.model,
       token: c.term.token,
@@ -332,11 +341,14 @@ type Filter = (rows: readonly StoredBurst[], now: string) => StoredBurst[];
 // Input spans one provider/window. Keep the two populations independent even
 // during duplicate detection. Only the latest complete day emits shadow signals.
 export function costSeries(slices: readonly StoredBurst[][], asOf: string, rate: Rate, eligible: Filter) {
-  const end = Date.parse(asOf.slice(0, 10) + "T00:00:00Z");
-  const date = (ago: number) => new Date(end - ago * DAY).toISOString();
-  const day = (ago: number) => date(ago).slice(0, 10);
+  const grace = COST_CLOSE_GRACE_HOURS * HOUR;
+  const end = Date.parse(costCloseDay(asOf) + "T00:00:00Z");
+  const cutoffAt = (ago: number) => new Date(end - ago * DAY + grace).toISOString();
+  const day = (ago: number) => new Date(end - ago * DAY).toISOString().slice(0, 10);
   const firstDay = day(29);
   const today = day(0);
+  const closeIso = cutoffAt(0);
+  const closeMs = Date.parse(closeIso);
   const chart: Row[] = [];
   const trusted: Row[] = [];
   const backgrounds = new Map<PlanTier, number[]>();
@@ -345,16 +357,16 @@ export function costSeries(slices: readonly StoredBurst[][], asOf: string, rate:
     const rows = slice.filter(
       (b) =>
         b.status === "accepted" &&
-        Date.parse(b.received_at) <= end &&
+        Date.parse(b.received_at) <= closeMs &&
         b.bucket_utc.slice(0, 10) < today &&
         b.bucket_utc.slice(0, 10) >= firstDay,
     );
     if (!rows.length) continue;
-    const visible = eligible(rows, date(0));
+    const visible = eligible(rows, closeIso);
     const timely = rows.filter((b) => receivedOnTime(b) && Date.parse(b.received_at) >= Date.parse(b.end_ts));
-    const weights = reporterWeights(timely, date(0));
+    const weights = reporterWeights(timely, closeIso);
     const established = timely.filter((b) => weights.get(b.contributor_hash) === 1);
-    const qualified = eligible(established, date(0));
+    const qualified = eligible(established, closeIso);
     // A copy from a fresh key must not remove the entire established
     // cohort and with it the chart point that carries the shadow decision.
     const visibleIds = new Set(visible.map((r) => r.id));
@@ -367,7 +379,7 @@ export function costSeries(slices: readonly StoredBurst[][], asOf: string, rate:
     // receipts and tenure available at that cutoff.
     if (new Set(clean.filter((r) => r.day === day(1)).map((r) => r.id)).size < 10) continue;
     for (let ago = 2; ago <= 22 && shares.length < 10; ago++) {
-      const cutoff = date(ago - 1);
+      const cutoff = cutoffAt(ago - 1);
       const cutoffMs = Date.parse(cutoff);
       const known = timely.filter((b) => Date.parse(b.received_at) <= cutoffMs);
       const then = reporterWeights(known, cutoff);

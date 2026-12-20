@@ -89,4 +89,41 @@ describe("daily model costs", () => {
       expect(result.changes).toEqual(run(rows).changes);
     }
   });
+  it("keeps uncertainty bands tight and rise detection intact despite an extreme residual outlier", () => {
+    const clean = history(20);
+    const cleanLast = run(clean);
+    const poisoned = clean.map((r) =>
+      r.id === "1-0" ? { ...r, delta_pct: 5000 } : r,
+    );
+    const poisonedLast = run(poisoned);
+    const cleanCell = cleanLast.costs[0]!;
+    const poisonedCell = poisonedLast.costs[0]!;
+    expect(poisonedCell.high - poisonedCell.low).toBeCloseTo(cleanCell.high - cleanCell.low, 1);
+    expect(poisonedLast.shadow_alerts.map((a) => a.kind)).toEqual(["rise"]);
+  });
+  it("applies a consistent 1h post-midnight close grace to latest day and historical cutoffs", () => {
+    // Move all bursts close to 23:55 UTC with receipts arriving at 00:20 UTC the next day.
+    const lateReceipt = (r: StoredBurst): StoredBurst => {
+      const id = Number(r.contributor_hash.slice(8));
+      const dayStart = Date.parse(r.bucket_utc.slice(0, 10) + "T00:00:00Z");
+      return {
+        ...r,
+        bucket_utc: new Date(dayStart + 23 * 3600000).toISOString(),
+        start_ts: new Date(dayStart + 23 * 3600000 + 50 * 60000 + id * 1000).toISOString(),
+        end_ts: new Date(dayStart + 23 * 3600000 + 55 * 60000 + id * 1000).toISOString(),
+        received_at: new Date(dayStart + 24 * 3600000 + 20 * 60000 + id * 1000).toISOString(),
+      };
+    };
+    const rows = history(6).map(lateReceipt);
+    // Before 01:00 UTC, 2026-11-30 has not closed yet; latest closed day is 2026-11-29.
+    const beforeGrace = costSeries([rows], "2026-12-01T00:30:00Z", resolveTokenPrices, eligibleReports);
+    expect(beforeGrace.at(-1)?.day).toBe("2026-11-29");
+    // At 01:00 UTC, 2026-11-30 closes with its 00:20 UTC receipts AND historical cutoffs include
+    // their own 00:20 UTC receipts so background_share is populated and partial alert fires.
+    const afterGrace = costSeries([rows], "2026-12-01T01:00:00Z", resolveTokenPrices, eligibleReports);
+    const latest = afterGrace.at(-1)!;
+    expect(latest.day).toBe("2026-11-30");
+    expect(latest.changes?.background_share).not.toBeNull();
+    expect(latest.shadow_alerts.map((a) => a.kind)).toEqual(["partial"]);
+  });
 });

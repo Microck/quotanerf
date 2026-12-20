@@ -1,7 +1,8 @@
 import type { StoredBurst } from "@quotanerf/shared";
-export const end = "2026-12-01T00:00:00Z";
+export const end = "2026-12-01T01:00:00Z";
+const dayEnd = Date.parse("2026-12-01T00:00:00Z");
 export function burst(day: number, id: number, delta = 10): StoredBurst {
-  const at = (seconds: number) => new Date(Date.parse(end) - day * 86400000 + seconds * 1000).toISOString();
+  const at = (seconds: number) => new Date(dayEnd - day * 86400000 + seconds * 1000).toISOString();
   return {
     schema_version: 1,
     provider: "codex",

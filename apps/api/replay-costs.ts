@@ -9,7 +9,7 @@ import {
   StoredBurst,
 } from "@quotanerf/shared";
 import { eligibleReports, votingReports } from "./src/services/aggregator.ts";
-import { costSeries, group } from "./src/services/model-costs.ts";
+import { COST_CLOSE_GRACE_HOURS, costCloseDay, costSeries, group } from "./src/services/model-costs.ts";
 import { end, history } from "./test/cost-fixture.ts";
 
 function compare(input: readonly StoredBurst[], now: string) {
@@ -46,9 +46,8 @@ function compare(input: readonly StoredBurst[], now: string) {
         ),
         recentBursts: votes.filter((b) => Date.parse(b.bucket_utc) >= since(6)),
       });
-      const latest = series.find(
-        (p) => p.plan_tier === planTier && p.day === new Date(since(24)).toISOString().slice(0, 10),
-      );
+      const latestDay = new Date(Date.parse(costCloseDay(now) + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
+      const latest = series.find((p) => p.plan_tier === planTier && p.day === latestDay);
       console.log(
         JSON.stringify({
           now,
@@ -76,5 +75,7 @@ if (!file) {
   );
   if (rows._tag === "None") throw new Error("Expected an array of sanitized StoredBurst records");
   const dates = [...new Set(rows.value.map((b) => b.bucket_utc.slice(0, 10)))].sort();
-  for (const day of dates) compare(rows.value, new Date(Date.parse(day) + 86400000).toISOString());
+  for (const day of dates) {
+    compare(rows.value, new Date(Date.parse(day) + (24 + COST_CLOSE_GRACE_HOURS) * 3600000).toISOString());
+  }
 }

@@ -588,11 +588,30 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(ts90AtSameTime.beta_baseline_7d).toEqual(tsJson.beta_baseline_7d);
       expect(ts90AtSameTime.beta_current).toEqual(tsJson.beta_current);
 
-      // Empty both caches: fitting all plans must not change this plan's points or votes.
+      // Cold GET with empty caches must not run cross-plan cost fitting: returns [] for model_costs
+      // while keeping this plan's points and betas identical.
       const cold = await Effect.runPromise(getTimeseries({
         provider: "claude", planTier: "claude_max_200", windowType: "5h", range: "90d", nowIso,
       }).pipe(Effect.provide(Layer.mergeAll(sqlite.layer, memoryCacheLayer()))));
-      expect(cold).toEqual(ts90AtSameTime);
+      expect(cold.model_costs).toEqual([]);
+      expect(cold.points).toEqual(ts90AtSameTime.points);
+      expect(cold.beta_baseline_7d).toEqual(ts90AtSameTime.beta_baseline_7d);
+      expect(cold.beta_current).toEqual(ts90AtSameTime.beta_current);
+
+      // Cron-populated daily cache uses the 1h post-midnight close grace so 00:00 UTC still
+      // serves the previous close day and 01:00 UTC switches to the newly closed day.
+      const graceCache = memoryCacheLayer();
+      const graceLayer = Layer.mergeAll(sqlite.layer, graceCache, memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+      await Effect.runPromise(runHourlyAggregation("2026-12-16T00:00:00Z").pipe(Effect.provide(graceLayer)));
+      const beforeGraceTs = await Effect.runPromise(getTimeseries({
+        provider: "claude", planTier: "claude_max_200", windowType: "5h", range: "30d", nowIso: "2026-12-16T00:30:00Z",
+      }).pipe(Effect.provide(graceLayer)));
+      expect(beforeGraceTs.model_costs?.at(-1)?.day).toBe("2026-12-14");
+      await Effect.runPromise(runHourlyAggregation("2026-12-16T01:00:00Z").pipe(Effect.provide(graceLayer)));
+      const afterGraceTs = await Effect.runPromise(getTimeseries({
+        provider: "claude", planTier: "claude_max_200", windowType: "5h", range: "30d", nowIso: "2026-12-16T01:00:00Z",
+      }).pipe(Effect.provide(graceLayer)));
+      expect(afterGraceTs.model_costs?.at(-1)?.day).toBe("2026-12-15");
 
       const ts90Res = await call(
         new Request(
