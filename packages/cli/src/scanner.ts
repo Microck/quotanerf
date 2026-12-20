@@ -30,6 +30,7 @@ import {
 } from "@quotanerf/shared";
 import { buildReports } from "./report-builder.ts";
 import {
+  boundPendingQueues,
   createEmptyState,
   getConfiguredPlanTier,
   loadState,
@@ -39,6 +40,7 @@ import {
   type ClaudeMessageWatermark,
   type CliConfig,
   type CliState,
+  type EmittedMinuteBin,
   type FileCursor,
   type PendingReportEntry,
   type StoredQuotaAnchor,
@@ -406,6 +408,9 @@ function collectProvider(
   // All provider parsers advance byte cursors and message watermarks, so newly read
   // turns are disjoint from prior pending_turns and must keep full event multiplicity.
   const mergedTurns = [...state.pending_turns.filter((t) => t.provider === scan.provider), ...scan.turns];
+  const priorBins = (state.emitted_bins ?? [])
+    .filter((entry) => entry.provider === scan.provider)
+    .map((entry) => entry.bin);
   return buildReports({
     provider: scan.provider,
     planTier: getConfiguredPlanTier(config, scan.provider),
@@ -414,17 +419,21 @@ function collectProvider(
     quotas: mergedQuotas,
     nowMs,
     streaming,
+    priorBins,
   });
 }
 
-export async function scanLocalProviders(options: ScanLocalOptions): Promise<FullLocalScanResult> {
-  const [config, loaded] = await Promise.all([readConfig(options.paths), loadState(options.paths)]);
-  const fullHistory = options.dryRun === true && options.fullHistory === true;
-  // Stats rescan all local logs. Upload previews use the actual cursors and queue.
-  const state = fullHistory
-    ? { ...loaded.state, ...createEmptyState(), pending_reports: [], v2_streams: [], omp_seen: [], omp_floor_ms: 0 }
-    : loaded.state;
+function afterCutoff(scan: ProviderScanResult, state: CliState) {
+  const cutoff = Math.max(state.share_since_ms ?? 0, scan.provider === "antigravity" ? 0 : (state.local_since_ms ?? 0));
+  if (!cutoff) return scan;
+  return {
+    ...scan,
+    turns: scan.turns.filter(t => t.timestamp_ms > cutoff),
+    quotas: scan.quotas.filter(q => q.timestamp_ms > cutoff),
+  };
+}
 
+function scanCursors(state: CliState) {
   const cursors = new Map<string, FileCursor>();
   for (const c of state.cursors) cursors.set(c.path, c);
 
@@ -432,10 +441,29 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
   for (const w of state.claude_watermarks) watermarks.set(w.message_id, w);
   const ompSeen = new OmpSeenStore(state.omp_seen ?? [], state.omp_floor_ms ?? 0);
 
-  const targetProviders = options.providers ?? PROVIDERS;
+  return { cursors, watermarks, ompSeen };
+}
+
+function activeStreams(state: CliState, targets: Set<Provider>, local: readonly Provider[]) {
+  return new Set((state.v2_streams ?? []).filter(p => !targets.has(p) || local.includes(p)));
+}
+
+export async function scanLocalProviders(options: ScanLocalOptions): Promise<FullLocalScanResult> {
+  const [config, loaded] = await Promise.all([readConfig(options.paths), loadState(options.paths)]);
+  const fullHistory = options.dryRun === true && options.fullHistory === true;
+  // Stats rescan all local logs without share/proxy cutoffs. Upload previews use the actual cursors and queue.
+  const state: CliState = fullHistory
+    ? { ...createEmptyState(), last_quota_ms: {}, pending_reports: [], v2_streams: [], emitted_bins: [], omp_seen: [], omp_floor_ms: 0 }
+    : loaded.state;
+
+  const { cursors, watermarks, ompSeen } = scanCursors(state);
+  const { providers: targetProviders = PROVIDERS } = options;
   const targetSet = new Set<Provider>(targetProviders);
 
-  const local = targetProviders.filter(p => !config.proxy || p === "antigravity");
+  if (!fullHistory && config.share_paused) {
+    return { config, state, scans: [], reports: [] };
+  }
+  const local = fullHistory ? targetProviders : targetProviders.filter(p => !config.proxy || p === "antigravity");
   const rawScans = await Promise.all(
     local.map((provider) =>
       scanSingleProvider({
@@ -451,27 +479,19 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
     ),
   );
 
-  // Also cover rotated logs and files first discovered after proxy disable.
-  const cutoff = state.local_since_ms;
-  const scans = rawScans.map(scan => !cutoff || scan.provider === "antigravity" ? scan : {
-    ...scan,
-    turns: scan.turns.filter(t => t.timestamp_ms > cutoff),
-    quotas: scan.quotas.filter(q => q.timestamp_ms > cutoff),
-  });
+  // Also cover rotated logs and files first discovered after proxy disable or share resume.
+  const scans = rawScans.map(scan => afterCutoff(scan, state));
 
   // Keep untouched providers' carryover anchors & turns intact when scanning a subset.
-  const nextAnchors: Array<StoredQuotaAnchor> = state.pending_anchors.filter(
-    (a) => !targetSet.has(a.provider),
-  );
-  const nextPendingTurns: Array<StoredTurnEvent> = state.pending_turns.filter(
-    (t) => !targetSet.has(t.provider),
-  );
+  const nextAnchors: Array<StoredQuotaAnchor> = state.pending_anchors.filter((a) => !targetSet.has(a.provider));
+  const nextPendingTurns: Array<StoredTurnEvent> = state.pending_turns.filter((t) => !targetSet.has(t.provider));
+  const nextEmittedBins: Array<EmittedMinuteBin> = (state.emitted_bins ?? []).filter((b) => !targetSet.has(b.provider));
 
-  const nowMs = options.nowMs ?? Date.now();
+  const { nowMs = Date.now() } = options;
   const pendingReports: Array<PendingReportEntry> = [...(state.pending_reports ?? [])];
   // A provider absent here has no continuous server-side chain: a new install, the
-  // switch from v1 bursts, an older collector in between, or a proxy switch.
-  const streams = new Set<Provider>((state.v2_streams ?? []).filter(p => !targetSet.has(p) || local.includes(p)));
+  // switch from v1 bursts, an older collector in between, a share pause, or a proxy switch.
+  const streams = activeStreams(state, targetSet, local);
 
   const newlyBuilt: Array<UploadEntry> = [];
   const lastQuota = { ...state.last_quota_ms };
@@ -485,7 +505,10 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
     }
     for (const anchor of built.heldQuotas) nextAnchors.push(toStoredAnchor(anchor));
     for (const turn of built.heldTurns) nextPendingTurns.push(turn);
+    for (const bin of built.emittedBins) nextEmittedBins.push({ provider: scan.provider, bin });
   }
+
+  const bounded = boundPendingQueues(state.pending_uploads, pendingReports, [...streams].sort());
 
   const nextState: CliState = {
     ...state,
@@ -497,8 +520,10 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
     omp_floor_ms: ompSeen.floorMs,
     pending_anchors: nextAnchors,
     pending_turns: nextPendingTurns,
-    pending_reports: pendingReports,
-    v2_streams: [...streams].sort(),
+    pending_uploads: [...bounded.pendingUploads],
+    pending_reports: [...bounded.pendingReports],
+    v2_streams: [...bounded.v2Streams],
+    emitted_bins: nextEmittedBins,
     last_sync_at: formatUtcIso(),
   };
 

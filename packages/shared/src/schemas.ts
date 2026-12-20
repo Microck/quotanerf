@@ -170,7 +170,8 @@ export const TokenMinuteBin = Schema.Struct({
   minute_utc: MinuteUtc,
   model: ModelId,
   reasoning_effort: ReasoningEffort,
-  cli_version: CliVersion,
+  // Bound the last variable-length field so a full 500-bin report fits the byte budget.
+  cli_version: CliVersion.check(Schema.isMaxLength(128)),
   input_tokens: NonNegTokenCount,
   cached_tokens: NonNegTokenCount,
   cache_write_tokens: NonNegTokenCount,
