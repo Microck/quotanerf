@@ -1,10 +1,10 @@
-import { vi } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import { signReport } from "../../../packages/cli/src/client.ts";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { vi } from "vitest";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import { Effect, Layer, Option, Schema } from "effect";
 import {
@@ -117,12 +117,14 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     const report = (id: string, day: number, input: number) => ({
       ...makeBurstPayload(), id: id+day, contributor_hash:id, status:"accepted" as const,
       delta_input_tokens:input, delta_cache_write_tokens:0,
+      bucket_utc: new Date(Date.UTC(2026, 11, day)).toISOString(),
       received_at: new Date(Date.UTC(2026, 11, day)).toISOString(),
     });
     const rows = [
       report("a",10,50_000),report("b",10,50_000),report("c",10,70_000),
       report("a",12,51_000),report("b",12,51_000),report("c",12,72_000),report("new",12,60_000),
     ];
+    rows.push(report("future", 14, 80_000));
     expect(eligibleReports(rows,"2026-12-13T00:00:00Z").map(row => row.id)).toEqual(["c10","c12","new12"]);
   });
 
@@ -224,6 +226,11 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
         }),
       );
       expect(taintedRes.status).toBe(400);
+
+      const future = await call(signed({
+        body: JSON.stringify({ bursts: [makeBurstPayload({ end_ts: "2026-12-16T14:25:00Z" })] }),
+      }));
+      expect((await decodeResponse(future, IngestResponse)).outcomes[0]?.reason).toContain("future");
 
       // 5. Submit valid burst + duplicate same-hour Sybil vote + cross-machine overlap + zero-token diagnostic
       const ingestRes = await call(

@@ -1,6 +1,7 @@
 import { Effect } from "effect";
 import {
   buildBurstsFromStream,
+  MAX_CLOCK_SKEW_MS,
   classifyIncomingBurst,
   decodeStrictBatchJson,
   earliestBinMinuteMs,
@@ -18,11 +19,11 @@ import {
   type ExistingBurstInterval,
   type IngestBurstOutcome,
   type StoredBurst,
+  type TelemetryPayload,
   type TelemetryPayloadV2,
 } from "@quotanerf/shared";
 import { AuthError, BurstStore, type ReportStream } from "./storage.ts";
 
-const SIGNATURE_MAX_SKEW_MS = 10 * 60 * 1000;
 const SYBIL_CAP_REASON =
   "Sybil cap: at most 1 accepted vote per contributor per (provider, plan_tier, window_type, hour)";
 
@@ -30,6 +31,14 @@ interface BurstOrigin {
   readonly id: string;
   readonly schemaVersion: 1 | 2;
   readonly models?: ReadonlyArray<BurstModelUsage> | undefined;
+}
+
+function burstProblem(payload: TelemetryPayload, receivedAt: string) {
+  if (Date.parse(payload.end_ts) > Date.parse(receivedAt) + MAX_CLOCK_SKEW_MS) return "burst ends in the future";
+  if (!isPlanTierForProvider(payload.provider, payload.plan_tier)) {
+    return `plan_tier ${payload.plan_tier} does not belong to ${payload.provider}`;
+  }
+  return undefined;
 }
 
 function toStoredBurst(
@@ -81,7 +90,7 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
 ) {
   const match = /^Ed25519 ([a-f0-9]{64})\.([0-9]{13})\.([a-f0-9]{128})$/.exec(authorization ?? "");
   const invalid = new AuthError({ code: "unauthorized", message: "Invalid or expired report signature. Check your system clock." });
-  if (!match || Math.abs(Date.now() - Number(match[2])) > SIGNATURE_MAX_SKEW_MS) return yield* Effect.fail(invalid);
+  if (!match || Math.abs(Date.now() - Number(match[2])) > MAX_CLOCK_SKEW_MS) return yield* Effect.fail(invalid);
   const [, publicKey, timestamp, signature] = match;
   const bytes = (hex: string) => Uint8Array.from(hex.match(/../g)!, pair => parseInt(pair, 16));
   const verified = yield* Effect.tryPromise({
@@ -225,13 +234,10 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
       continue;
     }
 
-    if (!isPlanTierForProvider(payload.provider, payload.plan_tier)) {
+    const reason = burstProblem(payload, receivedAt);
+    if (reason) {
       excluded += 1;
-      outcomes.push({
-        index: i,
-        status: "monotonicity_rejected",
-        reason: `plan_tier ${payload.plan_tier} does not belong to ${payload.provider}`,
-      });
+      outcomes.push({ index: i, status: "monotonicity_rejected", reason });
       continue;
     }
 
