@@ -50,19 +50,21 @@ import { costSeries } from "./model-costs.ts";
 
 const CostCodec = Schema.fromJsonString(Schema.Array(ModelCostDay));
 
-const dailyCosts = Effect.fn("Aggregator.dailyCosts")(function* (
-  cache: CacheStoreInterface, catalog: Effect.Success<ReturnType<typeof loadCatalog>>,
-  provider: Provider, window: WindowType, now: string,
-  grouped?: ReturnType<typeof groupBySlice>,
+function costKey(version: string, provider: Provider, window: WindowType, now: string) {
+  return `cost:v1:${version}:${provider}:${window}:${now.slice(0, 10)}`;
+}
+
+function cachedCosts(cache: CacheStoreInterface, key: string) {
+  return readCachedJson(cache, key, CostCodec).pipe(Effect.orElseSucceed(() => null));
+}
+
+// Both request and cron paths must pass the same contributor-normalized rows
+// used for aggregation. A separate raw read would count linked machines twice.
+const fitDailyCosts = Effect.fn("Aggregator.fitDailyCosts")(function* (
+  cache: CacheStoreInterface, key: string, catalog: Effect.Success<ReturnType<typeof loadCatalog>>,
+  provider: Provider, window: WindowType, now: string, grouped: ReturnType<typeof groupBySlice>,
 ) {
-  const key = `cost:v1:${catalog.version}:${provider}:${window}:${now.slice(0, 10)}`;
-  const cached = yield* readCachedJson(cache, key, CostCodec).pipe(Effect.orElseSucceed(() => null));
-  if (cached) return cached;
-  const store = yield* BurstStore;
-  const slices = grouped ?? groupBySlice(yield* store.queryBursts({
-    provider, window_type: window, since_bucket_utc: shiftIsoHours(now, -30 * 24),
-  }));
-  const rows = [...slices.values()].filter(s => s[0]?.provider === provider && s[0].window_type === window);
+  const rows = [...grouped.values()].filter(s => s[0]?.provider === provider && s[0].window_type === window);
   const result = costSeries(rows, now, catalog.rate, eligibleReports);
   yield* cache.put(key, JSON.stringify(result), 90000).pipe(Effect.ignore);
   return result;
@@ -615,7 +617,11 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
 
       const group = tierMeta.provider + "|" + windowType;
       if (!costs.has(group)) {
-        costs.set(group, yield* dailyCosts(cache, catalog, tierMeta.provider, windowType, ts, burstsBySlice));
+        const costCacheKey = costKey(catalog.version, tierMeta.provider, windowType, ts);
+        const daily = yield* cachedCosts(cache, costCacheKey);
+        costs.set(group, daily ?? (yield* fitDailyCosts(
+          cache, costCacheKey, catalog, tierMeta.provider, windowType, ts, burstsBySlice,
+        )));
       }
       for (const range of ["7d", "30d"] as const) {
         const cutoff = shiftIsoHours(ts, -rangeDays(range) * 24);
@@ -813,6 +819,24 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   const store = yield* BurstStore;
   const nowIso = params.nowIso ?? formatUtcIso();
   const since = shiftIsoHours(nowIso, -rangeDays(params.range) * 24);
+  const since30d = shiftIsoHours(nowIso, -30 * 24);
+  const costCacheKey = costKey(catalog.version, params.provider, params.windowType, nowIso);
+  const daily = yield* cachedCosts(cache, costCacheKey);
+  const windowSlice = { provider: params.provider, window_type: params.windowType };
+  // Only a cold fit needs other plans, and only for the last 30 days.
+  const recent = store.queryBursts({
+    ...windowSlice, plan_tier: daily === null ? undefined : params.planTier, since_bucket_utc: since30d,
+  });
+  const history = since < since30d
+    ? Effect.all([
+        store.queryBursts({
+          ...windowSlice, plan_tier: params.planTier, since_bucket_utc: since, until_bucket_utc: since30d,
+        }),
+        recent,
+      ], { concurrency: 2 }).pipe(Effect.map(([older, newer]) => [
+        ...older.filter(b => b.bucket_utc < since30d), ...newer,
+      ]))
+    : recent;
   const [rows, rawBursts] = yield* Effect.all(
     [
       store.queryHourlyAggregates({
@@ -822,23 +846,21 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
         sinceBucketUtc: since,
         pricingVersion: catalog.version,
       }),
-      store.queryBursts({
-        provider: params.provider,
-        plan_tier: params.planTier,
-        window_type: params.windowType,
-        since_bucket_utc: shiftIsoHours(nowIso, -Math.max(30,rangeDays(params.range))*24),
-      }),
+      history,
     ],
     { concurrency: 2 },
   );
 
-  // Weights and votes come from the same 30 days the hourly job reads, at any display range.
-  const since30d = shiftIsoHours(nowIso, -30 * 24);
-  const raw30d = rawBursts.filter(b => b.bucket_utc >= since30d);
+  const modelCosts = daily ?? (yield* fitDailyCosts(
+    cache, costCacheKey, catalog, params.provider, params.windowType, nowIso, groupBySlice(rawBursts),
+  ));
+  // Weights and votes are specific to the requested plan, even when fitting across plans.
+  const planBursts = rawBursts.filter(b => b.plan_tier === params.planTier);
+  const raw30d = planBursts.filter(b => b.bucket_utc >= since30d);
   const weights = reporterWeights(raw30d, nowIso);
-  const eligible = catalog.priced(eligibleReports(rawBursts, nowIso));
+  const eligible = catalog.priced(eligibleReports(planBursts, nowIso));
   const allPriced = withinSliceBounds(eligible, params.provider);
-  const eligible30d = raw30d.length === rawBursts.length ? eligible : catalog.priced(eligibleReports(raw30d, nowIso));
+  const eligible30d = raw30d.length === planBursts.length ? eligible : catalog.priced(eligibleReports(raw30d, nowIso));
   const votes = votingReports(eligible30d, weights, params.provider);
   const bursts = allPriced.filter(b => b.bucket_utc >= since);
   // Older hours may predate this catalog and lie outside the hourly rebuild.
@@ -860,10 +882,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
     generated_at: nowIso,
     pricing_version: catalog.version,
     points,
-    model_costs: costRange(
-      yield* dailyCosts(cache, catalog, params.provider, params.windowType, nowIso),
-      params.planTier, params.range, nowIso,
-    ),
+    model_costs: costRange(modelCosts, params.planTier, params.range, nowIso),
     beta_current: summary.beta_q25,
     beta_baseline_7d: summary.beta_baseline_7d,
     verbosity: [...buildVerbosityTrends(bursts)],

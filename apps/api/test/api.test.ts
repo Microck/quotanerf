@@ -588,6 +588,12 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(ts90AtSameTime.beta_baseline_7d).toEqual(tsJson.beta_baseline_7d);
       expect(ts90AtSameTime.beta_current).toEqual(tsJson.beta_current);
 
+      // Empty both caches: fitting all plans must not change this plan's points or votes.
+      const cold = await Effect.runPromise(getTimeseries({
+        provider: "claude", planTier: "claude_max_200", windowType: "5h", range: "90d", nowIso,
+      }).pipe(Effect.provide(Layer.mergeAll(sqlite.layer, memoryCacheLayer()))));
+      expect(cold).toEqual(ts90AtSameTime);
+
       const ts90Res = await call(
         new Request(
           "http://local/api/v1/dashboard/timeseries?provider=claude&plan_tier=claude_max_200&window_type=5h&range=90d",
