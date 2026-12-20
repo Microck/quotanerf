@@ -242,6 +242,7 @@ export interface StatusLineInstallResult {
 
 /** Status line commands written by QuotaNerf 0.1.23 and earlier, resolved from npm on every refresh. */
 const LEGACY_HOOK_MARKER = /\bquotanerf(?:@\S+)?\s+hook\s+claude-statusline\b/;
+const LOCAL_HOOK_MARKER = /\bquotanerf-sync(?:\.exe)?(?:['"]|\s|$).*--claude-status(?:\s|$)/;
 const QUOTED = String.raw`'(?:[^']|'\\'')*'`;
 const LOCAL_HOOK = new RegExp(`^(${QUOTED}) --claude-status((?: ${QUOTED})*)(?: --chain (${QUOTED}))?$`);
 const LEGACY_HOOK = new RegExp(`^npx --yes quotanerf hook claude-statusline(?: --chain (${QUOTED}))?$`);
@@ -287,8 +288,8 @@ export function parseClaudeStatusLineHook(command: string): ClaudeStatusLineHook
   return hook;
 }
 
-function isQuotaNerfStatusLine(command: string): boolean {
-  return parseClaudeStatusLineHook(command) !== undefined || LEGACY_HOOK_MARKER.test(command);
+function isCustomQuotaNerfStatusLine(command: string): boolean {
+  return LEGACY_HOOK_MARKER.test(command) || LOCAL_HOOK_MARKER.test(command);
 }
 
 async function readClaudeSettings(settingsFilePath: string) {
@@ -306,6 +307,11 @@ async function readClaudeSettings(settingsFilePath: string) {
   return { raw: rawMap.value, settings: parsedSettings.value };
 }
 
+export async function canInstallClaudeHook(settingsFilePath: string): Promise<boolean> {
+  const command = (await readClaudeSettings(settingsFilePath)).settings.statusLine?.command;
+  return command === undefined || parseClaudeStatusLineHook(command) !== undefined || !isCustomQuotaNerfStatusLine(command);
+}
+
 /** The QuotaNerf status line currently configured for Claude Code, if any. */
 export async function readClaudeStatusLineHook(
   settingsFilePath: string,
@@ -313,7 +319,7 @@ export async function readClaudeStatusLineHook(
   const command = await readClaudeSettings(settingsFilePath)
     .then(({ settings }) => settings.statusLine?.command, () => undefined);
   if (command === undefined) return undefined;
-  return parseClaudeStatusLineHook(command) ?? (LEGACY_HOOK_MARKER.test(command) ? { kind: "custom" } : undefined);
+  return parseClaudeStatusLineHook(command) ?? (isCustomQuotaNerfStatusLine(command) ? { kind: "custom" } : undefined);
 }
 
 /**
@@ -330,7 +336,7 @@ export async function installClaudeStatusLineHook(
   const existingCmd = settings.statusLine?.command;
   const existingHook = existingCmd === undefined ? undefined : parseClaudeStatusLineHook(existingCmd);
   // A hand-edited QuotaNerf command: neither chain it nor guess the user's original.
-  if (existingHook === undefined && existingCmd !== undefined && LEGACY_HOOK_MARKER.test(existingCmd)) return { installed: false };
+  if (existingHook === undefined && existingCmd !== undefined && isCustomQuotaNerfStatusLine(existingCmd)) return { installed: false };
   const original = existingHook === undefined ? existingCmd : existingHook.chain;
   const command = claudeStatusLineCommand(runnerArgv, original);
   if (existingCmd === command) return { installed: true, previousCommand: undefined };
@@ -366,7 +372,7 @@ export async function removeClaudeStatusLineHook(
   const parsedSettings = Schema.decodeUnknownOption(ClaudeSettings)(rawMap.value);
   if (Option.isNone(parsedSettings)) return false;
   const currentCmd = parsedSettings.value.statusLine?.command;
-  if (currentCmd === undefined || !isQuotaNerfStatusLine(currentCmd)) {
+  if (currentCmd === undefined || parseClaudeStatusLineHook(currentCmd) === undefined) {
     return false;
   }
 

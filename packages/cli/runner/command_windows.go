@@ -83,7 +83,13 @@ func runnerDirectories() (string, string, error) {
 
 // shellCommand matches Node's spawn(command, { shell: true, windowsHide: true }).
 func shellCommand(command string) *exec.Cmd {
-	shell := os.Getenv("ComSpec")
+	// Use Claude Code's explicitly configured Git Bash for POSIX hooks.
+	if bash := os.Getenv("CLAUDE_CODE_GIT_BASH_PATH"); filepath.IsAbs(bash) {
+		cmd := exec.Command(bash, "-c", command)
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+		return cmd
+	}
+	shell := strings.Trim(os.Getenv("ComSpec"), `"`)
 	if shell == "" {
 		shell = "cmd.exe"
 	}

@@ -25,3 +25,19 @@ func TestBackgroundCommandHasNoConsole(t *testing.T) {
 		t.Fatalf("%v: %s", err, out)
 	}
 }
+
+func TestWindowsHookShell(t *testing.T) {
+	const bash = `C:\Program Files\Git\bin\bash.exe`
+	t.Setenv("CLAUDE_CODE_GIT_BASH_PATH", bash)
+	const chain = `jq '.model' | cat`
+	cmd := shellCommand(chain)
+	if cmd.Path != bash || len(cmd.Args) != 3 || cmd.Args[1] != "-c" || cmd.Args[2] != chain {
+		t.Fatal(cmd.Args)
+	}
+	t.Setenv("CLAUDE_CODE_GIT_BASH_PATH", "")
+	t.Setenv("ComSpec", `"C:\Windows\System32\cmd.exe"`)
+	cmd = shellCommand(`"C:\Program Files\tool.exe" --flag "a b"`)
+	if cmd.SysProcAttr.CmdLine != `"C:\Windows\System32\cmd.exe" /d /s /c ""C:\Program Files\tool.exe" --flag "a b""` {
+		t.Fatal(cmd.SysProcAttr.CmdLine)
+	}
+}

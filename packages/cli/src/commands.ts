@@ -38,6 +38,7 @@ import {
   readClaudeStatusLineHook,
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
+  canInstallClaudeHook,
 } from "./parsers/claude.ts";
 import { proxyUrl, checkProxyKeyFile } from "./proxy.ts";
 import { resolveCliPaths, type CliPaths } from "./paths.ts";
@@ -233,6 +234,15 @@ async function installClaudeHook(paths: CliPaths, existing: CliConfig, runner: R
 }
 
 async function configureClaude(paths: CliPaths, existing: CliConfig, io: CliIo) {
+  try {
+    if (!(await canInstallClaudeHook(paths.claudeSettingsFile))) {
+      io.stderr("Kept your customized QuotaNerf Claude status line. Remove it and rerun setup to use the installed runner.");
+      return existing;
+    }
+  } catch {
+    io.stderr("Claude Code tracking was skipped. Check that Claude’s settings.json is valid and writable, then rerun setup.");
+    return existing;
+  }
   const runner = await claudeHookRunner(paths);
   if (!runner) {
     io.stderr(`Claude Code tracking was skipped. QuotaNerf has no native runner for ${process.platform}/${process.arch}.`);
@@ -756,7 +766,9 @@ async function describeInstallation(paths: CliPaths, config: CliConfig) {
   ]);
   const updates = config.auto_updates !== false;
   // Mirrors runner/update.go: with updates on, a newer activated signed release runs instead.
+  // Older unversioned launchers (0.1.23 and earlier) lack the updates-off freeze and may still launch an active release.
   const runsRelease = updates && release !== undefined && (launcher.version === undefined || newerVersion(release, launcher.version));
+  const unversionedWithRelease = !updates && release !== undefined && launcher.version === undefined;
   const runner = (target: string | undefined): HookTarget => target === launcher.path ? "installed_runner" : "custom";
   const claudeHook: HookTarget = claude === undefined ? null
     : claude.kind === "local" ? runner(claude.runner)
@@ -769,6 +781,7 @@ async function describeInstallation(paths: CliPaths, config: CliConfig) {
     downloaded_release: release ?? null,
     scheduled_collector: !launcher.installed ? null
       : runsRelease ? { source: "signed_release", version: release }
+      : unversionedWithRelease ? { source: "unknown", version: null }
       : { source: "launcher", version: launcher.version ?? null },
     hooks: { claude: claudeHook, antigravity: agy === undefined ? null : runner(agy) },
   };
@@ -787,6 +800,8 @@ function printInstallation(paths: CliPaths, io: CliIo, info: Installation) {
     : `${info.launcher.version ?? "unknown version (installed by QuotaNerf 0.1.23 or earlier)"} at ${launcherPath(paths)}`;
   const collector = info.scheduled_collector === null ? "none"
     : info.scheduled_collector.source === "signed_release" ? `signed release ${info.scheduled_collector.version}`
+    : info.scheduled_collector.source === "unknown"
+      ? `unknown (older runner may still run downloaded release ${info.downloaded_release} while updates are off)`
     : "installed runner" + (info.downloaded_release && !info.auto_updates
       ? ` (downloaded release ${info.downloaded_release} stays unused while updates are off)` : "");
   const hook = (target: HookTarget) => target === null ? "not installed" : hookLabels[target];

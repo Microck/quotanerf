@@ -778,6 +778,18 @@ describe("Update freeze", () => {
     expect(parseClaudeStatusLineHook("npx --yes quotanerf hook claude-statusline")).toEqual({ kind: "npx" });
     expect(parseClaudeStatusLineHook("npx -y quotanerf@0.1.20 hook claude-statusline")).toBeUndefined();
     expect(parseClaudeStatusLineHook("my-status --claude-status")).toBeUndefined();
+
+    const winArgv = [
+      "C:\\Users\\O'Brien\\App Data\\quotanerf-sync.exe",
+      "C:\\Users\\O'Brien\\AppData\\Roaming\\quotanerf",
+      "C:\\Users\\O'Brien\\AppData\\Local\\quotanerf\\",
+    ];
+    const winChain = String.raw`"C:\Program Files\status.exe" --label "a \"b\""`;
+    const winCmd = claudeStatusLineCommand(winArgv, winChain);
+    expect(parseClaudeStatusLineHook(winCmd)).toEqual({ kind: "local", runner: winArgv[0], chain: winChain });
+    expect(parseClaudeStatusLineHook(claudeStatusLineCommand(winArgv))).toEqual({
+      kind: "local", runner: winArgv[0],
+    });
   });
 
   it("migrates an npx status line to the installed runner and restores the original on uninstall", async () => {
@@ -806,16 +818,42 @@ describe("Update freeze", () => {
     });
   });
 
-  it("keeps a customized QuotaNerf status line", async () => {
+  it("keeps a customized QuotaNerf status line without double wrapping", async () => {
+    for (const customCmd of [
+      "npx -y quotanerf@0.1.20 hook claude-statusline",
+      "FOO=1 '/opt/quotanerf-sync' --claude-status '/conf' '/data' --chain 'my-status'",
+      String.raw`C:\custom\quotanerf-sync.exe --claude-status C:\conf C:\data`,
+    ]) {
+      const paths = testPaths(await makeTempWorkspace());
+      await mkdir(paths.claudeProjectsDir, { recursive: true });
+      const custom = JSON.stringify({ statusLine: { type: "command", command: customCmd } });
+      await writeFile(paths.claudeSettingsFile, custom);
+      await installFakeRunner(paths);
+      const { io, err } = createBufferedIo();
+      await runCli(["share", "enable", "--skip-scheduler"], { paths, io });
+      expect(err.join("\n")).toContain("Kept your customized QuotaNerf Claude status line");
+      expect(await removeClaudeStatusLineHook(paths.claudeSettingsFile)).toBe(false);
+      expect(await readFile(paths.claudeSettingsFile, "utf8")).toBe(custom);
+
+      const status = createBufferedIo();
+      await runCli(["share", "status"], { paths, io: status.io });
+      expect(JSON.parse(status.out.join("")).installation.hooks.claude).toBe("custom");
+    }
+  });
+
+  it("validates Claude settings before replacing an unversioned launcher", async () => {
     const paths = testPaths(await makeTempWorkspace());
     await mkdir(paths.claudeProjectsDir, { recursive: true });
-    const custom = JSON.stringify({ statusLine: { type: "command", command: "npx -y quotanerf@0.1.20 hook claude-statusline" } });
-    await writeFile(paths.claudeSettingsFile, custom);
-    await installFakeRunner(paths);
+    await writeFile(paths.claudeSettingsFile, "{not valid json");
+    await mkdir(paths.dataDir, { recursive: true });
+    const launcher = resolveSchedulerInvocation(paths).argv[0]!;
+    await writeFile(launcher, "old runner");
+
     const { io, err } = createBufferedIo();
-    await runCli(["share", "enable", "--skip-scheduler"], { paths, io });
-    expect(err.join("\n")).toContain("Kept your customized QuotaNerf Claude status line");
-    expect(await readFile(paths.claudeSettingsFile, "utf8")).toBe(custom);
+    await runCli(["init", "--no-input", "--claude-hook"], { paths, io });
+    expect(err.join("\n")).toContain("Check that Claude’s settings.json is valid and writable");
+    expect(await readFile(launcher, "utf8")).toBe("old runner");
+    expect((await readInstalledLauncher(paths)).version).toBeUndefined();
   });
 
   it("updates off freezes the status line and reports which versions run", async () => {
@@ -871,6 +909,9 @@ describe("Update freeze", () => {
     await mkdir(paths.dataDir, { recursive: true });
     const launcher = resolveSchedulerInvocation(paths).argv[0]!;
     await writeFile(launcher, "old runner");
+    await writeFile(path.join(paths.dataDir, "updates.json"), JSON.stringify({
+      Checked: "2026-12-01T00:00:00Z", Active: { Version: "99.0.0", SHA256: "ab".repeat(32), Signature: "" }, Previous: {}, Highest: "99.0.0",
+    }));
 
     const { io, err, out } = createBufferedIo();
     await runCli(["updates", "off"], { paths, io });
@@ -878,9 +919,20 @@ describe("Update freeze", () => {
     expect(err.join("\n")).toContain("predates this setting");
     expect(err.join("\n")).toContain(`npx -y quotanerf@${CLI_VERSION} share enable --updates off`);
     expect(out.join("\n")).toContain("unknown version");
+    expect(out.join("\n")).toContain("older runner may still run downloaded release 99.0.0 while updates are off");
+    expect(out.join("\n")).not.toContain("stays unused while updates are off");
     expect(await readFile(launcher, "utf8")).toBe("old runner");
     expect(await readFile(paths.claudeSettingsFile, "utf8")).toBe(legacy);
     expect((await readInstalledLauncher(paths)).version).toBeUndefined();
+
+    const status = createBufferedIo();
+    await runCli(["share", "status"], { paths, io: status.io });
+    expect(JSON.parse(status.out.join("")).installation).toMatchObject({
+      auto_updates: false,
+      launcher: { installed: true, version: null },
+      downloaded_release: "99.0.0",
+      scheduled_collector: { source: "unknown", version: null },
+    });
   });
 
   it("proxy status never replaces the runner and sync asks before replacing it with updates off", async () => {
