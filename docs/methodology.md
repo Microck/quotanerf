@@ -57,3 +57,15 @@ For example, a Claude reading of 0.25 followed by 0.28 with the same reset gives
 Each accepted installation counts immediately. The server pairs earlier and recent observations from the same installation, provider, plan, quota window, model and reasoning effort. It combines matching workloads into one vote per installation. An installation identifies a signing key. Several installations can share one subscription.
 
 A single matched installation can produce a comparison. A median drop of at least 15% with at least five installations down by that much triggers a watch. Confirmation requires at least 25 such installations and non-overlapping confidence intervals for the baseline and recent estimates.
+
+## Account tags
+
+Several installations can share one subscription. The $U_i$ term above then includes the other machine's usage, and each machine would add its own vote. Codex, Claude Code and Antigravity reports carry an optional `account_tag` to correct this:
+
+$$\text{tag} = \operatorname{SHA-256}(\texttt{quotanerf/account-tag/v1} \parallel \text{provider} \parallel \lfloor r_{7d} \rfloor_{\text{hour}} \parallel \text{id}_1 \parallel \dots)$$
+
+Parts are joined with NUL bytes and the digest is lowercase hex. $r_{7d}$ is the account's weekly reset in UTC, rounded down to the hour. Five-hour readings use the weekly reset of the same account. The identifier is the Codex `creator_user_id` from `session_meta`, the Claude `orgId` from `claude auth status --json` for Pro, Max and other individual plans, the Claude `orgId` and lowercased email for Team, Enterprise and unknown plans, and the lowercased Antigravity email from the status-line payload. Go and TypeScript share a test fixture for this derivation. A missing identifier or reset means no tag. Intervals whose two readings carry different tags get none. OMP, Pi and CLIProxyAPI reports have no tag because those sources do not expose the same identifier without reading credentials.
+
+On ingestion the server compares the report with stored reports that have the same tag from other installations. If both have local tokens and their `[start_ts, end_ts]` ranges overlap, it marks both `overlap_excluded`, including the one accepted earlier. A zero-token report from an idle machine does not exclude the busy one. One accepted vote per account tag, provider, plan, window and hour applies alongside the per-installation limit.
+
+While a tag exists, aggregation counts all installations that share it as the installation that first reached the server. Tags are mapped individually; two tags are never merged through a shared installation. An hourly job retires a tag 48 hours after its weekly reset, or seven days after its first report plus 48 hours if that comes first. It moves every report with that tag to the first installation, excludes accepted reports that would duplicate an hourly vote there, and deletes the tag. Public endpoints and snapshots never include the tag. Deleted values stay recoverable through D1 Time Travel for its retention period.
