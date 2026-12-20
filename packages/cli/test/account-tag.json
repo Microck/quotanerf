@@ -1,0 +1,25 @@
+{
+  "comment": "Made-up identifiers. Go (runner/account_tag_test.go) and TypeScript (cli.test.ts) must both produce these tags.",
+  "tags": [
+    {"name": "codex", "provider": "codex", "weekly_reset": "2026-12-21T14:37:12Z", "identifier": ["user-Sample0000Example"],
+     "tag": "e95e06fbad6368cce16a9e75f995d4132c981b863b6b9522bca5b65873dc91a7"},
+    {"name": "codex same hour", "provider": "codex", "weekly_reset": "2026-12-21T14:00:00Z", "identifier": ["user-Sample0000Example"],
+     "tag": "e95e06fbad6368cce16a9e75f995d4132c981b863b6b9522bca5b65873dc91a7"},
+    {"name": "antigravity", "provider": "antigravity", "weekly_reset": "2026-12-23T00:00:00Z", "identifier": ["dev@example.com"],
+     "tag": "36ed6b046a58313a8343ef637555e2a0ef5f9a732bb7c334166ad572749ff166"},
+    {"name": "missing identifier", "provider": "codex", "weekly_reset": "2026-12-21T14:00:00Z", "identifier": [""], "tag": ""},
+    {"name": "missing reset", "provider": "codex", "weekly_reset": "", "identifier": ["user-Sample0000Example"], "tag": ""}
+  ],
+  "claude": [
+    {"name": "individual", "status": {"loggedIn": true, "subscriptionType": "max", "orgId": "00000000-0000-4000-8000-00000000c1a0", "email": "dev@example.com"},
+     "weekly_reset": "2026-12-22T09:00:00Z", "tag": "d95169e5555352c1022d9803a9a29f478de6469bf543228a74040e8994432bbd"},
+    {"name": "team member", "status": {"loggedIn": true, "subscriptionType": "team", "orgId": "00000000-0000-4000-8000-0000000007ea", "email": "Dev@Example.com"},
+     "weekly_reset": "2026-12-22T09:00:00Z", "tag": "448e7c4a488b255d3e132a38e9a2432a04982bbbc65a1279c28e2f78709c7127"},
+    {"name": "team colleague", "status": {"loggedIn": true, "subscriptionType": "team", "orgId": "00000000-0000-4000-8000-0000000007ea", "email": "colleague@example.com"},
+     "weekly_reset": "2026-12-22T09:00:00Z", "tag": "788b84d39a6b11150438231f5d15e656422191c6d1c1cd6c79dab043432e076b"},
+    {"name": "team without email", "status": {"loggedIn": true, "subscriptionType": "team", "orgId": "00000000-0000-4000-8000-0000000007ea"},
+     "weekly_reset": "2026-12-22T09:00:00Z", "tag": ""},
+    {"name": "signed out", "status": {"loggedIn": false, "subscriptionType": "max", "orgId": "00000000-0000-4000-8000-00000000c1a0"},
+     "weekly_reset": "2026-12-22T09:00:00Z", "tag": ""}
+  ]
+}

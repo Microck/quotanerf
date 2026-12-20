@@ -30,6 +30,22 @@ quotanerf signs each report locally. the server can link reports from the same i
 
 your prompts, code, file names, credentials and private key stay on your machine.
 
+### the account tag
+
+reports from codex, claude code and antigravity also carry an account tag. it's a sha-256 hash of the provider, the account's weekly reset time rounded down to the hour and an account id:
+
+- codex: your user id from the `session_meta` line of its session logs
+- claude code: your organization id from `claude auth status`, plus your email on team and enterprise seats so colleagues get different tags
+- antigravity: your email from the payload its status line passes to quotanerf
+
+quotanerf keeps the id and email in memory only. it saves and uploads just the tag. five-hour reports use the tag of the weekly window. `quotanerf log` shows it as `account_tag`. reports from omp, pi and CLIProxyAPI have no tag, since those sources don't expose the same id without reading credentials.
+
+the tag tells the server when two installs use the same account. if both report usage over overlapping time, each quota change includes the other's usage, so the server excludes both reports. while the window is open, installs that share a tag count as one install in estimates and votes. the tag changes at every weekly reset.
+
+the server never shows the tag in public charts, endpoints or downloads. an hourly job deletes it 48 hours after the weekly reset and files that week's reports under the account's oldest install. cloudflare d1's time travel can still restore deleted data for up to 30 days.
+
+anyone who knows your account id and reset time can recompute the tag, so it is pseudonymous personal data under the gdpr. it's on by default whenever sharing is on. `quotanerf share disable` stops all reports, tag included.
+
 ## share your usage
 
 ```sh
@@ -89,7 +105,7 @@ if the same job used to take 2% of your quota and now takes 3%, you're spending 
 
 the dollar figure estimates what that full window of work would cost through the api. quotanerf uses a fixed mix of token types and holds api prices constant so a price change alone can't move the chart. [here's the math](docs/methodology.md).
 
-the report count can go up before the chart moves. a comparison needs older and newer readings from the same install with the same plan, model, effort setting and quota window. if you use one account on two machines, those count as two installs even though they share a quota.
+the report count can go up before the chart moves. a comparison needs older and newer readings from the same install with the same plan, model, effort setting and quota window. if you use one account on two machines, they count as one install when their reports carry the same [account tag](#the-account-tag). without a tag, they count as two installs even though they share a quota.
 
 ## run it locally
 

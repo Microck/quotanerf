@@ -364,6 +364,9 @@ function toStoredAnchor(q: QuotaSnapshotEvent): StoredQuotaAnchor {
   if (q.cli_version !== undefined) {
     anchor = { ...anchor, cli_version: q.cli_version };
   }
+  if (q.account_tag !== undefined) {
+    anchor = { ...anchor, account_tag: q.account_tag };
+  }
   return anchor;
 }
 

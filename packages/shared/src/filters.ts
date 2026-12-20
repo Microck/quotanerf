@@ -3,7 +3,6 @@ import { totalTokensOf } from "./pricing.ts";
 import { floorToUtcHourIso, type BurstStatus, type Provider, type TelemetryPayload } from "./schemas.ts";
 
 export interface ExistingBurstInterval {
-  readonly machine_id: string;
   readonly window_resets_at_bucket: string;
   readonly start_ts: string;
   readonly end_ts: string;
@@ -34,9 +33,8 @@ export const MAX_BURST_SPAN_MS = 3 * 60 * 60 * 1000;
 const MAX_WINDOW_CUMULATIVE_PCT = { "5h": 105, "7d": 210 } as const;
 
 /**
- * Exact half-open interval overlap check across machines for the same contributor.
- * Rejects concurrent multi-machine quota bleed while preserving sequential bursts
- * even inside the same UTC hour.
+ * Exact half-open interval overlap check. Sequential bursts, even inside the same
+ * UTC hour, never overlap.
  */
 export function intervalsOverlap(
   aStartIso: string,
@@ -60,8 +58,9 @@ export function intervalsOverlap(
 }
 
 /**
- * Apply Layer-3 server-side physics, monotonicity, zero-token bleed diagnostic,
- * and multi-machine exact interval-overlap checks before storing a burst.
+ * Apply Layer-3 server-side physics, monotonicity, zero-token bleed diagnostic and
+ * per-window capacity checks before storing a burst. Overlaps between installations
+ * that share an account are handled separately (see overlappingAccountBursts).
  */
 export function classifyIncomingBurst(
   incoming: BurstInput,
@@ -107,27 +106,15 @@ export function classifyIncomingBurst(
     };
   }
 
-  return checkExistingIntervals(incoming, startMs, endMs, existingForContributor);
+  return checkExistingIntervals(incoming, existingForContributor);
 }
 
 function checkExistingIntervals(
   incoming: BurstInput,
-  startMs: number,
-  endMs: number,
   existingForContributor: ReadonlyArray<ExistingBurstInterval>,
 ): BurstClassification {
   let sameWindowPct = incoming.delta_pct;
   for (const prev of existingForContributor) {
-    if (prev.machine_id !== incoming.machine_id) {
-      const prevStart = Date.parse(prev.start_ts);
-      const prevEnd = Date.parse(prev.end_ts);
-      if (!Number.isNaN(prevStart) && !Number.isNaN(prevEnd) && startMs < prevEnd && prevStart < endMs) {
-        return {
-          status: "overlap_excluded",
-          reason: "overlaps another machine interval for same contributor",
-        };
-      }
-    }
     if (
       prev.status === "accepted" &&
       prev.window_resets_at_bucket === incoming.window_resets_at_bucket
@@ -143,6 +130,35 @@ function checkExistingIntervals(
     };
   }
   return { status: "accepted" };
+}
+
+/** A stored burst that carries the same account tag as an incoming one. */
+export interface AccountBurstInterval {
+  readonly id: string;
+  readonly contributor_hash: string;
+  readonly start_ts: string;
+  readonly end_ts: string;
+  readonly local_tokens: number;
+}
+
+/**
+ * Quota is account-wide but tokens are counted per machine, so when two installations
+ * of one account are busy at the same time, each report pairs the combined quota change
+ * with only its own tokens. Return the other installations' bursts that overlap the
+ * incoming one while both sides had local tokens; the caller excludes all of them.
+ * A zero-token report only shows that quota moved (often because of the other
+ * machine), so it never marks the other machine's report as partial.
+ */
+export function overlappingAccountBursts(
+  incoming: Omit<AccountBurstInterval, "id">,
+  sameAccount: ReadonlyArray<AccountBurstInterval>,
+): ReadonlyArray<AccountBurstInterval> {
+  if (incoming.local_tokens <= 0) return [];
+  return sameAccount.filter((other) =>
+    other.contributor_hash !== incoming.contributor_hash &&
+    other.local_tokens > 0 &&
+    intervalsOverlap(incoming.start_ts, incoming.end_ts, other.start_ts, other.end_ts),
+  );
 }
 
 export interface MadFilterResult<T extends QuotaObservation> {

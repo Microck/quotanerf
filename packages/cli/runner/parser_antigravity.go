@@ -84,6 +84,7 @@ type agyQuotaLogEntry struct {
 	UsedPercent      float64 `json:"used_percent"`
 	ResetsAt         string  `json:"resets_at"`
 	CliVersion       string  `json:"cli_version,omitempty"`
+	AccountTag       string  `json:"account_tag,omitempty"`
 }
 
 func mapAgyBucketWindow(lowerBucketID string) string {
@@ -117,14 +118,17 @@ func isAmbiguousAgyUltra(label string) bool {
 }
 
 type agyPlan struct {
-	Tier  string `json:"tier"`
-	Reset string `json:"reset"`
+	Tier       string `json:"tier"`
+	Reset      string `json:"reset"`
+	AccountTag string `json:"account_tag,omitempty"`
 }
 
 // The status payload also contains personal data. Only persist this allowlist.
+// The email is read only to derive the account tag and is never stored.
 func recordAgyPlan(dir string, input io.Reader) {
 	var status struct {
 		Plan  string                    `json:"plan_tier"`
+		Email string                    `json:"email"`
 		Quota map[string]agyUsageBucket `json:"quota"`
 	}
 	if json.NewDecoder(io.LimitReader(input, 1<<20)).Decode(&status) != nil {
@@ -149,7 +153,8 @@ func recordAgyPlan(dir string, input io.Reader) {
 		os.Remove(file)
 		return
 	}
-	next := agyPlan{tier, when.UTC().Format(time.RFC3339Nano)}
+	weeklyReset := when.UTC().Format(time.RFC3339Nano)
+	next := agyPlan{tier, weeklyReset, accountTag("antigravity", weeklyReset, []string{normalizeEmail(status.Email)})}
 	var prev agyPlan
 	if readJSON(file, &prev) == nil && prev == next {
 		return
@@ -166,25 +171,28 @@ func recordAgyPlan(dir string, input io.Reader) {
 	}
 }
 
-func matchingAgyPlan(dir string, groups []agyUsageGroup, now int64) string {
+// matchingAgyPlan applies the status-line plan only while its weekly reset matches
+// this usage reading.
+func matchingAgyPlan(dir string, groups []agyUsageGroup, now int64) agyPlan {
 	var plan agyPlan
 	if dir == "" || readJSON(filepath.Join(dir, "agy-plan.json"), &plan) != nil || !slices.Contains(providerPlans["antigravity"], plan.Tier) {
-		return ""
+		return agyPlan{}
 	}
 	reset, ok := parseTimestampMs(plan.Reset)
 	if !ok || reset <= now {
-		return ""
+		return agyPlan{}
 	}
 	for _, g := range groups {
 		for _, b := range g.Buckets {
 			if b.ID != nil && *b.ID == "gemini-weekly" {
 				if until, valid := parseTimestampMs(derefStr(cmp.Or(b.ResetTime, b.CamelReset))); valid && until == reset {
-					return plan.Tier
+					plan.AccountTag = validAccountTag(plan.AccountTag)
+					return plan
 				}
 			}
 		}
 	}
-	return ""
+	return agyPlan{}
 }
 
 // parseAgyUsageOutput parses JSON from `agy usage --json` or
@@ -206,11 +214,10 @@ func parseAgyUsageOutput(jsonBytes []byte, observedAtIso, cliVersion, dir string
 	if label == nil {
 		label = parsed.Command.Data.Tier
 	}
-	var plan string
+	matched := matchingAgyPlan(dir, parsed.Command.Data.Groups, tsMs)
+	plan := matched.Tier
 	if label != nil {
 		plan = agyTier(*label)
-	} else {
-		plan = matchingAgyPlan(dir, parsed.Command.Data.Groups, tsMs)
 	}
 	normVer := normalizeCliVersion(cliVersion)
 	seenWindow := make(map[string]bool, 2)
@@ -251,6 +258,7 @@ func parseAgyUsageOutput(jsonBytes []byte, observedAtIso, cliVersion, dir string
 				ResetsAtIso:      formatUtcIsoMs(resetMs),
 				CliVersion:       normVer,
 				DetectedPlanTier: plan,
+				AccountTag:       matched.AccountTag,
 			})
 			if isPrimaryGemini {
 				seenWindow[windowType] = true
@@ -644,6 +652,7 @@ func appendQuotaLog(quotaFilePath string, snapshots []Quota) error {
 			ResetsAt:         s.ResetsAtIso,
 			CliVersion:       s.CliVersion,
 			DetectedPlanTier: s.DetectedPlanTier,
+			AccountTag:       s.AccountTag,
 		}); err != nil {
 			return nil
 		}

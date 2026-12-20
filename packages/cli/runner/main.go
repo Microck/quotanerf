@@ -33,6 +33,9 @@ func (r Report) valid() bool {
 	if r.SchemaVersion != 1 || !modelPattern.MatchString(r.Model) || !versionPattern.MatchString(r.CliVersion) || !machinePattern.MatchString(r.MachineID) {
 		return false
 	}
+	if r.AccountTag != "" && !accountTagPattern.MatchString(r.AccountTag) {
+		return false
+	}
 	if !slices.Contains(providerPlans[r.Provider], r.PlanTier) ||
 		!slices.Contains([]string{"none", "low", "medium", "high", "xhigh", "unknown"}, r.ReasoningEffort) ||
 		(r.WindowType != "5h" && r.WindowType != "7d") {
