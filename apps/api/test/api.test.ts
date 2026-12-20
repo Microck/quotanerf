@@ -817,7 +817,8 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-15T17:00:00Z") });
     try {
       const layer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
-      const call = (req: Request) => Effect.runPromise(handleApiRequest(req).pipe(Effect.provide(layer)));
+      const limits = { writeLimiter: new InMemoryRateLimiter(100, 1000), authLimiter: new InMemoryRateLimiter(100, 1000) };
+      const call = (req: Request) => Effect.runPromise(handleApiRequest(req, limits).pipe(Effect.provide(layer)));
       const key = generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" }).toString("hex");
       const sendRaw = (body: string) => call(new Request("http://local/api/v1/ingest", {
         method: "POST",
