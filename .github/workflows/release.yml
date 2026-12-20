@@ -111,10 +111,32 @@ jobs:
           subject-path: |
             release/sync-*
             release/quotanerf-*.tgz
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+      - name: Check npm package integrity
+        id: npm
+        working-directory: release
+        run: |
+          integrity="sha512-$(openssl dgst -sha512 -binary "quotanerf-$VERSION.tgz" | base64 -w0)"
+          if ! published=$(npm view "quotanerf@$VERSION" dist.integrity 2>"$RUNNER_TEMP/npm-view.log"); then
+            grep -q 'code E404' "$RUNNER_TEMP/npm-view.log" || { cat "$RUNNER_TEMP/npm-view.log" >&2; exit 1; }
+            published=""
+          fi
+          if [ -n "$published" ] && [ "$published" != "$integrity" ]; then
+            echo "::error::npm already has quotanerf@$VERSION with different contents"
+            exit 1
+          fi
+          if [ -z "$published" ]; then echo "publish=true" >> "$GITHUB_OUTPUT"; fi
       - name: Create a draft GitHub release
         working-directory: release
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          if draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft); then
+            if [ "$draft" != true ]; then
+              echo "::error::Refusing to overwrite an existing published release"
+              exit 1
+            fi
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber sync-* SHA256SUMS "quotanerf-$VERSION.tgz"
           else
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
@@ -122,20 +144,9 @@ jobs:
               --notes "Collectors built by this workflow from $GITHUB_SHA. Verify them with the steps in the README (Verify your install)." \
               sync-* SHA256SUMS "quotanerf-$VERSION.tgz"
           fi
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          registry-url: https://registry.npmjs.org
       - name: Publish to npm with provenance
+        if: steps.npm.outputs.publish == 'true'
         working-directory: release
-        run: |
-          integrity="sha512-$(openssl dgst -sha512 -binary "quotanerf-$VERSION.tgz" | base64 -w0)"
-          published=$(npm view "quotanerf@$VERSION" dist.integrity 2>/dev/null || true)
-          if [ -z "$published" ]; then
-            npm publish "./quotanerf-$VERSION.tgz" --access public --provenance --ignore-scripts
-          elif [ "$published" != "$integrity" ]; then
-            echo "::error::npm already has quotanerf@$VERSION with different contents"
-            exit 1
-          fi
+        run: npm publish "./quotanerf-$VERSION.tgz" --access public --provenance --ignore-scripts
       - name: Publish the GitHub release
         run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
