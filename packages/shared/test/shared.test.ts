@@ -489,6 +489,10 @@ describe("Schema v2 reports", () => {
       const batch = yield* decodeStrictBatchJson(JSON.stringify({ bursts: [makePayload(), report, { ...report, restart: true }] }));
       expect(batch.bursts.map(b => b.schema_version)).toEqual([1, 2, 2]);
 
+      const full = { ...report, readings: Array(MAX_REPORT_READINGS).fill(report.readings[0]) };
+      const oversized = yield* Effect.exit(decodeStrictBatchJson(JSON.stringify({ bursts: [full, report] })));
+      expect(oversized._tag).toBe("Failure");
+
       const rejected = [
         { ...report, hostname: "laptop" },
         { ...report, restart: false },
@@ -513,6 +517,9 @@ describe("Schema v2 reports", () => {
 
   it("rejects reports that contradict themselves", () => {
     expect(reportV2Problem(makeReportV2())).toBeUndefined();
+    const now = "2026-12-15T13:00:00Z";
+    expect(reportV2Problem(makeReportV2(), now)).toContain("future");
+    expect(reportV2Problem(makeReportV2({ readings: [] }), now)).toContain("future");
     expect(reportV2Problem(makeReportV2({ readings: [], bins: [] }))).toContain("no readings");
     expect(reportV2Problem(makeReportV2({ readings: [reading("2026-12-15T14:00:30Z", 10, { plan_tier: "pro_200" })] })))
       .toContain("does not belong");
@@ -525,6 +532,14 @@ describe("Schema v2 reports", () => {
 });
 
 describe("Server-side burst builder", () => {
+  it("keeps the anchor across an empty intraminute interval", () => {
+    const start = reading("2026-12-15T14:00:01Z", 10);
+    const next = reading("2026-12-15T14:00:55Z", 13);
+    const end = reading("2026-12-15T14:05:15Z", 15);
+    const result = buildFrom([start, next, end], [makeBin()]);
+    expect(result.bursts.map(b => b.payload.delta_pct)).toEqual([5]);
+  });
+
   it("applies the minimum delta, span, reset, plan, decay and saturation rules", () => {
     const bins = [makeBin({ minute_utc: "2026-12-15T14:05:00Z" }), makeBin({ minute_utc: "2026-12-15T14:25:00Z" })];
     // +1 waits, +4 from the kept anchor reports.
