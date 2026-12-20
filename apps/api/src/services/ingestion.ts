@@ -1,5 +1,12 @@
 import { Effect } from "effect";
 import {
+  binKey,
+  intervalsOverlap,
+  toStreamBin,
+  type Provider,
+  type StreamBin,
+  type StreamReading,
+  type TokenMinuteBin,
   buildBurstsFromStream,
   classifyIncomingBurst,
   decodeStrictBatchJson,
@@ -22,7 +29,8 @@ import {
   type StoredBurst,
   type TelemetryPayloadV2,
 } from "@quotanerf/shared";
-import { AuthError, BurstStore, type ReportStream } from "./storage.ts";
+import { accountTagExpiryMs, accountOwners } from "./account-tags.ts";
+import { AuthError, BurstStore, type AccountInput, type ReportStream } from "./storage.ts";
 
 const SIGNATURE_MAX_SKEW_MS = 10 * 60 * 1000;
 const SYBIL_CAP_REASON =
@@ -47,7 +55,6 @@ function toStoredBurst(
 ): StoredBurst {
   const stored: StoredBurst = {
     id: origin.id,
-    ...(payload.account_tag ? { account_tag: payload.account_tag } : {}),
     contributor_hash: contributorHash,
     status,
     received_at: receivedAt,
@@ -71,7 +78,132 @@ function toStoredBurst(
     delta_reasoning_tokens: payload.delta_reasoning_tokens,
     turns: payload.turns,
   };
-  return origin.models === undefined ? stored : { ...stored, models: origin.models };
+  const tagged = payload.account_tag ? { ...stored, account_tag: payload.account_tag } : stored;
+  return origin.models === undefined ? tagged : { ...tagged, models: origin.models };
+}
+
+/** Replay one open account week from immutable, installation-scoped inputs.
+ * No cursor or restart from one machine can rewind another machine's readings.
+ */
+const replayAccount = Effect.fn("Ingestion.replayAccount")(function* (tag: string, provider: Provider) {
+  const store = yield* BurstStore;
+  const inputs = yield* store.accountInputs(tag, provider);
+  if (!inputs.length) return [];
+  const previous = yield* store.queryBursts({ accountTag: tag, provider });
+  const legacy = previous.filter(row => row.schema_version === 1);
+  const existing = new Map(previous.filter(row => row.schema_version === 2)
+    .map(row => [`${provider}:${row.window_type}:${row.start_ts}:${row.end_ts}`, row]));
+  const owner = accountOwners(yield* store.accountTagMembers(tag)).get(tag);
+  if (!owner) return [];
+  const machineId = inputs.find(i => i.contributor_hash === owner)?.report.machine_id
+    ?? legacy.find(b => b.contributor_hash === owner)?.machine_id;
+  if (!machineId) return [];
+
+  const { readings, bins, revision, receivedAt } = combineInputs(inputs);
+  const built = buildBurstsFromStream({ provider, machineId, readings: [...readings.values()], bins: [...bins.values()] });
+  const rows = [...legacy];
+  for (const burst of built.bursts) {
+    const payload = { ...burst.payload, account_tag: tag };
+    const prior = existing.get(burst.key);
+    const id = prior?.id ?? `s_${crypto.randomUUID()}`;
+    rows.push(toStoredBurst({ id, schemaVersion: 2, models: burst.models }, owner, "accepted",
+      prior?.received_at ?? receivedAt, payload.bucket_utc, payload.window_resets_at_bucket, payload));
+  }
+  const result = classifyReplay(rows, legacy);
+  const changed = changedBursts(previous, result);
+  if (!changed.length) return legacy;
+  yield* store.publishAccount(tag, provider, revision, legacy.length, result, changed);
+  // Count only new or corrected bursts in the upload response. SQL may have
+  // excluded a vote that collided with another stream on this installation.
+  const published = yield* store.queryBursts({ accountTag: tag, provider });
+  return published.filter(row => {
+    if (row.schema_version === 1) return true;
+    const prior = existing.get(`${provider}:${row.window_type}:${row.start_ts}:${row.end_ts}`);
+    return !prior || JSON.stringify(prior) !== JSON.stringify(row);
+  });
+});
+
+// Stored rows and freshly built rows have different property orders.
+function changedBursts(previous: readonly StoredBurst[], next: readonly StoredBurst[]) {
+  const prior = new Map(previous.map(row => [row.id, row]));
+  const changed: string[] = [];
+  for (const row of next) {
+    const old = prior.get(row.id);
+    const fields = new Map(Object.entries(old ?? {}));
+    if (!old || Object.entries(row).some(([key, value]) =>
+      JSON.stringify(value) !== JSON.stringify(fields.get(key)))) changed.push(row.id);
+    prior.delete(row.id);
+  }
+  return [...changed, ...prior.keys()];
+}
+
+function combineInputs(inputs: readonly AccountInput[]) {
+  const readings = new Map<string, StreamReading>();
+  const bins = new Map<string, StreamBin>();
+  let revision = 0;
+  let receivedAt = "";
+  for (const input of inputs) {
+    revision = Math.max(revision, input.revision);
+    if (input.received_at > receivedAt) receivedAt = input.received_at;
+    for (const r of input.report.readings) {
+      // A simultaneous sample describes one quota level. Resolve disagreement
+      // deterministically, preferring a known plan then the higher observation.
+      const reading = toStreamReading(r);
+      const key = `${r.window_type}:${reading.ts_ms}`;
+      const prior = readings.get(key);
+      if (!prior || (prior.plan_tier === null && r.plan_tier !== null) ||
+        ((prior.plan_tier === null) === (r.plan_tier === null) && r.used_pct > prior.used_pct)) {
+        readings.set(key, reading);
+      }
+    }
+    for (const b of input.report.bins) {
+      const key = `${input.contributor_hash}:${input.report.machine_id}:${binKey(b)}`;
+      const prior = bins.get(key);
+      // Bins are totals, never increments. An old retry cannot shrink a later
+      // cumulative observation, even if it arrives in another report.
+      if (!prior || binSize(b) > binSize(prior)) bins.set(key, toStreamBin(b));
+    }
+  }
+  return { readings, bins, revision, receivedAt };
+}
+
+function classifyReplay(rows: StoredBurst[], legacy: readonly StoredBurst[]) {
+  rows.sort((a, b) => Date.parse(a.end_ts) - Date.parse(b.end_ts) || a.id.localeCompare(b.id));
+  const votes = new Set<string>();
+  const result: StoredBurst[] = [];
+  for (const row of rows) {
+    const sameWindow = (b: StoredBurst) => b.window_type === row.window_type;
+    const vote = `${row.plan_tier}:${row.window_type}:${row.bucket_utc}`;
+    let status = row.schema_version === 1 && row.status === "monotonicity_rejected"
+      ? row.status : classifyIncomingBurst(row, result.filter(sameWindow)).status;
+    if (status === "accepted") {
+      // A combined row's owner may also have sent the legacy report.
+      if (rows.some(b => sameWindow(b) && b.schema_version !== row.schema_version && totalTokensOf(b) > 0 &&
+        intervalsOverlap(row.start_ts, row.end_ts, b.start_ts, b.end_ts)) ||
+        (row.schema_version === 1 && legacy.some(b => sameWindow(b) && b.contributor_hash !== row.contributor_hash &&
+          totalTokensOf(b) > 0 && intervalsOverlap(row.start_ts, row.end_ts, b.start_ts, b.end_ts)))) {
+        status = "overlap_excluded";
+      } else if (votes.has(vote)) status = "outlier_excluded";
+      else votes.add(vote);
+    }
+    result.push({ ...row, status });
+  }
+  return result;
+}
+
+function expiredTagProblem(report: TelemetryPayloadV2, receivedAt: string) {
+  if (!report.account_tag) return undefined;
+  const first = [...report.readings.map(r => r.ts), ...report.bins.map(b => b.minute_utc)].sort()[0]!;
+  const weekly = report.readings.filter(r => r.window_type === "7d").map(r => r.resets_at).sort()[0];
+  const expires = accountTagExpiryMs({
+    account_tag: report.account_tag, first_start_ts: first,
+    weekly_reset: weekly ? floorToUtcHourIso(new Date(weekly)) : null,
+  });
+  return expires <= Date.parse(receivedAt) ? "account upload grace period has ended" : undefined;
+}
+
+function binSize(bin: TokenMinuteBin) {
+  return bin.input_tokens + bin.cached_tokens + bin.cache_write_tokens + bin.output_tokens + bin.reasoning_tokens;
 }
 
 const secondFloorIso = (ms: number) => formatUtcIso(new Date(Math.floor(ms / 1000) * 1000));
@@ -94,6 +226,8 @@ const excludeAccountOverlaps = Effect.fn("Ingestion.excludeAccountOverlaps")(fun
   // check happens in overlappingAccountBursts.
   const sameAccount = yield* store.findAccountBursts({
     accountTag: stored.account_tag,
+    provider: stored.provider,
+    windowType: stored.window_type,
     excludeContributor: stored.contributor_hash,
     sinceIso: secondFloorIso(startMs - 1000),
     untilIso: secondFloorIso(endMs + 2000),
@@ -173,7 +307,7 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
       ? payload.window_resets_at_bucket
       : floorToUtcHourIso(new Date(resetsMs));
 
-    const intervalKey = `${payload.provider}:${payload.window_type}`;
+    const intervalKey = `${payload.provider}:${payload.window_type}:${payload.account_tag ?? ""}`;
     let recentIntervals = intervalsCache.get(intervalKey);
     if (recentIntervals === undefined) {
       recentIntervals = [
@@ -182,6 +316,7 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
           provider: payload.provider,
           windowType: payload.window_type,
           sinceIso: lookbackIso,
+          accountTag: payload.account_tag,
         })),
       ];
       intervalsCache.set(intervalKey, recentIntervals);
@@ -222,6 +357,18 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
 
   // Store a v2 report's readings and bins, then continue its stream's burst chain.
   const ingestReport = (report: TelemetryPayloadV2) => Effect.gen(function* () {
+    if (report.account_tag) {
+      const receipt = yield* Effect.promise(() => sha256Hex(contributorHash + JSON.stringify(report)));
+      yield* store.appendAccountInput(contributorHash, report, receipt, receivedAt);
+      const replay = yield* replayAccount(report.account_tag, report.provider);
+      const derived = replay.filter(row => row.schema_version === 2);
+      for (const row of derived) {
+        if (row.status === "accepted") accepted++;
+        else if (row.status === "web_bleed_diagnostic") diagnostics++;
+        else excluded++;
+      }
+      return derived.length;
+    }
     const stream: ReportStream = { contributorHash, machineId: report.machine_id, provider: report.provider };
     const restart = report.restart && (yield* Effect.promise(() => sha256Hex(contributorHash + JSON.stringify(report))));
     if (restart) {
@@ -260,7 +407,7 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
     if (payload === undefined) continue;
 
     if (isReportV2(payload)) {
-      const problem = reportV2Problem(payload);
+      const problem = reportV2Problem(payload) ?? expiredTagProblem(payload, receivedAt);
       if (problem !== undefined) {
         excluded += 1;
         outcomes.push({ index: i, status: "monotonicity_rejected", reason: problem });
@@ -290,6 +437,15 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
       sha256Hex(`${contributorHash}:${serializeCanonicalTelemetryPayload(payload)}`),
     );
     const result = yield* recordBurst(payload, { id: `b_${receipt}`, schemaVersion: 1 });
+    if (payload.account_tag) {
+      const replay = yield* replayAccount(payload.account_tag, payload.provider);
+      const current = replay.find(row => row.id === `b_${receipt}`);
+      if (current?.status === "overlap_excluded" && result.status !== current.status) {
+        if (result.status === "accepted") { accepted--; excluded++; }
+        outcomes.push({ index: i, status: current.status, reason: ACCOUNT_OVERLAP_REASON });
+        continue;
+      }
+    }
     outcomes.push({ index: i, ...result });
   }
 

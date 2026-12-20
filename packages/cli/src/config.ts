@@ -88,6 +88,7 @@ export const StoredQuotaAnchor = Schema.Struct({
 export interface StoredQuotaAnchor extends Schema.Schema.Type<typeof StoredQuotaAnchor> {}
 
 export const StoredTurnEvent = Schema.Struct({
+  account_tag: Schema.optionalKey(Schema.String),
   provider: Provider,
   timestamp_ms: Schema.Finite,
   timestamp_iso: Schema.String,

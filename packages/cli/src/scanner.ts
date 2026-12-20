@@ -338,7 +338,7 @@ function dedupeQuotas(
   const seen = new Set<string>();
   const out: Array<QuotaSnapshotEvent> = [];
   for (const q of [...prior, ...fresh]) {
-    const k = `${q.window_type}|${q.timestamp_ms}|${q.used_percent}|${q.resets_at_iso}|${q.detected_plan_tier ?? ""}`;
+    const k = `${q.account_tag ?? ""}|${q.window_type}|${q.timestamp_ms}|${q.used_percent}|${q.resets_at_iso}|${q.detected_plan_tier ?? ""}`;
     if (seen.has(k)) continue;
     seen.add(k);
     out.push(q);
@@ -609,7 +609,7 @@ export function previewBursts(entries: ReadonlyArray<UploadEntry>): ReadonlyArra
       bursts.push(payload);
       continue;
     }
-    const id = `${payload.provider}:${payload.machine_id}`;
+    const id = `${payload.provider}:${payload.machine_id}:${payload.account_tag ?? ""}`;
     const stream = streams.get(id) ?? { provider: payload.provider, machineId: payload.machine_id, readings: [], bins: [] };
     streams.set(id, stream);
     stream.readings.push(...payload.readings.map(toStreamReading));

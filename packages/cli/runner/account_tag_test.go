@@ -103,9 +103,9 @@ func TestCodexAccountTagSurvivesResumedScans(t *testing.T) {
 		t.Fatalf("resumed scan lost the tag: %v %+v", err, resumed)
 	}
 
-	state.settle(Config{MachineID: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"}, nil, append(quotas[:2], resumed...))
+	state.collectReports(Config{MachineID: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"}, nil, append(quotas[:2], resumed...), 1900000000000)
 	var tagged int
-	for _, entry := range state.PendingUploads {
+	for _, entry := range state.PendingReports {
 		if !entry.Payload.valid() {
 			t.Fatalf("invalid report: %+v", entry.Payload)
 		}
@@ -114,7 +114,7 @@ func TestCodexAccountTagSurvivesResumedScans(t *testing.T) {
 		}
 	}
 	if tagged != 1 {
-		t.Fatalf("expected one tagged 5h report, got %+v", state.PendingUploads)
+		t.Fatalf("expected one tagged 5h report, got %+v", state.PendingReports)
 	}
 	encoded, _ := json.Marshal(state)
 	if strings.Contains(string(encoded), "Sample0000") || strings.Contains(string(encoded), "Other0000") {

@@ -10,6 +10,8 @@ import {
   SnapshotMetadata,
   StoredBurst,
   WindowType,
+  TelemetryPayloadV2,
+  floorToUtcHourIso,
   type StreamChains,
   type WindowChainState,
 } from "@quotanerf/shared";
@@ -140,13 +142,6 @@ const AccountTagWindowSchema = Schema.Struct({
   weekly_reset: Schema.NullOr(Schema.String),
 });
 
-// Move every report of the tag that is not already under `owner`. OR IGNORE skips accepted
-// reports that would collide with one of owner's votes in the same hour.
-const REASSIGN_ACCOUNT_SQL = `UPDATE OR IGNORE raw_bursts
-  SET contributor_hash = ?1,
-      machine_id = COALESCE((SELECT machine_id FROM raw_bursts WHERE contributor_hash = ?1 ORDER BY received_at LIMIT 1), machine_id)
-  WHERE account_tag = ?2 AND contributor_hash != ?1`;
-
 const HourlyAggregateRowSchema = Schema.Struct({
   provider: Provider,
   plan_tier: PlanTier,
@@ -170,6 +165,31 @@ const HourlyAggregateRowSchema = Schema.Struct({
 
 export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
   return {
+    appendAccountInput: (hash, report, receipt, receivedAt) => {
+      const first = [...report.readings.map(r => r.ts), ...report.bins.map(b => b.minute_utc)].sort()[0]!;
+      const reset = report.readings.filter(r => r.window_type === "7d").map(r => r.resets_at).sort()[0];
+      return sql.run(
+        `INSERT OR IGNORE INTO account_inputs
+         (account_tag, provider, contributor_hash, machine_id, received_at, first_ts, weekly_reset, receipt, report)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [report.account_tag!, report.provider, hash, report.machine_id, receivedAt, first,
+          reset ? floorToUtcHourIso(new Date(reset)) : null, receipt, JSON.stringify(report)],
+      ).pipe(Effect.asVoid);
+    },
+    accountInputs: (tag, provider) => sql.all(
+      `SELECT revision, contributor_hash, received_at, report FROM account_inputs
+       WHERE account_tag = ? AND provider = ? ORDER BY contributor_hash, machine_id, receipt`,
+      [tag, provider],
+      Schema.Struct({ revision: Schema.Int, contributor_hash: Schema.String, received_at: Schema.String,
+        report: Schema.fromJsonString(TelemetryPayloadV2) }),
+    ),
+    publishAccount: (tag, provider, revision, count, rows, changed) => sql.run(
+      `INSERT INTO account_replays SELECT ?1, ?2, ?3, ?4, ?5, ?6
+       WHERE ?3 = (SELECT MAX(revision) FROM account_inputs WHERE account_tag = ?1 AND provider = ?2)
+       AND ?4 = (SELECT COUNT(*) FROM raw_bursts WHERE account_tag = ?1 AND provider = ?2 AND schema_version = 1)`,
+      [tag, provider, revision, count, JSON.stringify(rows), JSON.stringify(changed)],
+    ).pipe(Effect.asVoid),
+
     priceRevisions: () => sql.all(
       "SELECT day, rates FROM price_revisions ORDER BY day", [],
       Schema.Struct({ day: Schema.String, rates: Schema.String }),
@@ -201,8 +221,9 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
     hasReporter: hash => sql.exists(
       `SELECT 1 FROM raw_bursts WHERE contributor_hash = ?
        UNION ALL SELECT 1 FROM quota_readings WHERE contributor_hash = ?
-       UNION ALL SELECT 1 FROM token_bins WHERE contributor_hash = ? LIMIT 1`,
-      [hash, hash, hash],
+       UNION ALL SELECT 1 FROM token_bins WHERE contributor_hash = ?
+       UNION ALL SELECT 1 FROM account_inputs WHERE contributor_hash = ? LIMIT 1`,
+      [hash, hash, hash, hash],
     ),
     hasAcceptedVoteInHour: (params) =>
       sql.exists(
@@ -231,9 +252,9 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
          WHERE contributor_hash = ?
            AND provider = ?
            AND window_type = ?
-           AND end_ts >= ?
+           AND end_ts >= ? AND account_tag IS ?
          ORDER BY start_ts ASC`,
-        [params.contributorHash, params.provider, params.windowType, params.sinceIso],
+        [params.contributorHash, params.provider, params.windowType, params.sinceIso, params.accountTag ?? null],
         ExistingIntervalRowSchema,
       ),
 
@@ -293,8 +314,8 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
                 delta_input_tokens + delta_cached_tokens + delta_cache_write_tokens
                   + delta_output_tokens + delta_reasoning_tokens AS local_tokens
          FROM raw_bursts
-         WHERE account_tag = ? AND start_ts <= ? AND end_ts >= ? AND contributor_hash != ? AND is_canary = 0`,
-        [params.accountTag, params.untilIso, params.sinceIso, params.excludeContributor],
+         WHERE account_tag = ? AND provider = ? AND window_type = ? AND start_ts <= ? AND end_ts >= ? AND contributor_hash != ? AND is_canary = 0`,
+        [params.accountTag, params.provider, params.windowType, params.untilIso, params.sinceIso, params.excludeContributor],
         AccountBurstRowSchema,
       ),
 
@@ -306,41 +327,40 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
         [JSON.stringify(ids), relabel],
       ).pipe(Effect.asVoid),
 
-    accountTagMembers: () =>
+    accountTagMembers: tag =>
       sql.all(
         `SELECT m.account_tag, m.contributor_hash,
-                (SELECT MIN(f.received_at) FROM raw_bursts f WHERE f.contributor_hash = m.contributor_hash) AS first_seen
-         FROM (SELECT DISTINCT account_tag, contributor_hash FROM raw_bursts
-               WHERE account_tag IS NOT NULL AND is_canary = 0) m`,
-        [],
+                (SELECT MIN(f.received_at) FROM account_sources f WHERE f.contributor_hash = m.contributor_hash) AS first_seen
+         FROM (SELECT DISTINCT account_tag, contributor_hash FROM account_sources
+               WHERE account_tag IS NOT NULL ${tag ? "AND account_tag = ?" : ""}) m`,
+        tag ? [tag] : [],
         AccountTagMemberSchema,
       ),
 
     accountTagWindows: () =>
       sql.all(
-        `SELECT account_tag, MIN(start_ts) AS first_start_ts,
-                MIN(CASE WHEN window_type = '7d' THEN window_resets_at_bucket END) AS weekly_reset
-         FROM raw_bursts WHERE account_tag IS NOT NULL GROUP BY account_tag`,
+        `SELECT account_tag, MIN(first_ts) AS first_start_ts, MIN(weekly_reset) AS weekly_reset
+         FROM account_sources WHERE account_tag IS NOT NULL GROUP BY account_tag`,
         [],
         AccountTagWindowSchema,
       ),
 
-    retireAccountTag: (accountTag, owner) =>
-      Effect.gen(function* () {
-        yield* sql.run(REASSIGN_ACCOUNT_SQL, [owner, accountTag]);
-        // Left behind only by a vote collision: one account keeps one vote per hour.
-        yield* sql.run(
-          `UPDATE raw_bursts SET status = 'outlier_excluded'
-           WHERE account_tag = ? AND contributor_hash != ? AND status = 'accepted'`,
-          [accountTag, owner],
-        );
-        yield* sql.run(REASSIGN_ACCOUNT_SQL, [owner, accountTag]);
-        yield* sql.run("UPDATE raw_bursts SET account_tag = NULL WHERE account_tag = ?", [accountTag]);
-      }),
+    retireAccountTag: (accountTag, owner) => sql.run(
+      `INSERT INTO account_retirements SELECT ?1, ?2, (
+        SELECT machine_id FROM (
+          SELECT machine_id, received_at FROM raw_bursts WHERE contributor_hash = ?2
+          UNION ALL SELECT machine_id, received_at FROM account_inputs WHERE contributor_hash = ?2
+        ) ORDER BY received_at, machine_id LIMIT 1
+      )`, [accountTag, owner],
+    ).pipe(Effect.asVoid),
 
     queryBursts: (slice: BurstQuerySlice) => {
       const clauses: Array<string> = ["is_canary = 0"];
       const binds: Array<SqlPrimitive> = [];
+      if (slice.accountTag !== undefined) {
+        clauses.push("account_tag = ?");
+        binds.push(slice.accountTag);
+      }
       if (slice.provider !== undefined) {
         clauses.push("provider = ?");
         binds.push(slice.provider);

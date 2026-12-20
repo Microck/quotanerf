@@ -38,6 +38,7 @@ type Watermark struct {
 }
 
 type Turn struct {
+	AccountTag       string `json:"account_tag,omitempty"`
 	Provider         string `json:"provider"`
 	TimestampMs      int64  `json:"timestamp_ms"`
 	TimestampIso     string `json:"timestamp_iso"`

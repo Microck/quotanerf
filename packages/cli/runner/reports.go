@@ -52,6 +52,7 @@ type Bin struct {
 
 // ReportV2 is the schema v2 payload. The server builds bursts from it.
 type ReportV2 struct {
+	AccountTag    string    `json:"account_tag,omitempty"`
 	SchemaVersion int       `json:"schema_version"`
 	Provider      string    `json:"provider"`
 	MachineID     string    `json:"machine_id"`
@@ -131,6 +132,44 @@ func reportKey(r ReportV2) string {
 // that minute's readings. Without a server chain (streaming false) the first report
 // is marked restart, and nothing leaves until a reading has a recognized plan.
 func buildReports(provider, override, machineID string, turns []Turn, quotas []Quota, nowMs int64, streaming bool) (reports []EntryV2, heldTurns []Turn, heldQuotas []Quota) {
+	type group struct {
+		turns  []Turn
+		quotas []Quota
+	}
+	groups := map[string]*group{}
+	var tags []string
+	get := func(tag string) *group {
+		if groups[tag] == nil {
+			groups[tag] = &group{}
+			tags = append(tags, tag)
+		}
+		return groups[tag]
+	}
+	for _, q := range quotas {
+		g := get(validAccountTag(q.AccountTag))
+		g.quotas = append(g.quotas, q)
+	}
+	sampled := ""
+	if provider != "codex" && len(tags) == 1 {
+		sampled = tags[0]
+	}
+	for _, t := range turns {
+		t.AccountTag = validAccountTag(cmp.Or(t.AccountTag, sampled))
+		g := get(t.AccountTag)
+		g.turns = append(g.turns, t)
+	}
+	slices.Sort(tags)
+	for _, tag := range tags {
+		g := groups[tag]
+		r, t, q := buildStream(provider, override, machineID, tag, g.turns, g.quotas, nowMs, streaming)
+		reports = append(reports, r...)
+		heldTurns = append(heldTurns, t...)
+		heldQuotas = append(heldQuotas, q...)
+	}
+	return
+}
+
+func buildStream(provider, override, machineID, tag string, turns []Turn, quotas []Quota, nowMs int64, streaming bool) (reports []EntryV2, heldTurns []Turn, heldQuotas []Quota) {
 	holdFrom := floorMinuteMs(nowMs) - reportHoldBackMs
 	sendable := func(ms int64) bool { return floorMinuteMs(ms) < holdFrom }
 	var sendTurns []Turn
@@ -189,15 +228,31 @@ func buildReports(provider, override, machineID string, turns []Turn, quotas []Q
 			cmp.Compare(a.ResetsAt, b.ResetsAt), cmp.Compare(planOf(a.Reading), planOf(b.Reading))) < 0
 	})
 	bins := binTurns(sendTurns)
+	var weekly *Reading
+	if tag != "" {
+		for i := range readings {
+			if readings[i].WindowType == "7d" {
+				weekly = &readings[i].Reading
+				break
+			}
+		}
+	}
+	limit := maxReportReadings
+	if weekly != nil {
+		limit--
+	}
 
-	current := ReportV2{SchemaVersion: 2, Provider: provider, MachineID: machineID, Readings: []Reading{}, Bins: []Bin{}}
+	current := ReportV2{AccountTag: tag, SchemaVersion: 2, Provider: provider, MachineID: machineID, Readings: []Reading{}, Bins: []Bin{}}
 	flush := func() {
 		if len(current.Readings) == 0 && len(current.Bins) == 0 {
 			return
 		}
+		if weekly != nil && !slices.ContainsFunc(current.Readings, func(r Reading) bool { return r.WindowType == "7d" }) {
+			current.Readings = append(current.Readings, *weekly)
+		}
 		current.Restart = !streaming && len(reports) == 0
 		reports = append(reports, EntryV2{reportKey(current), current})
-		current = ReportV2{SchemaVersion: 2, Provider: provider, MachineID: machineID, Readings: []Reading{}, Bins: []Bin{}}
+		current = ReportV2{AccountTag: tag, SchemaVersion: 2, Provider: provider, MachineID: machineID, Readings: []Reading{}, Bins: []Bin{}}
 	}
 	r, b := 0, 0
 	for r < len(readings) || b < len(bins) {
@@ -216,7 +271,7 @@ func buildReports(provider, override, machineID string, turns []Turn, quotas []Q
 			current.Bins = append(current.Bins, bins[b])
 			b++
 		} else {
-			if len(current.Readings) >= maxReportReadings {
+			if len(current.Readings) >= limit {
 				flush()
 			}
 			current.Readings = append(current.Readings, readings[r].Reading)
@@ -269,7 +324,7 @@ func (s *State) collectReports(c Config, fresh []Turn, readings []Quota, nowMs i
 }
 
 func (r ReportV2) valid() bool {
-	if r.SchemaVersion != 2 || providerPlans[r.Provider] == nil || !machinePattern.MatchString(r.MachineID) ||
+	if validAccountTag(r.AccountTag) != r.AccountTag || r.SchemaVersion != 2 || providerPlans[r.Provider] == nil || !machinePattern.MatchString(r.MachineID) ||
 		len(r.Readings) > maxReportReadings || len(r.Bins) > maxReportBins || len(r.Readings)+len(r.Bins) == 0 {
 		return false
 	}

@@ -35,3 +35,15 @@ func TestCollectReportsMigratesPendingState(t *testing.T) {
 		t.Fatal("duplicate bin accepted")
 	}
 }
+
+func TestTaggedBinsStaySeparate(t *testing.T) {
+	const tag = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sample := Quota{Provider: "codex", TimestampMs: 1797343200000, WindowType: "5h", DetectedPlanTier: "pro_100", ResetsAtIso: "2026-12-15T19:00:00Z", AccountTag: tag}
+	turn := Turn{TimestampMs: sample.TimestampMs, InputTokens: 100000, AccountTag: tag}
+	other := turn
+	other.AccountTag = ""
+	reports, _, _ := buildReports("codex", "", "11111111-1111-4111-8111-111111111111", []Turn{turn, other}, []Quota{sample}, sample.TimestampMs+300000, true)
+	if len(reports) != 2 || reports[0].Payload.AccountTag != "" || reports[1].Payload.AccountTag != tag || len(reports[1].Payload.Readings) != 1 || reports[1].Payload.Bins[0].InputTokens != 100000 {
+		t.Fatal(reports)
+	}
+}

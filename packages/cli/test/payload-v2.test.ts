@@ -330,3 +330,21 @@ describe("Collector state migration to schema v2", () => {
     expect(result.state.pending_turns).toEqual([late]);
   });
 });
+
+it("partitions simultaneous readings and identical bins before deduplication", () => {
+  const { turns, quotas, endMs } = syntheticLogs("codex", 4);
+  const a = "a".repeat(64);
+  const b = "b".repeat(64);
+  const { reports } = buildReports({
+    provider: "codex", machineId: MACHINE, streaming: true, nowMs: endMs,
+    turns: [{ ...turns[0]!, account_tag: a }, { ...turns[0]!, account_tag: b }, turns[0]!],
+    quotas: [{ ...quotas[0]!, account_tag: a }, { ...quotas[0]!, account_tag: b }, quotas[0]!],
+  });
+  expect(reports.map(r => r.payload.account_tag)).toEqual([undefined, a, b]);
+  for (const { payload } of reports) {
+    expect(payload.readings).toHaveLength(1);
+    expect(payload.bins).toHaveLength(1);
+    expect(payload.bins[0]?.input_tokens).toBe(turns[0]?.input_tokens);
+  }
+  expect(previewBursts(reports)).toEqual([]);
+});

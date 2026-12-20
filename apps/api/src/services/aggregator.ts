@@ -850,7 +850,7 @@ export const buildMethodologyDocument = Effect.fn("Pricing.methodology")(functio
       ci_method: "contributor-level block bootstrap 95% CI + IQR (P25-P75)",
       weighting: "One matched change per installation, weighted by activity and reporting history",
       outlier_filter: "3x MAD consistency-scaled per slice",
-      overlap_filter: "exact [start_ts, end_ts] overlap between installations sharing an account tag excludes both reports",
+      overlap_filter: "tagged v2 machines share one quota timeline. Busy overlapping v1 or mixed-version intervals are excluded on both sides.",
     },
     quorum: {
       community_min_contributors: COMMUNITY_QUORUM_CONTRIBUTORS,

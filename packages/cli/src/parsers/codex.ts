@@ -328,14 +328,14 @@ function processCodexLine(
   if (Number.isNaN(tsMs)) return undefined;
   const tsIso = formatUtcIso(new Date(tsMs));
 
+  const before = quotas.length;
+  const tier = payload.rate_limits == null ? undefined : appendRateSnapshots(payload.rate_limits, fileState, tsIso, tsMs, quotas);
+  const tag = quotas[before]?.account_tag;
   if (payload.info !== null && payload.info !== undefined) {
     const turn = extractTurnFromInfo(payload, payload.info, fileState, tsIso, tsMs);
-    if (turn !== null) turns.push(turn);
+    if (turn !== null) turns.push(tag ? { ...turn, account_tag: tag } : turn);
   }
-  if (payload.rate_limits !== null && payload.rate_limits !== undefined) {
-    return appendRateSnapshots(payload.rate_limits, fileState, tsIso, tsMs, quotas);
-  }
-  return undefined;
+  return tier;
 }
 
 function initialCodexFileState(prev: FileCursor | undefined): MutableCodexFileState {

@@ -366,15 +366,20 @@ func processCodexLine(line []byte, st *codexFileState, turns *[]Turn, quotas *[]
 	}
 	tsIso := formatUtcIsoMs(tsMs)
 
+	before := len(*quotas)
+	tier := ""
+	if payload.RateLimits != nil {
+		tier = appendCodexRateSnapshots(payload.RateLimits, st, tsIso, tsMs, quotas)
+	}
 	if payload.Info != nil {
 		if turn, ok := extractCodexTurn(payload, st, tsIso, tsMs); ok {
+			if len(*quotas) > before {
+				turn.AccountTag = (*quotas)[before].AccountTag
+			}
 			*turns = append(*turns, turn)
 		}
 	}
-	if payload.RateLimits != nil {
-		return appendCodexRateSnapshots(payload.RateLimits, st, tsIso, tsMs, quotas)
-	}
-	return ""
+	return tier
 }
 
 func scanCodexLogs(sessionsDir string, cursors *cursorStore, chunkBuf []byte) ([]Turn, []Quota, string, error) {
