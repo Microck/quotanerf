@@ -1,9 +1,8 @@
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import {
   buildBurstsFromStream,
   classifyIncomingBurst,
   decodeStrictBatchJson,
-  earliestBinMinuteMs,
   floorToMinuteMs,
   floorToUtcHourIso,
   formatUtcIso,
@@ -17,14 +16,23 @@ import {
   type BurstModelUsage,
   type ExistingBurstInterval,
   type IngestBurstOutcome,
-  type StoredBurst,
+  StoredBurst,
   type TelemetryPayloadV2,
 } from "@quotanerf/shared";
-import { AuthError, BurstStore, type ReportStream } from "./storage.ts";
+import { AuthError, BurstStore, StorageError, type ReportStream } from "./storage.ts";
 
 const SIGNATURE_MAX_SKEW_MS = 10 * 60 * 1000;
 const SYBIL_CAP_REASON =
   "Sybil cap: at most 1 accepted vote per contributor per (provider, plan_tier, window_type, hour)";
+const MAX_BIN_QUERY_ROWS = 5_000;
+const validTotals = Schema.is(Schema.Struct({
+  delta_input_tokens: StoredBurst.fields.delta_input_tokens,
+  delta_cached_tokens: StoredBurst.fields.delta_cached_tokens,
+  delta_cache_write_tokens: StoredBurst.fields.delta_cache_write_tokens,
+  delta_output_tokens: StoredBurst.fields.delta_output_tokens,
+  delta_reasoning_tokens: StoredBurst.fields.delta_reasoning_tokens,
+  turns: StoredBurst.fields.turns,
+}));
 
 interface BurstOrigin {
   readonly id: string;
@@ -170,47 +178,66 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
     return finalReason === undefined ? { status: finalStatus } : { status: finalStatus, reason: finalReason };
   });
 
-  // Store a v2 report's readings and bins, then continue its stream's burst chain.
-  const ingestReport = (report: TelemetryPayloadV2) => Effect.gen(function* () {
-    const stream: ReportStream = { contributorHash, machineId: report.machine_id, provider: report.provider };
+  // Persist the deterministic burst IDs before the cursor. A failed write can be
+  // retried from the old anchor, even when some intervals were already inserted.
+  const writeReport = (stream: ReportStream, report: TelemetryPayloadV2) => Effect.gen(function* () {
+    const readings = report.readings.map(toStreamReading);
     const restart = report.restart && (yield* Effect.promise(() => sha256Hex(contributorHash + JSON.stringify(report))));
-    if (restart) {
-      if (yield* store.hasRestart(restart)) return 0;
-      yield* store.resetChains(stream);
-    }
+    if (restart && (yield* store.hasRestart(restart))) return 0;
     yield* store.insertReadings(stream, report.readings, receivedAt);
     yield* store.upsertBins(stream, report.bins, receivedAt);
-    const chains = yield* store.loadChains(stream);
-    const readings = report.readings.map(toStreamReading);
-    const from = earliestBinMinuteMs(readings, chains);
-    if (from === undefined) {
-      if (restart) yield* store.rememberRestart(restart, receivedAt);
-      return 0;
+    if (restart) {
+      const first = Math.min(...readings.map(r => r.ts_ms), ...report.bins.map(b => Date.parse(b.minute_utc)));
+      yield* store.resetChains(stream, first);
     }
-    const to = floorToMinuteMs(Math.max(...readings.map(r => r.ts_ms)));
-    const built = buildBurstsFromStream({
-      provider: report.provider,
-      machineId: report.machine_id,
-      readings,
-      bins: yield* store.queryBins(stream, from, to),
-      chains,
-    });
+    const chains = yield* store.loadChains(stream);
+    const inputs = { provider: report.provider, machineId: report.machine_id, readings, chains };
+    // Probe only intervals that can close. A sparse backfill may span months.
+    const plan = buildBurstsFromStream({ ...inputs, bins: [] });
+    const ranges = plan.bursts.map(({ payload }) => [
+      floorToMinuteMs(Date.parse(payload.start_ts)), floorToMinuteMs(Date.parse(payload.end_ts)),
+    ] as const);
+    const bins = ranges.length ? yield* store.queryBins(stream, ranges, MAX_BIN_QUERY_ROWS + 1) : [];
+    const built = bins.length ? buildBurstsFromStream({ ...inputs, bins }) : plan;
+    let count = 0;
     for (const burst of built.bursts) {
-      // Keyed by interval, so rebuilding an interval never stores it twice.
+      if (!validTotals(burst.payload) || (bins.length > MAX_BIN_QUERY_ROWS &&
+        floorToMinuteMs(Date.parse(burst.payload.end_ts)) >= bins[MAX_BIN_QUERY_ROWS]!.minute_ms)) {
+        excluded++;
+        continue;
+      }
       const id = `s_${yield* Effect.promise(() => sha256Hex(`${contributorHash}:${report.machine_id}:${burst.key}`))}`;
       yield* recordBurst(burst.payload, { id, schemaVersion: 2, models: burst.models });
+      count++;
     }
-    yield* store.saveChains(stream, built.chains, receivedAt);
+    for (const chain of Object.values(built.chains)) {
+      const prior = chains[chain.anchor.window_type];
+      if (chain === prior) continue;
+      if (!(yield* store.advanceChain(stream, chain, prior?.last_ts_ms ?? null, receivedAt))) {
+        return yield* Effect.fail(busy());
+      }
+    }
     if (restart) yield* store.rememberRestart(restart, receivedAt);
-    return built.bursts.length;
+    return count;
   });
+
+  const busy = () => new StorageError({ operation: "ingestion.write", message: "Concurrent stream update. Retry shortly." });
+  const ingestReport = (report: TelemetryPayloadV2) => {
+    const stream = { contributorHash, machineId: report.machine_id, provider: report.provider };
+    const owner = crypto.randomUUID();
+    return Effect.acquireUseRelease(
+      store.beginWrite(stream, owner),
+      acquired => acquired ? writeReport(stream, report) : Effect.fail(busy()),
+      acquired => acquired ? store.endWrite(stream, owner).pipe(Effect.ignore) : Effect.void,
+    );
+  };
 
   for (let i = 0; i < batch.bursts.length; i++) {
     const payload = batch.bursts[i];
     if (payload === undefined) continue;
 
     if (isReportV2(payload)) {
-      const problem = reportV2Problem(payload);
+      const problem = reportV2Problem(payload, receivedAt);
       if (problem !== undefined) {
         excluded += 1;
         outcomes.push({ index: i, status: "monotonicity_rejected", reason: problem });

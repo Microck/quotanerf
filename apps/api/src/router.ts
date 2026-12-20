@@ -208,6 +208,41 @@ function handleGetRoutes(url: URL): Effect.Effect<Response, never, ApiServices> 
   );
 }
 
+const MAX_INGEST_BODY_BYTES = 512 * 1024;
+
+async function readBoundedText(request: Request, maxBytes: number): Promise<string | null> {
+  const contentLength = Number(request.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) return null;
+  if (request.body === null) {
+    const text = await request.text();
+    return new TextEncoder().encode(text).byteLength > maxBytes ? null : text;
+  }
+  const reader = request.body.getReader();
+  const chunks: Array<Uint8Array> = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
+}
+
 function handlePostRoutes(
   request: Request,
   url: URL,
@@ -223,7 +258,10 @@ function handlePostRoutes(
     }
     return catchIngestErrors(
       Effect.gen(function* () {
-        const bodyText = yield* Effect.promise(() => request.text());
+        const bodyText = yield* Effect.promise(() => readBoundedText(request, MAX_INGEST_BODY_BYTES));
+        if (bodyText === null) {
+          return errorResponse(413, "payload_too_large", "Ingest request exceeds 512 KiB limit.");
+        }
         const res = yield* ingestCommunityBatch(request.headers.get("authorization"), bodyText, () => authLimiter.allow(rateKey));
         return jsonResponse(res, 200);
       }),

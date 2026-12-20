@@ -4,6 +4,7 @@ import { BurstStore, CacheStore, type DailyReportCount } from "./storage.ts";
 import { refreshPrices, sources } from "./catalog.ts";
 
 const DAY = 86_400_000;
+const RAW_TELEMETRY_RETENTION_DAYS = 30;
 const stateKey = "maintenance:v1";
 const State = Schema.fromJsonString(Schema.Struct({
   day: Schema.String,
@@ -63,6 +64,7 @@ export const runMaintenance = Effect.fn("Maintenance.daily")(function* (
   const raw = yield* cache.get(stateKey);
   const previous = raw === null ? null : yield* Schema.decodeUnknownEffect(State)(raw);
   if (previous && previous.day >= day) return;
+  yield* store.purgeRawTelemetry(new Date(scheduledTime - RAW_TELEMETRY_RETENTION_DAYS * DAY).toISOString());
   const rows = yield* store.dailyReportCounts(date(8) + "T00:00:00", date(0) + "T00:00:00");
   const issues = reportIssues(rows, day);
   for (const [key, message] of yield* refreshPrices(new Date(scheduledTime).toISOString(), pages)) issues.set(key, message);

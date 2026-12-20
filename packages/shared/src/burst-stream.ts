@@ -280,16 +280,3 @@ export function buildBurstsFromStream(options: BuildStreamOptions): BuildStreamR
   }
   return { bursts, chains };
 }
-
-/** The earliest minute whose bins the next call may need for the given readings. */
-export function earliestBinMinuteMs(readings: ReadonlyArray<StreamReading>, chains: StreamChains | undefined): number | undefined {
-  let earliest: number | undefined;
-  for (const windowType of WINDOW_TYPES) {
-    const previous = chains?.[windowType];
-    const fresh = readings.filter(r => r.window_type === windowType && (previous === undefined || r.ts_ms > previous.last_ts_ms));
-    if (fresh.length === 0) continue;
-    const start = previous?.anchor.ts_ms ?? Math.min(...fresh.map(r => r.ts_ms));
-    earliest = Math.min(earliest ?? Number.POSITIVE_INFINITY, floorToMinuteMs(start));
-  }
-  return earliest;
-}
