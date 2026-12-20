@@ -291,7 +291,8 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       baseline.push(
         makeStoredBurst({
           id: `base-${i}`,
-          received_at: "2026-12-10T14:26:00Z",
+          start_ts: "2026-12-10T14:05:00Z", end_ts: "2026-12-10T14:25:00Z",
+          bucket_utc: "2026-12-10T14:00:00Z", received_at: "2026-12-10T14:26:00Z",
           contributor_hash: `dev-${i}`,
           delta_pct: 5.0,
           delta_input_tokens: 120_000,
@@ -393,6 +394,9 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     // A generous gap still counts: received 23h after it ended is on time.
     expect(receivedOnTime(report("offline", 30, 23))).toBe(true);
     expect(receivedOnTime(report("offline", 30, 25))).toBe(false);
+    expect(receivedOnTime(report("skew", 1, -10 / 60))).toBe(true);
+    expect(receivedOnTime(report("skew", 1, -11 / 60))).toBe(false);
+    expect(weight([report("future", -48, -49), report("future", 30)])).toBe(0);
     // Receipts after `now` (a rebuild of an earlier hour) and beyond the lookback are ignored.
     expect(weight([report("future", -48), report("future", 1)])).toBe(0);
     expect(weight([report("old", 40 * 24), report("old", 1)])).toBe(0);

@@ -253,6 +253,8 @@ function computeHourlyRow(
 // The hourly cap already bounds an installation to one accepted report per slice.
 // Vote weight is not applied here: new installations and late uploads still reach the charts.
 export function eligibleReports<T extends StoredBurst>(rows: readonly T[], nowIso: string): T[] {
+  // Exclude future buckets before they can influence duplicate and volume filters.
+  rows = rows.filter(row => row.bucket_utc <= nowIso);
   const copies = new Map<string, Set<string>>();
   const sessions = new Map<string, Set<string>>();
   const firstSeen = new Map<string, number>();

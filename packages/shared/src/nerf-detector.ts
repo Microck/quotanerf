@@ -40,6 +40,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * arrive, so they cannot form a baseline.
  */
 export const ON_TIME_RECEIPT_HOURS = 24;
+export const MAX_CLOCK_SKEW_MS = 10 * 60_000;
 /** Distinct days with on-time reports an installation needs to reach full vote weight. */
 export const TENURE_FULL_WEIGHT_DAYS = 7;
 /** Tenure only looks at bursts from this many days back; callers must pass at least this much history. */
@@ -48,7 +49,7 @@ export const TENURE_LOOKBACK_DAYS = 30;
 /** True when the server received the burst within ON_TIME_RECEIPT_HOURS of its end. */
 export function receivedOnTime(row: StoredBurst): boolean {
   const lagMs = Date.parse(row.received_at) - Date.parse(row.end_ts);
-  return Number.isFinite(lagMs) && lagMs <= ON_TIME_RECEIPT_HOURS * 60 * 60 * 1000;
+  return lagMs >= -MAX_CLOCK_SKEW_MS && lagMs <= ON_TIME_RECEIPT_HOURS * 60 * 60 * 1000;
 }
 
 /**
