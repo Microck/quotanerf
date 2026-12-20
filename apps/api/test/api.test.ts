@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import { signReport } from "../../../packages/cli/src/client.ts";
 import { createServer, type Server } from "node:http";
@@ -31,7 +32,8 @@ import {
   runNightlySnapshotExport,
   seedLocalDatabase,
 } from "../src/index.ts";
-import { bootstrapPrices } from "../src/services/catalog.ts";
+import { BurstStore } from "../src/services/storage.ts";
+import { bootstrapPrices, loadCatalog } from "../src/services/catalog.ts";
 import { buildProviderTierSummary, withinSliceBounds } from "../src/services/aggregator.ts";
 import { runMaintenance } from "../src/services/maintenance.ts";
 
@@ -124,9 +126,63 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     expect(eligibleReports(rows,"2026-12-13T00:00:00Z").map(row => row.id)).toEqual(["c10","c12","new12"]);
   });
 
+  it("continues v2 across signed batches, prices each model and exports only bursts alongside v1", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    try {
+      const layer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+      const call = (req: Request) => Effect.runPromise(handleApiRequest(req).pipe(Effect.provide(layer)));
+      const key = generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" }).toString("hex");
+      const send = async (bursts: readonly unknown[]) => {
+        const body = JSON.stringify({ bursts });
+        return call(new Request("http://local/api/v1/ingest", {
+          method: "POST", headers: { authorization: signReport(key, body) }, body,
+        }));
+      };
+      const legacy = makeBurstPayload({ model: "mixed" });
+      const reading = { ts: "2026-12-15T16:05:00Z", window_type: "5h", used_pct: 10,
+        resets_at: legacy.window_resets_at_bucket, plan_tier: legacy.plan_tier };
+      const bin = { minute_utc: "2026-12-15T16:10:00Z", model: "gpt-5.3-codex", reasoning_effort: "high",
+        cli_version: "0.173.0", input_tokens: 10000, cached_tokens: 0, cache_write_tokens: 0,
+        output_tokens: 1000, reasoning_tokens: 0, turns: 1 };
+      const base = { schema_version: 2, provider: legacy.provider, machine_id: legacy.machine_id };
+      const first = { ...base, restart: true, readings: [reading], bins: [bin] };
+      const second = { ...base, readings: [{ ...reading, ts: "2026-12-15T16:15:00Z", used_pct: 15 }],
+        bins: [{ ...bin, model: "gpt-5.4-mini" }] };
+      expect((await send([{ ...first, bins: [{ ...bin, prompt: "forbidden" }] }])).status).toBe(400);
+      expect((await decodeResponse(await send([legacy, first]), IngestResponse)).outcomes).toHaveLength(2);
+      expect(await decodeResponse(await send([second]), IngestResponse)).toMatchObject({ accepted: 1 });
+      expect((await send([second])).status).toBe(200);
+      expect((await send([first])).status).toBe(200);
+      expect(sqlite.db.prepare("SELECT anchor_used_pct FROM burst_chains").get()).toEqual({ anchor_used_pct: 15 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM token_bins").get()).toEqual({ n: 2 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM quota_readings").get()).toEqual({ n: 2 });
+      const priced = await Effect.runPromise(Effect.gen(function* () {
+        const store = yield* BurstStore;
+        const rows = yield* store.queryBursts({});
+        expect(rows).toHaveLength(2);
+        return (yield* loadCatalog()).priced(rows);
+      }).pipe(Effect.provide(layer)));
+      expect(priced).toHaveLength(1);
+      expect(priced[0]).toMatchObject({ schema_version: 2, delta_pct: 5, delta_input_tokens: 20000,
+        rates: { inputPer1M: 1.625, outputPer1M: 9.75 } });
+      await Effect.runPromise(runNightlySnapshotExport("2026-12-15").pipe(Effect.provide(layer)));
+      for (const ext of ["json", "csv"]) {
+        const res = await call(new Request("http://local/api/v1/snapshots/2026-12-15." + ext));
+        expect(res.status).toBe(200);
+        const snapshot = await res.text();
+        expect(snapshot).toContain("20000");
+        expect(snapshot).not.toMatch(/minute_utc|used_pct|machine_id|gpt-5.4-mini|16:10:00/);
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("enforces signed reports, Sybil 1-vote/hr cap, overlap filtering, strict allowlist, and immediate 1-person summaries", async () => {
     const sqlite = createSqliteBurstStore(":memory:");
 
+    // Keep these synthetic intervals inside the 48-hour overlap lookback.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-15T20:00:00Z") });
     try {
       const appLayer = Layer.mergeAll(
         sqlite.layer,
@@ -326,6 +382,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       );
       expect(redirectedIngest.accepted).toBe(1);
     } finally {
+      vi.useRealTimers();
       sqlite.close();
     }
   });

@@ -1,38 +1,52 @@
 import { Effect } from "effect";
 import {
+  buildBurstsFromStream,
   classifyIncomingBurst,
   decodeStrictBatchJson,
+  earliestBinMinuteMs,
+  floorToMinuteMs,
   floorToUtcHourIso,
   formatUtcIso,
   isPlanTierForProvider,
+  isReportV2,
+  reportV2Problem,
   sha256Hex,
   serializeCanonicalTelemetryPayload,
+  toStreamReading,
+  type BurstInput,
+  type BurstModelUsage,
   type ExistingBurstInterval,
   type IngestBurstOutcome,
   type StoredBurst,
-  type TelemetryPayload,
+  type TelemetryPayloadV2,
 } from "@quotanerf/shared";
-import { AuthError, BurstStore } from "./storage.ts";
+import { AuthError, BurstStore, type ReportStream } from "./storage.ts";
 
 const SIGNATURE_MAX_SKEW_MS = 10 * 60 * 1000;
 const SYBIL_CAP_REASON =
   "Sybil cap: at most 1 accepted vote per contributor per (provider, plan_tier, window_type, hour)";
 
+interface BurstOrigin {
+  readonly id: string;
+  readonly schemaVersion: 1 | 2;
+  readonly models?: ReadonlyArray<BurstModelUsage> | undefined;
+}
+
 function toStoredBurst(
-  id: string,
+  origin: BurstOrigin,
   contributorHash: string,
   status: StoredBurst["status"],
   receivedAt: string,
   canonicalBucketUtc: string,
   canonicalResetsBucket: string,
-  payload: TelemetryPayload,
+  payload: BurstInput,
 ): StoredBurst {
-  return {
-    id,
+  const stored: StoredBurst = {
+    id: origin.id,
     contributor_hash: contributorHash,
     status,
     received_at: receivedAt,
-    schema_version: payload.schema_version,
+    schema_version: origin.schemaVersion,
     provider: payload.provider,
     plan_tier: payload.plan_tier,
     model: payload.model,
@@ -52,6 +66,7 @@ function toStoredBurst(
     delta_reasoning_tokens: payload.delta_reasoning_tokens,
     turns: payload.turns,
   };
+  return origin.models === undefined ? stored : { ...stored, models: origin.models };
 }
 
 /**
@@ -92,20 +107,8 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
   let excluded = 0;
   const outcomes: Array<IngestBurstOutcome> = [];
 
-  for (let i = 0; i < batch.bursts.length; i++) {
-    const payload = batch.bursts[i];
-    if (payload === undefined) continue;
-
-    if (!isPlanTierForProvider(payload.provider, payload.plan_tier)) {
-      excluded += 1;
-      outcomes.push({
-        index: i,
-        status: "monotonicity_rejected",
-        reason: `plan_tier ${payload.plan_tier} does not belong to ${payload.provider}`,
-      });
-      continue;
-    }
-
+  // Classify and store one burst, whether a v1 client or this server built it.
+  const recordBurst = (payload: BurstInput, origin: BurstOrigin) => Effect.gen(function* () {
     const endMs = Date.parse(payload.end_ts);
     const resetsMs = Date.parse(payload.window_resets_at_bucket);
     const canonicalBucketUtc = Number.isNaN(endMs) ? payload.bucket_utc : floorToUtcHourIso(new Date(endMs));
@@ -130,13 +133,8 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
     const classified = classifyIncomingBurst(payload, recentIntervals);
     let finalStatus = classified.status;
     let finalReason = classified.reason;
-
-    // The row is also the retry receipt, scoped to this contributor for its retention period.
-    const receipt = yield* Effect.promise(() =>
-      sha256Hex(`${contributorHash}:${serializeCanonicalTelemetryPayload(payload)}`),
-    );
     const stored = toStoredBurst(
-      `b_${receipt}`,
+      origin,
       contributorHash,
       finalStatus,
       receivedAt,
@@ -169,12 +167,80 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
     if (finalStatus === "accepted") accepted += 1;
     else if (finalStatus === "web_bleed_diagnostic") diagnostics += 1;
     else excluded += 1;
+    return finalReason === undefined ? { status: finalStatus } : { status: finalStatus, reason: finalReason };
+  });
 
-    outcomes.push(
-      finalReason !== undefined
-        ? { index: i, status: finalStatus, reason: finalReason }
-        : { index: i, status: finalStatus },
+  // Store a v2 report's readings and bins, then continue its stream's burst chain.
+  const ingestReport = (report: TelemetryPayloadV2) => Effect.gen(function* () {
+    const stream: ReportStream = { contributorHash, machineId: report.machine_id, provider: report.provider };
+    const restart = report.restart && (yield* Effect.promise(() => sha256Hex(contributorHash + JSON.stringify(report))));
+    if (restart) {
+      if (yield* store.hasRestart(restart)) return 0;
+      yield* store.resetChains(stream);
+    }
+    yield* store.insertReadings(stream, report.readings, receivedAt);
+    yield* store.upsertBins(stream, report.bins, receivedAt);
+    const chains = yield* store.loadChains(stream);
+    const readings = report.readings.map(toStreamReading);
+    const from = earliestBinMinuteMs(readings, chains);
+    if (from === undefined) {
+      if (restart) yield* store.rememberRestart(restart, receivedAt);
+      return 0;
+    }
+    const to = floorToMinuteMs(Math.max(...readings.map(r => r.ts_ms)));
+    const built = buildBurstsFromStream({
+      provider: report.provider,
+      machineId: report.machine_id,
+      readings,
+      bins: yield* store.queryBins(stream, from, to),
+      chains,
+    });
+    for (const burst of built.bursts) {
+      // Keyed by interval, so rebuilding an interval never stores it twice.
+      const id = `s_${yield* Effect.promise(() => sha256Hex(`${contributorHash}:${report.machine_id}:${burst.key}`))}`;
+      yield* recordBurst(burst.payload, { id, schemaVersion: 2, models: burst.models });
+    }
+    yield* store.saveChains(stream, built.chains, receivedAt);
+    if (restart) yield* store.rememberRestart(restart, receivedAt);
+    return built.bursts.length;
+  });
+
+  for (let i = 0; i < batch.bursts.length; i++) {
+    const payload = batch.bursts[i];
+    if (payload === undefined) continue;
+
+    if (isReportV2(payload)) {
+      const problem = reportV2Problem(payload);
+      if (problem !== undefined) {
+        excluded += 1;
+        outcomes.push({ index: i, status: "monotonicity_rejected", reason: problem });
+        continue;
+      }
+      const built = yield* ingestReport(payload);
+      outcomes.push({
+        index: i,
+        status: "accepted",
+        reason: `stored ${payload.readings.length} readings and ${payload.bins.length} bins, built ${built} bursts`,
+      });
+      continue;
+    }
+
+    if (!isPlanTierForProvider(payload.provider, payload.plan_tier)) {
+      excluded += 1;
+      outcomes.push({
+        index: i,
+        status: "monotonicity_rejected",
+        reason: `plan_tier ${payload.plan_tier} does not belong to ${payload.provider}`,
+      });
+      continue;
+    }
+
+    // The row is also the retry receipt, scoped to this contributor for its retention period.
+    const receipt = yield* Effect.promise(() =>
+      sha256Hex(`${contributorHash}:${serializeCanonicalTelemetryPayload(payload)}`),
     );
+    const result = yield* recordBurst(payload, { id: `b_${receipt}`, schemaVersion: 1 });
+    outcomes.push({ index: i, ...result });
   }
 
   return { accepted, diagnostics, excluded, outcomes };

@@ -1,6 +1,10 @@
 import { Context, Effect, Schema } from "effect";
 import type {
   ExistingBurstInterval,
+  QuotaReading,
+  StreamBin,
+  StreamChains,
+  TokenMinuteBin,
   NerfAlert,
   PlanTier,
   Provider,
@@ -51,6 +55,13 @@ export interface DailyReportCount {
   readonly rejected: number;
 }
 
+/** One installation's v2 data for one provider. */
+export interface ReportStream {
+  readonly contributorHash: string;
+  readonly machineId: string;
+  readonly provider: Provider;
+}
+
 export interface BurstStoreInterface {
   readonly priceRevisions: () => Effect.Effect<readonly { readonly day: string; readonly rates: string }[], StorageError>;
   readonly addPriceRevision: (day: string, rates: string) => Effect.Effect<void, StorageError>;
@@ -77,6 +88,16 @@ export interface BurstStoreInterface {
     | { readonly kind: "replayed"; readonly previousStatus: StoredBurst["status"] },
     StorageError
   >;
+  /** Stores readings, ignoring exact repeats. */
+  readonly insertReadings: (stream: ReportStream, readings: ReadonlyArray<QuotaReading>, receivedAt: string) => Effect.Effect<void, StorageError>;
+  /** Stores bins. A repeated bin replaces the earlier copy, so retries never add tokens twice. */
+  readonly upsertBins: (stream: ReportStream, bins: ReadonlyArray<TokenMinuteBin>, receivedAt: string) => Effect.Effect<void, StorageError>;
+  readonly queryBins: (stream: ReportStream, fromMinuteMs: number, toMinuteMs: number) => Effect.Effect<ReadonlyArray<StreamBin>, StorageError>;
+  readonly loadChains: (stream: ReportStream) => Effect.Effect<StreamChains, StorageError>;
+  readonly saveChains: (stream: ReportStream, chains: StreamChains, updatedAt: string) => Effect.Effect<void, StorageError>;
+  readonly hasRestart: (receipt: string) => Effect.Effect<boolean, StorageError>;
+  readonly rememberRestart: (receipt: string, receivedAt: string) => Effect.Effect<void, StorageError>;
+  readonly resetChains: (stream: ReportStream) => Effect.Effect<void, StorageError>;
   readonly queryBursts: (slice: BurstQuerySlice) => Effect.Effect<ReadonlyArray<StoredBurst>, StorageError>;
   readonly upsertHourlyAggregates: (rows: readonly HourlyAggregateRow[], pricingVersion: string) => Effect.Effect<void, StorageError>;
   readonly queryHourlyAggregates: (params: {
