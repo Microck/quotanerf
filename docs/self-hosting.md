@@ -16,7 +16,7 @@ the [alchemy stack](../alchemy.run.ts) provisions a [worker](../apps/api/src/wor
 start with a fresh installation. use your own worker's https origin in place of the example below. enabling sharing starts scheduled uploads.
 
 ```sh
-npx -y quotanerf share enable --api-url https://your-worker.example --updates off
+npx -y quotanerf@<version> share enable --api-url https://your-worker.example --updates off
 ```
 
-check `npx -y quotanerf --dry-run` for the destination and `npx -y quotanerf share status` for collection status. the npm package still comes from the public registry. signed binary updates are a separate [release process](collector-releases.md). deploying the dashboard alone doesn't produce signed collectors.
+replace `<version>` with the release you reviewed and pin later commands to it, for example `npx -y quotanerf@<version> share status`. check `--dry-run` for the destination and `share status` for collection status. the npm package still comes from the public registry. signed binary updates are a separate [release process](collector-releases.md). deploying the dashboard alone doesn't produce signed collectors.

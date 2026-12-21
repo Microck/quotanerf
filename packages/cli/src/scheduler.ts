@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { accessSync, constants as fsConstants } from "node:fs";
-import { chmod, copyFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { accessSync, createReadStream, constants as fsConstants } from "node:fs";
+import { chmod, copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { Option, Schema } from "effect";
 import type { CliPaths } from "./paths.ts";
+import { CLI_VERSION } from "./version.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -56,6 +58,16 @@ function stripEphemeralPathEntries(envPath: string): string {
     .join(sep);
 }
 
+/** The installed scheduled launcher, the trust anchor for signed collector updates. */
+export function launcherPath(paths: CliPaths): string {
+  return path.join(paths.dataDir, "quotanerf-sync" + (process.platform === "win32" ? ".exe" : ""));
+}
+
+/** Status line hooks pass both directories on every platform. See runner/claude_status.go. */
+export function hookInvocation(paths: CliPaths): ReadonlyArray<string> {
+  return [launcherPath(paths), paths.configDir, paths.dataDir];
+}
+
 /**
  * Resolve a self-contained runnable command for OS schedulers (launchd, systemd --user,
  * Windows Task Scheduler) that do not inherit interactive shell profiles or temporary npx PATHs.
@@ -71,7 +83,7 @@ export function resolveSchedulerInvocation(paths: CliPaths, options?: ResolveSch
   const ext = process.platform === "win32" ? ".exe" : "";
   const name = `sync-${process.platform}-${process.arch}${ext}`;
   const source = options?.source ?? fileURLToPath(new URL(name, import.meta.url));
-  const destination = path.join(paths.dataDir, "quotanerf-sync" + ext);
+  const destination = launcherPath(paths);
   return {
     argv: process.platform === "win32" ? [destination] : [destination, paths.configDir, paths.dataDir],
     envPath: cleanEnvPath,
@@ -220,8 +232,11 @@ export async function writeSchedulerFiles(
   paths: CliPaths,
   invocation: SchedulerInvocation,
   artifact: SchedulerArtifact,
+  options?: { readonly keepRunner?: boolean },
 ): Promise<void> {
-  await refreshScheduledRunner(paths, invocation);
+  if (options?.keepRunner !== true) {
+    await refreshScheduledRunner(paths, invocation);
+  }
   for (const file of artifact.files) {
     await mkdir(path.dirname(file.path), { recursive: true });
     await writeFile(file.path, file.content, "utf8");
@@ -239,11 +254,73 @@ export async function refreshScheduledRunner(paths: CliPaths, invocation: Schedu
     try {
       await copyFile(source, staging);
       await chmod(staging, 0o700);
+      const sha256 = await sha256File(staging);
       await rename(staging, destination);
+      if (sha256 !== undefined) await writeLauncherManifest(paths, { version: CLI_VERSION, sha256 });
     } finally {
       await rm(staging, { force: true });
     }
   }
+}
+
+const LauncherManifest = Schema.fromJsonString(Schema.Struct({ version: Schema.String, sha256: Schema.String }));
+
+function launcherManifestFile(paths: CliPaths) {
+  return path.join(paths.dataDir, "quotanerf-sync.version.json");
+}
+
+async function writeLauncherManifest(paths: CliPaths, manifest: { readonly version: string; readonly sha256: string }) {
+  const file = launcherManifestFile(paths);
+  const staging = file + "." + randomUUID();
+  try {
+    await writeFile(staging, JSON.stringify(manifest) + "\n", { mode: 0o600 });
+    await rename(staging, file);
+  } finally {
+    await rm(staging, { force: true });
+  }
+}
+
+export async function sha256File(file: string): Promise<string | undefined> {
+  const hash = createHash("sha256");
+  try {
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+  } catch {
+    return undefined;
+  }
+  return hash.digest("hex");
+}
+
+export interface InstalledLauncher {
+  readonly path: string;
+  readonly installed: boolean;
+  readonly sha256?: string | undefined;
+  /** Known only when this CLI's installer recorded the exact file that is installed. */
+  readonly version?: string | undefined;
+}
+
+/**
+ * Describe the scheduled launcher without running it. Installs from QuotaNerf 0.1.23
+ * and earlier have no manifest, and a replaced file no longer matches its manifest.
+ */
+export async function readInstalledLauncher(paths: CliPaths): Promise<InstalledLauncher> {
+  const file = launcherPath(paths);
+  const sha256 = await sha256File(file);
+  if (sha256 === undefined) return { path: file, installed: false };
+  const manifest = Schema.decodeUnknownOption(LauncherManifest)(await readFile(launcherManifestFile(paths), "utf8").catch(() => ""));
+  const version = Option.isSome(manifest) && manifest.value.sha256 === sha256 ? manifest.value.version : undefined;
+  return { path: file, installed: true, sha256, version };
+}
+
+const UpdateSelection = Schema.fromJsonString(Schema.Struct({
+  Active: Schema.optionalKey(Schema.Struct({ Version: Schema.String })),
+}));
+
+/** The signed release the scheduled launcher activated, if any. See runner/update.go. */
+export async function readActiveRelease(paths: CliPaths): Promise<string | undefined> {
+  const raw = await readFile(path.join(paths.dataDir, "updates.json"), "utf8").catch(() => "");
+  const selection = Schema.decodeUnknownOption(UpdateSelection)(raw);
+  const version = Option.isSome(selection) ? selection.value.Active?.Version : undefined;
+  return version === undefined || version === "" ? undefined : version;
 }
 
 export async function installScheduledRunner(
@@ -252,6 +329,7 @@ export async function installScheduledRunner(
     readonly dryRun?: boolean;
     readonly platform?: SchedulerPlatform;
     readonly invocation?: SchedulerInvocation;
+    readonly keepRunner?: boolean;
   },
 ): Promise<{ readonly artifact: SchedulerArtifact; readonly activated: boolean }> {
   const platform = options?.platform ?? detectSchedulerPlatform();
@@ -262,7 +340,7 @@ export async function installScheduledRunner(
     return { artifact, activated: false };
   }
 
-  await writeSchedulerFiles(paths, invocation, artifact);
+  await writeSchedulerFiles(paths, invocation, artifact, { keepRunner: options?.keepRunner === true });
 
   const [cmd, ...args] = artifact.enableCommand;
   if (cmd === undefined) return { artifact, activated: false };

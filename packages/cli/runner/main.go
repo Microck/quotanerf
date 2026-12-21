@@ -295,6 +295,10 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "--claude-status" {
+		claudeStatusHook(os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--agy-status" {
 		if exe, err := os.Executable(); err == nil {
 			recordAgyPlan(filepath.Dir(exe), os.Stdin)

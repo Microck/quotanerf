@@ -100,8 +100,12 @@ func fetch(client *http.Client, url string) (io.ReadCloser, error) {
 	return resp.Body, nil
 }
 
+func updatesOff(c Config) bool {
+	return c.AutoUpdates != nil && !*c.AutoUpdates
+}
+
 func (s *updateState) check(dir, origin string, c Config) release {
-	if !c.SharingEnabled || (c.AutoUpdates != nil && !*c.AutoUpdates) || time.Since(s.Checked) < 24*time.Hour {
+	if !c.SharingEnabled || updatesOff(c) || time.Since(s.Checked) < 24*time.Hour {
 		return release{}
 	}
 	s.Checked = time.Now().UTC()
@@ -159,7 +163,15 @@ func (r release) launch(dir string) (bool, error) {
 
 // The scheduler always starts the original executable, even on Windows where
 // a running binary cannot be overwritten. Activate by replacing one state file.
+//
+// With updates off, run the installed launcher's own collector and ignore any
+// release activated earlier. Keep updates.json untouched: clearing Active would
+// also need clearing Highest, which guards against replayed older releases.
+// Turning updates back on resumes the same signed release.
 func scheduled(dir, origin string, c Config, collect func() error) error {
+	if updatesOff(c) {
+		return collect()
+	}
 	file := filepath.Join(dir, "updates.json")
 	var s updateState
 	if readJSON(file, &s) != nil {

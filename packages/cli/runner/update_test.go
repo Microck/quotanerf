@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -99,13 +100,25 @@ func TestSignedUpdates(t *testing.T) {
 	if requests != 1 {
 		t.Fatal("daily limit ignored")
 	}
+	// Updates off runs the launcher's own collector, not the activated release,
+	// and keeps the selection so turning updates on resumes it.
+	selection, _ := os.ReadFile(filepath.Join(dir, "updates.json"))
+	cfg.AutoUpdates = &off
+	check()
+	if kept, _ := os.ReadFile(filepath.Join(dir, "updates.json")); fallback != 3 || !bytes.Equal(kept, selection) {
+		t.Fatalf("launched a downloaded release with updates off: fallback %d", fallback)
+	}
+	cfg.AutoUpdates = nil
+	if check().Active != current || fallback != 3 {
+		t.Fatal("did not resume the activated release")
+	}
 	advance := func() { s.Checked = time.Now().Add(-25 * time.Hour); write("updates.json", s) }
 	advance()
 	broken := []byte("invalid executable")
 	current = signed("0.1.11", broken)
 	files.HandleFunc("/"+current.SHA256+".bin", func(w http.ResponseWriter, _ *http.Request) { w.Write(broken) })
 	s = check()
-	if s.Active.Version != "0.1.10" || fallback != 2 || s.Highest != "0.1.11" {
+	if s.Active.Version != "0.1.10" || fallback != 3 || s.Highest != "0.1.11" {
 		t.Fatalf("rollback failed: %+v", s)
 	}
 	advance()
@@ -125,10 +138,12 @@ func TestSignedUpdates(t *testing.T) {
 	if check().Active != s.Active {
 		t.Fatal("accepted wrong binary")
 	}
+	// Linux refuses to rewrite an executable in place while it may still be mapped.
+	os.Remove(s.Active.path(dir))
 	if err := os.WriteFile(s.Active.path(dir), broken, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if check().Active.Version != "" || fallback != 3 {
+	if check().Active.Version != "" || fallback != 4 {
 		t.Fatal("did not recover from damaged collector")
 	}
 }
