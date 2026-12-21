@@ -1134,6 +1134,44 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       sqlite.close();
     }
   });
+
+  it("keeps daily model-cost fitting off cold GET /summary and avoids caching empty model_costs before cron runs", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-20T03:00:00Z"));
+    try {
+      const nowIso = "2026-12-20T03:00:00Z";
+      // Six contributors completing a full UTC day on 2026-12-19.
+      const rows = ["a", "b", "c", "d", "e", "f"].map((id, i) =>
+        timedRun(id, "2026-12-19T12:00:00Z", i, 128_000),
+      );
+      insertStoredRuns(sqlite, rows);
+
+      // 1. Cold GET /api/v1/dashboard/summary must NOT fit daily model costs or poison timeseries cache.
+      const summaryRes = await Effect.runPromise(
+        handleApiRequest(new Request("http://local/api/v1/dashboard/summary")).pipe(Effect.provide(appLayer)),
+      );
+      expect(summaryRes.status).toBe(200);
+
+      // 2. Cold getTimeseries (including 90d) returns empty model_costs without caching [] for 30 minutes.
+      const cold90d = await Effect.runPromise(
+        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "90d", nowIso }).pipe(Effect.provide(appLayer)),
+      );
+      expect(cold90d.model_costs).toEqual([]);
+
+      // 3. Once the hourly cron runs, 90d immediately serves the fitted model_costs without waiting 30m.
+      await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      const warm90d = await Effect.runPromise(
+        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "90d", nowIso }).pipe(Effect.provide(appLayer)),
+      );
+      expect(warm90d.model_costs?.length ?? 0).toBeGreaterThan(0);
+      expect(warm90d.model_costs?.at(-1)?.day).toBe("2026-12-19");
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
 });
 
 // Input-only Codex run: implied limit = input tokens * $2.50/1M / delta_pct * 100.

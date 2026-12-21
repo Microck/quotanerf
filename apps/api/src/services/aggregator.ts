@@ -71,6 +71,27 @@ const fitDailyCosts = Effect.fn("Aggregator.fitDailyCosts")(function* (
   return result;
 });
 
+const resolveDailyCosts = Effect.fn("Aggregator.resolveDailyCosts")(function* (
+  cache: CacheStoreInterface,
+  costs: Map<string, readonly ModelCostDay[] | null>,
+  catalog: Effect.Success<ReturnType<typeof loadCatalog>>,
+  provider: Provider,
+  window: WindowType,
+  now: string,
+  grouped: ReturnType<typeof groupBySlice>,
+  shouldFit: boolean,
+) {
+  const group = provider + "|" + window;
+  if (costs.has(group)) return costs.get(group) ?? null;
+  const costCacheKey = costKey(catalog.version, provider, window, now);
+  const daily = yield* cachedCosts(cache, costCacheKey);
+  const resolved = daily ?? (shouldFit
+    ? yield* fitDailyCosts(cache, costCacheKey, catalog, provider, window, now, grouped)
+    : null);
+  costs.set(group, resolved);
+  return resolved;
+});
+
 function costRange(points: readonly ModelCostDay[], plan: PlanTier, range: TimeRange, now: string) {
   const since = shiftIsoHours(costCloseDay(now) + "T00:00:00Z", -24 * rangeDays(range)).slice(0, 10);
   return points.filter(p => p.plan_tier === plan && p.day >= since);
@@ -530,11 +551,13 @@ function readCachedJson<T>(
 export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")(function* (
   nowIso?: string,
   loaded?: Effect.Success<ReturnType<typeof loadCatalog>>,
+  options?: { readonly fitModelCosts?: boolean },
 ) {
   const store = yield* BurstStore;
   const cache = yield* CacheStore;
   const catalog = loaded ?? (yield* loadCatalog());
   const webhook = yield* AlertWebhook;
+  const shouldFitCosts = options?.fitModelCosts !== false;
 
   const ts = nowIso ?? formatUtcIso();
   const since30d = shiftIsoHours(ts, -30 * 24);
@@ -550,7 +573,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
   const summaries: Array<ProviderTierSummary> = [];
   const activeAlerts: Array<NerfAlert> = [];
   const cacheWrites: Array<{ readonly key: string; readonly value: string; readonly ttl: number }> = [];
-  const costs = new Map<string, readonly ModelCostDay[]>();
+  const costs = new Map<string, readonly ModelCostDay[] | null>();
   let hourlyRowsWritten = 0;
   let slicesProcessed = 0;
 
@@ -643,36 +666,33 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
         ttl: 7200,
       });
 
-      const group = tierMeta.provider + "|" + windowType;
-      if (!costs.has(group)) {
-        const costCacheKey = costKey(catalog.version, tierMeta.provider, windowType, ts);
-        const daily = yield* cachedCosts(cache, costCacheKey);
-        costs.set(group, daily ?? (yield* fitDailyCosts(
-          cache, costCacheKey, catalog, tierMeta.provider, windowType, ts, burstsBySlice,
-        )));
-      }
-      for (const range of ["7d", "30d"] as const) {
-        const cutoff = shiftIsoHours(ts, -rangeDays(range) * 24);
-        const rangeRows = rows.filter((r) => r.bucket_utc >= cutoff);
-        const rangeBursts = sliceBursts.filter((b) => b.bucket_utc >= cutoff);
-        const tsResp: TimeseriesResponse = {
-          provider: tierMeta.provider,
-          plan_tier: tierMeta.tier,
-          window_type: windowType,
-          range,
-          generated_at: ts,
-          pricing_version: catalog.version,
-          model_costs: costRange(costs.get(group)!, tierMeta.tier, range, ts),
-          points: rangeRows.map(toTimeseriesPoint),
-          beta_current: summary.beta_q25,
-          beta_baseline_7d: summary.beta_baseline_7d,
-          verbosity: [...buildVerbosityTrends(rangeBursts)],
-        };
-        cacheWrites.push({
-          key: cacheKeyTimeseries(catalog.version, tierMeta.provider, tierMeta.tier, windowType, range),
-          value: JSON.stringify(tsResp),
-          ttl: 7200,
-        });
+      const dailyCosts = yield* resolveDailyCosts(
+        cache, costs, catalog, tierMeta.provider, windowType, ts, burstsBySlice, shouldFitCosts,
+      );
+      if (dailyCosts !== null) {
+        for (const range of ["7d", "30d"] as const) {
+          const cutoff = shiftIsoHours(ts, -rangeDays(range) * 24);
+          const rangeRows = rows.filter((r) => r.bucket_utc >= cutoff);
+          const rangeBursts = sliceBursts.filter((b) => b.bucket_utc >= cutoff);
+          const tsResp: TimeseriesResponse = {
+            provider: tierMeta.provider,
+            plan_tier: tierMeta.tier,
+            window_type: windowType,
+            range,
+            generated_at: ts,
+            pricing_version: catalog.version,
+            model_costs: costRange(dailyCosts, tierMeta.tier, range, ts),
+            points: rangeRows.map(toTimeseriesPoint),
+            beta_current: summary.beta_q25,
+            beta_baseline_7d: summary.beta_baseline_7d,
+            verbosity: [...buildVerbosityTrends(rangeBursts)],
+          };
+          cacheWrites.push({
+            key: cacheKeyTimeseries(catalog.version, tierMeta.provider, tierMeta.tier, windowType, range),
+            value: JSON.stringify(tsResp),
+            ttl: 7200,
+          });
+        }
       }
     }
   }
@@ -827,7 +847,7 @@ export const getDashboardSummary = Effect.fn("Aggregator.getDashboardSummary")(f
     readCachedJson(cache, summaryKey(catalog.version), SummaryJsonCodec),
     store.providerActivity(shiftIsoHours(now, -24), now),
   ], { concurrency: 2 });
-  const estimates = cached ?? (yield* runHourlyAggregation(undefined, catalog)).summaryPayload;
+  const estimates = cached ?? (yield* runHourlyAggregation(undefined, catalog, { fitModelCosts: false })).summaryPayload;
   return { ...estimates, activity_24h };
 });
 
@@ -903,7 +923,10 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
     beta_baseline_7d: summary.beta_baseline_7d,
     verbosity: [...buildVerbosityTrends(bursts)],
   };
-  yield* cache.put(key, JSON.stringify(response), 1800);
+  // Avoid pinning empty model_costs for 30m before the hourly cron populates daily costs.
+  if (daily !== null) {
+    yield* cache.put(key, JSON.stringify(response), 1800);
+  }
   return response;
 });
 

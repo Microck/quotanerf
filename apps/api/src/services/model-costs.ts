@@ -23,8 +23,14 @@ export function costCloseDay(asOf: string) {
   return new Date(Date.parse(asOf) - COST_CLOSE_GRACE_HOURS * HOUR).toISOString().slice(0, 10);
 }
 
-function quantile(values: number[], q: number) {
-  return values.sort((a, b) => a - b)[Math.floor(values.length * q)]!;
+function quantile(values: readonly number[], q: number) {
+  const sorted = [...values].sort((a, b) => a - b);
+  if (sorted.length === 0) return 0;
+  const pos = (sorted.length - 1) * q;
+  const low = Math.floor(pos);
+  const high = Math.ceil(pos);
+  const base = sorted[low]!;
+  return low === high ? base : base + (sorted[high]! - base) * (pos - low);
 }
 
 // One equation per quota reading pair. Collapse effort bins before constructing

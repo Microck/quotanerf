@@ -126,4 +126,18 @@ describe("daily model costs", () => {
     expect(latest.changes?.background_share).not.toBeNull();
     expect(latest.shadow_alerts.map((a) => a.kind)).toEqual(["partial"]);
   });
+  it("interpolates P90 background share instead of taking the max on 5-10 day histories", () => {
+    // 6 historical background days: 5 quiet days (0% shifted) and 1 noisy day (40% shifted).
+    // With Math.floor(len * 0.9), P90 collapsed to the single max (0.40) and suppressed a real partial rollout.
+    const rows = history(8).map((r) => {
+      const day = r.bucket_utc.slice(0, 10);
+      const id = Number(r.contributor_hash.slice(8));
+      // Spike 8 of 20 contributors on one historical day (2026-11-26) so history has 1 noisy day out of 6.
+      if (day === "2026-11-26" && id < 8) return { ...r, delta_pct: r.delta_pct * 1.4 };
+      return r;
+    });
+    const latest = run(rows);
+    expect(latest.changes?.background_share).not.toBeNull();
+    expect(latest.changes!.background_share!).toBeLessThan(0.4);
+  });
 });

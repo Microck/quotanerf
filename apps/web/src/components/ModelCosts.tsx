@@ -6,7 +6,7 @@ const pct = (v: number) => Number(v.toPrecision(3)) + "%";
 export function ModelCosts({ days }: { days: readonly ModelCostDay[] }) {
   const [selected, setSelected] = useState("");
   const latest = days.at(-1);
-  if (!latest) return <p className="py-3 text-sm">Waiting for five contributors on a complete UTC day.</p>;
+  if (!latest) return <p className="py-3 text-sm">Waiting for five contributors on a complete UTC day (updated hourly).</p>;
   const cells = new Map<string, { day: string; cost: ModelCostDay["costs"][number] }[]>();
   for (const { day, costs } of days)
     for (const cost of costs) {
@@ -17,7 +17,7 @@ export function ModelCosts({ days }: { days: readonly ModelCostDay[] }) {
     }
   const active = cells.has(selected) ? selected : cells.keys().next().value;
   const series = active ? cells.get(active)! : [];
-  const max = Math.max(...series.map((p) => p.cost.high));
+  const max = Math.max(0, ...series.map((p) => p.cost.high));
   return (
     <section className="my-4 text-[13px]">
       <h3 className="font-semibold">Model costs · experimental</h3>
@@ -91,13 +91,13 @@ export function ModelCosts({ days }: { days: readonly ModelCostDay[] }) {
                         <span
                           className="absolute h-full bg-current/25"
                           style={{
-                            left: (100 * cost.low) / max + "%",
-                            width: (100 * (cost.high - cost.low)) / max + "%",
+                            left: (max > 0 ? (100 * cost.low) / max : 0) + "%",
+                            width: (max > 0 ? (100 * (cost.high - cost.low)) / max : 0) + "%",
                           }}
                         />
                         <span
                           className="absolute h-full border-l-2"
-                          style={{ left: (100 * cost.pct_per_1m) / max + "%" }}
+                          style={{ left: (max > 0 ? (100 * cost.pct_per_1m) / max : 0) + "%" }}
                         />
                       </div>
                     </td>
