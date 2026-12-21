@@ -2061,22 +2061,18 @@ describe("Account tag", () => {
     expect(claudeIdentifierFromStatus(JSON.stringify({ loggedIn: false, orgId: "x" }))).toBeUndefined();
   });
 
-  it("tags Antigravity usage only while the status-line reset matches", () => {
-    const tag = accountTag("antigravity", "2027-01-02T00:00:00Z", ["private@example.com"]) ?? "";
-    expect(tag).toMatch(/^[a-f0-9]{64}$/);
+  it("applies Antigravity status-line plan only while the weekly reset matches without emitting an email-derived tag", () => {
     const usage = (reset: string) => JSON.stringify({ command: { data: { groups: [{ buckets: [
       { id: "gemini-weekly", remaining_fraction: 0.5, reset_time: reset },
       { id: "gemini-5h", remaining_fraction: 0.9, reset_time: "2027-01-01T03:00:00Z" },
     ] }] } } });
-    const cached = { tier: "google_ai_pro_20" as const, reset: "2027-01-02T00:00:00Z", account_tag: tag };
-    expect(parseAgyUsageOutput(usage("2027-01-02T00:00:00.000Z"), "2027-01-01T00:00:00Z", "1.5.32", cached)
-      .map(q => q.account_tag)).toEqual([tag, tag]);
-    expect(parseAgyUsageOutput(usage("2027-01-03T00:00:00Z"), "2027-01-01T00:00:00Z", "1.5.32", cached)
-      .map(q => q.account_tag)).toEqual([undefined, undefined]);
-    const ambiguous = { tier: "google_ai_ultra_ambiguous" as const, reset: "2027-01-02T00:00:00Z", account_tag: tag };
-    const ambReadings = parseAgyUsageOutput(usage("2027-01-02T00:00:00Z"), "2027-01-01T00:00:00Z", "1.5.32", ambiguous);
-    expect(ambReadings.map(q => q.account_tag)).toEqual([tag, tag]);
-    expect(ambReadings.map(q => q.detected_plan_tier)).toEqual([undefined, undefined]);
+    const cached = { tier: "google_ai_pro_20" as const, reset: "2027-01-02T00:00:00Z" };
+    const matched = parseAgyUsageOutput(usage("2027-01-02T00:00:00.000Z"), "2027-01-01T00:00:00Z", "1.5.32", cached);
+    expect(matched.map(q => q.detected_plan_tier)).toEqual(["google_ai_pro_20", "google_ai_pro_20"]);
+    expect(matched.map(q => q.account_tag)).toEqual([undefined, undefined]);
+    const mismatched = parseAgyUsageOutput(usage("2027-01-03T00:00:00Z"), "2027-01-01T00:00:00Z", "1.5.32", cached);
+    expect(mismatched.map(q => q.detected_plan_tier)).toEqual([undefined, undefined]);
+    expect(mismatched.map(q => q.account_tag)).toEqual([undefined, undefined]);
   });
 
   it("shows the uploaded tag in quotanerf log", async () => {

@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Option, Schema } from "effect";
-import { ACCOUNT_TAG_PATTERN, formatUtcIso, type PlanTier, type WindowType } from "@quotanerf/shared";
+import { formatUtcIso, type PlanTier, type WindowType } from "@quotanerf/shared";
 import type { FileCursor } from "../config.ts";
 import { assertPathNotCredential } from "../paths.ts";
 import {
@@ -83,7 +83,6 @@ const AgyUsageBucket = Schema.Struct({
   reset_time: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 
-/** The status-line plan applies only while its weekly reset matches this usage reading. */
 function matchingPlan(
   groups: readonly { readonly buckets?: readonly (typeof AgyUsageBucket.Type)[] }[],
   cached: typeof PlanJson.Type | undefined,
@@ -94,17 +93,7 @@ function matchingPlan(
   if (!(reset > now)) return undefined;
   const matches = groups.some(group => group.buckets?.some(bucket =>
     bucket.id === "gemini-weekly" && Date.parse(bucket.reset_time ?? bucket.resetTime ?? "") === reset));
-  return matches ? cached : undefined;
-}
-
-function statusLineTier(plan: typeof PlanJson.Type | undefined) {
-  return plan?.tier === "google_ai_ultra_ambiguous" ? undefined : plan?.tier;
-}
-
-/** The account tag the status-line hook derived for this weekly window, if any. */
-function statusLineTag(plan: typeof PlanJson.Type | undefined) {
-  const tag = plan?.account_tag;
-  return tag !== undefined && ACCOUNT_TAG_PATTERN.test(tag) ? tag : undefined;
+  return matches ? cached.tier : undefined;
 }
 
 function readAgyBucket(bucket: typeof AgyUsageBucket.Type) {
@@ -164,9 +153,7 @@ export function parseAgyUsageOutput(
   const groups = usage?.groups ?? [];
   const label = usage?.plan ?? usage?.tier;
   const tsMs = Date.parse(observedAtIso);
-  const matched = matchingPlan(groups, cached, tsMs);
-  const tier = label == null ? statusLineTier(matched) : googlePlan(label);
-  const tag = statusLineTag(matched);
+  const tier = label == null ? matchingPlan(groups, cached, tsMs) : googlePlan(label);
   if (Number.isNaN(tsMs)) return [];
 
   const snapshots: Array<QuotaSnapshotEvent> = [];
@@ -191,7 +178,6 @@ export function parseAgyUsageOutput(
         used_percent: usedPercent,
         resets_at_iso: formatUtcIso(new Date(resetMs)),
         cli_version: normalizeCliVersion(cliVersion),
-        account_tag: tag,
       });
       if (isPrimaryGemini) seenWindow.add(windowType);
     }
@@ -206,10 +192,8 @@ const PlanJson = Schema.fromJsonString(Schema.Struct({
     "google_ai_pro_20",
     "google_ai_ultra_100",
     "google_ai_ultra_200",
-    "google_ai_ultra_ambiguous",
   ]),
   reset: Schema.String,
-  account_tag: Schema.optionalKey(Schema.String),
 }));
 
 export async function configureAgyStatus(file: string, runner: string, install: boolean) {
@@ -523,7 +507,6 @@ export async function pollAgyUsageCli(
         used_percent: s.used_percent,
         resets_at: s.resets_at_iso,
         cli_version: s.cli_version,
-        account_tag: s.account_tag,
       }),
     );
     await appendFile(quotaFilePath, lines.join("\n") + "\n", "utf8");

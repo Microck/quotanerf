@@ -5,8 +5,6 @@
      "tag": "e95e06fbad6368cce16a9e75f995d4132c981b863b6b9522bca5b65873dc91a7"},
     {"name": "codex same hour", "provider": "codex", "weekly_reset": "2026-12-21T14:00:00Z", "identifier": ["user-Sample0000Example"],
      "tag": "e95e06fbad6368cce16a9e75f995d4132c981b863b6b9522bca5b65873dc91a7"},
-    {"name": "antigravity", "provider": "antigravity", "weekly_reset": "2026-12-23T00:00:00Z", "identifier": ["dev@example.com"],
-     "tag": "36ed6b046a58313a8343ef637555e2a0ef5f9a732bb7c334166ad572749ff166"},
     {"name": "missing identifier", "provider": "codex", "weekly_reset": "2026-12-21T14:00:00Z", "identifier": [""], "tag": ""},
     {"name": "missing reset", "provider": "codex", "weekly_reset": "", "identifier": ["user-Sample0000Example"], "tag": ""}
   ],

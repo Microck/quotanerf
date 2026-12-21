@@ -141,37 +141,27 @@ func TestAgyStatusPlan(t *testing.T) {
 	input := `{"plan_tier":"Google AI Pro","email":"private@example.com","quota":{"gemini-weekly":{"reset_time":"2027-01-02T00:00:00Z"}}}`
 	recordAgyPlan(dir, strings.NewReader(input))
 	raw, err := os.ReadFile(filepath.Join(dir, "agy-plan.json"))
-	// The email only feeds the account tag. Same value as the "antigravity" case pattern in account-tag.json.
-	tag := accountTag("antigravity", "2027-01-02T00:00:00Z", []string{"private@example.com"})
-	if err != nil || string(raw) != `{"tier":"google_ai_pro_20","reset":"2027-01-02T00:00:00Z","account_tag":"`+tag+`"}` || strings.Contains(string(raw), "private") {
+	if err != nil || string(raw) != `{"tier":"google_ai_pro_20","reset":"2027-01-02T00:00:00Z"}` {
 		t.Fatalf("unexpected stored fields: %s %v", raw, err)
 	}
-	for _, tc := range []struct{ reset, expected, tag string }{
-		{"2027-01-02T00:00:00.000Z", "google_ai_pro_20", tag},
-		{"2027-01-03T00:00:00Z", "", ""},
+	for _, tc := range []struct{ reset, expected string }{
+		{"2027-01-02T00:00:00.000Z", "google_ai_pro_20"},
+		{"2027-01-03T00:00:00Z", ""},
 	} {
-		usage := `{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":"` + tc.reset + `"},{"id":"gemini-5h","remaining_fraction":0.9,"reset_time":"2027-01-01T03:00:00Z"}]}]}}}`
+		usage := `{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":"` + tc.reset + `"}]}]}}}`
 		q := parseAgyUsageOutput([]byte(usage), "2027-01-01T00:00:00Z", "1.5.32", dir)
-		if len(q) != 2 || q[0].DetectedPlanTier != tc.expected || q[0].AccountTag != tc.tag || q[1].AccountTag != tc.tag {
-			t.Fatalf("wrong plan or tag for %s: %+v", tc.reset, q)
+		if len(q) != 1 || q[0].DetectedPlanTier != tc.expected {
+			t.Fatalf("wrong plan for %s", tc.reset)
 		}
-		labeled := strings.Replace(usage, `"groups"`, `"plan":"Google AI Pro","groups"`, 1)
-		if q := parseAgyUsageOutput([]byte(labeled), "2027-01-01T00:00:00Z", "1.5.32", dir); len(q) != 2 || q[0].AccountTag != tc.tag {
-			t.Fatalf("labeled plan dropped the tag for %s: %+v", tc.reset, q)
-		}
-	}
-	recordAgyPlan(dir, strings.NewReader(strings.Replace(input, `"email":"private@example.com",`, "", 1)))
-	if raw, _ := os.ReadFile(filepath.Join(dir, "agy-plan.json")); string(raw) != `{"tier":"google_ai_pro_20","reset":"2027-01-02T00:00:00Z"}` {
-		t.Fatalf("tag without an email: %s", raw)
 	}
 	recordAgyPlan(dir, strings.NewReader(strings.Replace(input, "Google AI Pro", "Google AI Ultra", 1)))
 	raw, err = os.ReadFile(filepath.Join(dir, "agy-plan.json"))
-	if err != nil || string(raw) != `{"tier":"google_ai_ultra_ambiguous","reset":"2027-01-02T00:00:00Z","account_tag":"`+tag+`"}` {
+	if err != nil || string(raw) != `{"tier":"google_ai_ultra_ambiguous","reset":"2027-01-02T00:00:00Z"}` {
 		t.Fatalf("expected ambiguous ultra marker, got: %s %v", raw, err)
 	}
 	usage := `{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":"2027-01-02T00:00:00Z"}]}]}}}`
-	if q := parseAgyUsageOutput([]byte(usage), "2027-01-01T00:00:00Z", "1.5.32", dir); len(q) != 1 || q[0].DetectedPlanTier != "" || q[0].AccountTag != tag {
-		t.Fatalf("ambiguous ultra must keep account_tag without emitting a guessed plan tier: %+v", q)
+	if q := parseAgyUsageOutput([]byte(usage), "2027-01-01T00:00:00Z", "1.5.32", dir); len(q) != 1 || q[0].DetectedPlanTier != "" {
+		t.Fatalf("ambiguous ultra must not emit a guessed plan tier: %+v", q)
 	}
 	recordAgyPlan(dir, strings.NewReader(strings.Replace(input, "Google AI Pro", "Free", 1)))
 	if _, err := os.Stat(filepath.Join(dir, "agy-plan.json")); !errors.Is(err, os.ErrNotExist) {

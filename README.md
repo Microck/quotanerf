@@ -32,13 +32,12 @@ your prompts, code, file names, credentials and private key stay on your machine
 
 ### the account tag
 
-reports from codex, claude code and antigravity also carry an account tag. it's a sha-256 hash of the provider, the account's weekly reset time rounded down to the hour and an account id:
+reports from codex and claude code also carry an account tag. it's a sha-256 hash of the provider, the account's weekly reset time rounded down to the hour and an opaque account or organization id:
 
 - codex: your user id from the `session_meta` line of its session logs
 - claude code: your organization id from `claude auth status`, plus your email on team and enterprise seats so colleagues get different tags
-- antigravity: your email from the payload its status line passes to quotanerf
 
-quotanerf keeps the id and email in memory only. it saves and uploads just the tag. five-hour reports use the tag of the weekly window. `quotanerf log` shows it as `account_tag`. reports from omp, pi and CLIProxyAPI have no tag, since those sources don't expose the same id without reading credentials.
+quotanerf keeps the id and email in memory only. it saves and uploads just the tag. five-hour reports use the tag of the weekly window. `quotanerf log` shows it as `account_tag`. reports from antigravity, omp, pi and CLIProxyAPI have no tag, since those sources don't expose an opaque account id without reading credentials (standalone emails are never hashed on their own).
 
 the tag tells the server when two installs use the same account. if both report usage over overlapping time, each quota change includes the other's usage, so the server excludes both reports. while the window is open, installs that share a tag count as one install in estimates and votes. the tag changes at every weekly reset.
 
