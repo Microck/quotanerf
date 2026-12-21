@@ -9,6 +9,9 @@ import {
   detectNerfShift,
   reporterWeights,
   pairedChanges,
+  receivedOnTime,
+  tenureWeight,
+  TENURE_FULL_WEIGHT_DAYS,
   estimateWindowValue,
   evaluateImpliedWindowUsd,
   filterMadOutliers,
@@ -56,6 +59,17 @@ function makeStoredBurst(overrides?: Partial<StoredBurst>): StoredBurst {
     delta_cache_write_tokens: 0,
     ...overrides,
   };
+}
+
+/** One on-time report per day for `days` days before `nowIso`, to give an installation tenure. */
+function dailyOnTimeHistory(contributor: string, nowIso: string, days: number): StoredBurst[] {
+  return Array.from({ length: days }, (_, d) => {
+    const end = new Date(Date.parse(nowIso) - (d + 1) * 86_400_000).toISOString().replace(".000Z", "Z");
+    return makeStoredBurst({
+      id: `${contributor}-history-${d}`, contributor_hash: contributor,
+      bucket_utc: end.slice(0, 13) + ":00:00Z", end_ts: end, received_at: end,
+    });
+  });
 }
 
 describe("TelemetryPayload strict allowlist", () => {
@@ -277,7 +291,8 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       baseline.push(
         makeStoredBurst({
           id: `base-${i}`,
-          received_at: "2026-12-10T14:26:00Z",
+          start_ts: "2026-12-10T14:05:00Z", end_ts: "2026-12-10T14:25:00Z",
+          bucket_utc: "2026-12-10T14:00:00Z", received_at: "2026-12-10T14:26:00Z",
           contributor_hash: `dev-${i}`,
           delta_pct: 5.0,
           delta_input_tokens: 120_000,
@@ -317,35 +332,143 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     expect(matched.deltaPct).not.toBeNull();
     expect(matched.deltaPct ?? 0).toBeLessThan(-30);
 
+    // Every device has reported on time daily for over a week, so each vote has full weight.
+    const nowIso = "2026-12-15T15:00:00Z";
+    const tenure = baseline.flatMap((b) => dailyOnTimeHistory(b.contributor_hash, nowIso, 8));
     const alert = detectNerfShift({
       provider: "codex",
       planTier: "pro_200",
       windowType: "5h",
+      weights: reporterWeights(tenure, nowIso),
       baselineBursts: baseline,
       recentBursts: recent,
-      nowIso: "2026-12-15T15:00:00Z",
+      nowIso,
     });
     expect(alert).not.toBeNull();
     expect(alert?.severity).toBe("community_quorum");
     expect(alert?.shifted_contributors).toBeGreaterThanOrEqual(25);
+    expect(alert?.summary).toContain("100% of the vote is from established installations");
+
+    // Without history the same devices are brand new: no weight, so no alert.
+    expect(detectNerfShift({
+      provider: "codex", planTier: "pro_200", windowType: "5h",
+      baselineBursts: baseline, recentBursts: recent, nowIso,
+    })).toBeNull();
   });
 
-  it("counts accepted reporters immediately with one comparable vote per installation", () => {
+  it("weights votes by days of on-time reporting, ramping from 0 to a cap without a cliff", () => {
     const now = "2026-12-15T15:00:00Z";
-    const receipt = (days: number) => makeStoredBurst({
-      id: String(days), contributor_hash: "one", received_at: new Date(Date.parse(now) - days * 86400000).toISOString(),
+    const hoursAgo = (h: number) => new Date(Date.parse(now) - h * 3600_000).toISOString().replace(".000Z", "Z");
+    // A burst that ended `endedHoursAgo` hours before now and reached the server `lagHours` later.
+    const report = (id: string, endedHoursAgo: number, lagHours = 0.1) => makeStoredBurst({
+      id: `${id}-${endedHoursAgo}-${lagHours}`, contributor_hash: id,
+      bucket_utc: hoursAgo(endedHoursAgo).slice(0, 13) + ":00:00Z",
+      start_ts: hoursAgo(endedHoursAgo + 0.25), end_ts: hoursAgo(endedHoursAgo),
+      received_at: hoursAgo(endedHoursAgo - lagHours),
     });
-    const weights = (days: number[]) => reporterWeights(days.map(receipt), now);
-    expect(weights([0]).get("one")).toBe(1);
-    const trusted = weights([0, 1]);
+    const weight = (rows: StoredBurst[]) => reporterWeights(rows, now).get(rows[0]!.contributor_hash) ?? 0;
+
+    // Registered today: one day of history, no say yet, however much it reports.
+    expect(weight([report("fresh", 1), report("fresh", 5), report("fresh", 20)])).toBe(0);
+    // Two reports 20 minutes apart either side of midnight are still one day.
+    expect(weight([report("midnight", 15.4), report("midnight", 15.1)])).toBe(0);
+
+    // Each further day of on-time reports adds the same step until the cap.
+    const days = (n: number) => Array.from({ length: n }, (_, d) => report("steady", d * 24 + 2));
+    const ramp = Array.from({ length: 12 }, (_, i) => weight(days(i + 1)));
+    expect(ramp[0]).toBe(0);
+    expect(ramp[1]).toBeCloseTo(1 / (TENURE_FULL_WEIGHT_DAYS - 1));
+    expect(ramp[TENURE_FULL_WEIGHT_DAYS - 2]).toBeLessThan(1);
+    expect(ramp[TENURE_FULL_WEIGHT_DAYS - 1]).toBe(1);
+    expect(ramp.at(-1)).toBe(1);
+    for (let i = 1; i < ramp.length; i++) {
+      expect(ramp[i]! - ramp[i - 1]!).toBeGreaterThanOrEqual(0);
+      expect(ramp[i]! - ramp[i - 1]!).toBeLessThanOrEqual(1 / (TENURE_FULL_WEIGHT_DAYS - 1) + 1e-9);
+    }
+    expect([0, 1, 4, 7, 30].map(tenureWeight)).toEqual([0, 0, 0.5, 1, 1]);
+
+    // A first sync uploading a week of history at once earns nothing for the backdated days.
+    const backfill = Array.from({ length: 7 }, (_, d) => report("backfill", (d + 2) * 24, (d + 2) * 24 - 0.5));
+    expect(backfill.every((row) => !receivedOnTime(row))).toBe(true);
+    expect(weight([...backfill, report("backfill", 2)])).toBe(0);
+    // A generous gap still counts: received 23h after it ended is on time.
+    expect(receivedOnTime(report("offline", 30, 23))).toBe(true);
+    expect(receivedOnTime(report("offline", 30, 25))).toBe(false);
+    expect(receivedOnTime(report("skew", 1, -10 / 60))).toBe(true);
+    expect(receivedOnTime(report("skew", 1, -11 / 60))).toBe(false);
+    expect(weight([report("future", -48, -49), report("future", 30)])).toBe(0);
+    // Receipts after `now` (a rebuild of an earlier hour) and beyond the lookback are ignored.
+    expect(weight([report("future", -48), report("future", 1)])).toBe(0);
+    expect(weight([report("old", 40 * 24), report("old", 1)])).toBe(0);
+  });
+
+  it("pairs one comparable vote per installation, only from on-time reports with weight", () => {
+    const now = "2026-12-15T15:00:00Z";
+    const trusted = reporterWeights(dailyOnTimeHistory("one", now, 8), now);
     expect(trusted.get("one")).toBe(1);
-    const current = {...receipt(0), delta_pct: receipt(1).delta_pct * 2};
-    const paired = pairedChanges([receipt(1)], [
-      current, current, {...current, model:"other"}, {...current, contributor_hash:"new"},
+    const before = makeStoredBurst({ id: "before", contributor_hash: "one", received_at: "2026-12-15T14:26:00Z" });
+    const current = { ...before, id: "current", delta_pct: before.delta_pct * 2 };
+    const paired = pairedChanges([before], [
+      current, current, { ...current, model: "other" }, { ...current, contributor_hash: "new" },
     ], trusted);
-    expect(paired).toMatchObject({total:1, shifted:1, influence:1, matchedDeltaPct:-50});
+    expect(paired).toMatchObject({ total: 1, totalWeight: 1, shifted: 1, influence: 1, matchedDeltaPct: -50, establishedSharePct: 100 });
     expect(paired.recentRows).toHaveLength(2);
     expect(pairedChanges([], [current], trusted).shifted).toBe(0);
+    // The same baseline uploaded two days late is stored history, not a baseline.
+    const late = { ...before, received_at: "2026-12-17T14:26:00Z" };
+    expect(pairedChanges([late], [current], trusted)).toMatchObject({ total: 0, totalWeight: 0, matchedDeltaPct: null, establishedSharePct: null });
+  });
+
+  it("does not let fresh keys with a backdated baseline cancel a real -30% shift", () => {
+    const nowIso = "2026-12-20T15:00:00Z";
+    const at = (iso: string, minutes: number) => new Date(Date.parse(iso) + minutes * 60_000).toISOString().replace(".000Z", "Z");
+    // Same workload for everyone; only delta_pct moves. 5% -> $X, 7.142857% -> 0.7 * $X (-30%).
+    const run = (id: string, hour: string, slot: number, deltaPct: number, receivedAt?: string) => {
+      const end = at(hour, 10 + slot);
+      return makeStoredBurst({
+        id: `${id}-${hour}`, contributor_hash: id, bucket_utc: hour,
+        start_ts: at(hour, 1 + slot), end_ts: end, received_at: receivedAt ?? at(end, 2),
+        delta_pct: deltaPct,
+      });
+    };
+    const dayHour = (day: number, hour: number) => `2026-12-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00:00Z`;
+    const cut = Number((5 / 0.7).toFixed(4));
+
+    // Six real installations: on-time reports every day for a week, then a 30% cut in the last 6h.
+    const real = ["real-a", "real-b", "real-c", "real-d", "real-e", "real-f"];
+    const realBaseline = real.flatMap((id, i) => [12, 13, 14, 15, 16, 17, 18, 19].map((day) => run(id, dayHour(day, 10), i, 5)));
+    const realNow = real.map((id, i) => run(id, dayHour(20, 13), i, cut));
+
+    // Seven keys registered today, everything uploaded in one session at 15:00: a backdated
+    // week (late), an on-time "baseline" from this morning, and a 0% "now".
+    const fresh = ["fresh-1", "fresh-2", "fresh-3", "fresh-4", "fresh-5", "fresh-6", "fresh-7"];
+    const session = "2026-12-20T15:00:00Z";
+    const freshBaseline = fresh.flatMap((id, i) => [
+      ...[13, 14, 15, 16, 17, 18, 19].map((day) => run(id, dayHour(day, 10), 10 + i, 5, session)),
+      run(id, dayHour(20, 3), 10 + i, 5, session),
+    ]);
+    const freshNow = fresh.map((id, i) => run(id, dayHour(20, 14), 10 + i, 5, session));
+
+    const baselineBursts = [...realBaseline, ...freshBaseline];
+    const recentBursts = [...realNow, ...freshNow];
+    const weights = reporterWeights([...baselineBursts, ...recentBursts], nowIso);
+    for (const id of fresh) expect(weights.get(id) ?? 0).toBe(0);
+    for (const id of real) expect(weights.get(id)).toBe(1);
+
+    const alert = detectNerfShift({
+      provider: "codex", planTier: "pro_200", windowType: "5h", weights, baselineBursts, recentBursts, nowIso,
+    });
+    expect(alert?.severity).toBe("watching");
+    expect(alert?.matched_delta_pct).toBeCloseTo(-30, 0);
+    expect(alert).toMatchObject({ shifted_contributors: 6, total_contributors: 6 });
+    expect(alert?.summary).toContain("100% of the vote is from established installations");
+
+    // Control: with the old rule (every key weight 1), this morning's on-time "baseline"
+    // pairs with the 0% "now" and the seven fresh votes pull the median to 0%.
+    const flat = new Map([...real, ...fresh].map((id) => [id, 1]));
+    expect(detectNerfShift({
+      provider: "codex", planTier: "pro_200", windowType: "5h", weights: flat, baselineBursts, recentBursts, nowIso,
+    })).toBeNull();
   });
 
   it("builds peak/off-peak heatmap and verbosity trends, and serializes canonical payloads", async () => {
