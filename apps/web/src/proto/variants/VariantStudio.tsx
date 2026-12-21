@@ -1,3 +1,4 @@
+import { ModelCosts } from "../../components/ModelCosts.tsx";
 import { fetchMethodology, fetchSnapshots, snapshotDownloadUrl } from "../../api.ts";
 import { animate, stagger } from "animejs";
 import { flushSync } from "react-dom";
@@ -563,7 +564,10 @@ function ChartPanel({
           )}
           {heatmap && <MinimalHeatmap heatmap={heatmap} expanded={expanded} />}
           {panel === "tokens" && (
-            <MinimalWeightsTable current={series.beta_current} baseline={series.beta_baseline_7d} />
+            <>
+              {series.model_costs && <ModelCosts days={series.model_costs} />}
+              <MinimalWeightsTable current={series.beta_current} baseline={series.beta_baseline_7d} />
+            </>
           )}
         </div>
       </div>

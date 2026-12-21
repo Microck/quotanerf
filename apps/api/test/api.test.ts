@@ -611,6 +611,8 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const tsJson = await decodeResponse(tsRes, TimeseriesResponse);
       expect(tsJson.points.length).toBeGreaterThan(20);
       expect(tsJson.beta_current).not.toBeNull();
+      expect(tsJson.model_costs?.at(-1)?.costs.length).toBeGreaterThan(0);
+      expect(JSON.stringify(tsJson.model_costs)).not.toContain("contributor_hash");
       expect(tsJson.verbosity.length).toBeGreaterThan(0);
 
       // Uncached 90d cache-miss timeseries at the same timestamp must report identical 7d baseline and 6h current betas
@@ -625,8 +627,34 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
         }).pipe(Effect.provide(appLayer)),
       );
       expect(ts90AtSameTime.points).toEqual(tsJson.points);
+      expect(ts90AtSameTime.model_costs).toEqual(tsJson.model_costs);
       expect(ts90AtSameTime.beta_baseline_7d).toEqual(tsJson.beta_baseline_7d);
       expect(ts90AtSameTime.beta_current).toEqual(tsJson.beta_current);
+
+      // Cold GET with empty caches must not run cross-plan cost fitting: returns [] for model_costs
+      // while keeping this plan's points and betas identical.
+      const cold = await Effect.runPromise(getTimeseries({
+        provider: "claude", planTier: "claude_max_200", windowType: "5h", range: "90d", nowIso,
+      }).pipe(Effect.provide(Layer.mergeAll(sqlite.layer, memoryCacheLayer()))));
+      expect(cold.model_costs).toEqual([]);
+      expect(cold.points).toEqual(ts90AtSameTime.points);
+      expect(cold.beta_baseline_7d).toEqual(ts90AtSameTime.beta_baseline_7d);
+      expect(cold.beta_current).toEqual(ts90AtSameTime.beta_current);
+
+      // Cron-populated daily cache uses the 1h post-midnight close grace so 00:00 UTC still
+      // serves the previous close day and 01:00 UTC switches to the newly closed day.
+      const graceCache = memoryCacheLayer();
+      const graceLayer = Layer.mergeAll(sqlite.layer, graceCache, memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+      await Effect.runPromise(runHourlyAggregation("2026-12-16T00:00:00Z").pipe(Effect.provide(graceLayer)));
+      const beforeGraceTs = await Effect.runPromise(getTimeseries({
+        provider: "claude", planTier: "claude_max_200", windowType: "5h", range: "30d", nowIso: "2026-12-16T00:30:00Z",
+      }).pipe(Effect.provide(graceLayer)));
+      expect(beforeGraceTs.model_costs?.at(-1)?.day).toBe("2026-12-14");
+      await Effect.runPromise(runHourlyAggregation("2026-12-16T01:00:00Z").pipe(Effect.provide(graceLayer)));
+      const afterGraceTs = await Effect.runPromise(getTimeseries({
+        provider: "claude", planTier: "claude_max_200", windowType: "5h", range: "30d", nowIso: "2026-12-16T01:00:00Z",
+      }).pipe(Effect.provide(graceLayer)));
+      expect(afterGraceTs.model_costs?.at(-1)?.day).toBe("2026-12-15");
 
       const ts90Res = await call(
         new Request(
@@ -914,46 +942,6 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     }
   });
 
-  it("stores and charts late uploads but leaves them out of the paired baseline", async () => {
-    const sqlite = createSqliteBurstStore(":memory:");
-    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
-    try {
-      const nowIso = "2026-12-20T16:00:00Z";
-      // Five established installations (on time for 8 days earlier this month) go offline for a
-      // week, then upload that week at once and report a -30% run on time.
-      const ids = ["a", "b", "c", "d", "e"];
-      insertStoredRuns(sqlite, ids.flatMap((id, i) => [
-        ...[5, 6, 7, 8, 9, 10, 11, 12].map((day) => timedRun(id, `2026-12-${String(day).padStart(2, "0")}T10:00:00Z`, i, 128_000)),
-        ...[14, 15, 16, 17, 18, 19].map((day) => timedRun(id, `2026-12-${day}T10:00:00Z`, i, 128_000, "2026-12-20T15:30:00Z")),
-        timedRun(id, "2026-12-20T13:00:00Z", i, 89_600),
-      ]));
-      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get()).toEqual({ n: 75 });
-
-      const late = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
-      const lateSummary = late.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")!;
-      expect(lateSummary.delta_vs_7d_pct).toBeNull();
-      expect(lateSummary.baseline_7d_usd).toBeNull();
-      expect(lateSummary.established_vote_share_pct).toBeNull();
-      expect(lateSummary.latest_community_q25_usd).not.toBeNull();
-      expect(lateSummary.accepted_bursts_7d).toBe(35);
-      expect(late.summaryPayload.active_alerts).toHaveLength(0);
-
-      const ts = await Effect.runPromise(
-        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "7d", nowIso }).pipe(Effect.provide(appLayer)),
-      );
-      const offlineDay = ts.points.find((p) => p.bucket_utc === "2026-12-17T10:00:00Z");
-      expect(offlineDay?.unique_contributors).toBe(5);
-      expect(offlineDay?.community_q25_usd).toBeCloseTo(16, 0);
-
-      // Had the same week arrived on time, it would have been a baseline.
-      sqlite.db.exec("UPDATE raw_bursts SET received_at = end_ts");
-      const onTime = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
-      expect(onTime.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")?.delta_vs_7d_pct).toBeCloseTo(-30, 0);
-    } finally {
-      sqlite.close();
-    }
-  });
-
   it("guards v2 body size, future timestamps, concurrent/retried restarts, non-regressing bins, and derived totals", async () => {
     const sqlite = createSqliteBurstStore(":memory:");
     vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-15T17:00:00Z") });
@@ -1041,6 +1029,46 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     }
   });
 
+  it("stores and charts late uploads but leaves them out of the paired baseline", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    try {
+      const nowIso = "2026-12-20T16:00:00Z";
+      // Five established installations (on time for 8 days earlier this month) go offline for a
+      // week, then upload that week at once and report a -30% run on time.
+      const ids = ["a", "b", "c", "d", "e"];
+      insertStoredRuns(sqlite, ids.flatMap((id, i) => [
+        ...[5, 6, 7, 8, 9, 10, 11, 12].map((day) => timedRun(id, `2026-12-${String(day).padStart(2, "0")}T10:00:00Z`, i, 128_000)),
+        ...[14, 15, 16, 17, 18, 19].map((day) => timedRun(id, `2026-12-${day}T10:00:00Z`, i, 128_000, "2026-12-20T15:30:00Z")),
+        timedRun(id, "2026-12-20T13:00:00Z", i, 89_600),
+      ]));
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get()).toEqual({ n: 75 });
+
+      const late = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      const lateSummary = late.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")!;
+      expect(lateSummary.delta_vs_7d_pct).toBeNull();
+      expect(lateSummary.baseline_7d_usd).toBeNull();
+      expect(lateSummary.established_vote_share_pct).toBeNull();
+      expect(lateSummary.latest_community_q25_usd).not.toBeNull();
+      expect(lateSummary.accepted_bursts_7d).toBe(35);
+      expect(late.summaryPayload.active_alerts).toHaveLength(0);
+
+      const ts = await Effect.runPromise(
+        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "7d", nowIso }).pipe(Effect.provide(appLayer)),
+      );
+      const offlineDay = ts.points.find((p) => p.bucket_utc === "2026-12-17T10:00:00Z");
+      expect(offlineDay?.unique_contributors).toBe(5);
+      expect(offlineDay?.community_q25_usd).toBeCloseTo(16, 0);
+
+      // Had the same week arrived on time, it would have been a baseline.
+      sqlite.db.exec("UPDATE raw_bursts SET received_at = end_ts");
+      const onTime = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      expect(onTime.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")?.delta_vs_7d_pct).toBeCloseTo(-30, 0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("purges raw v2 tables older than 30 days, counts web_bleed before pricing, and excludes web_bleed from unknown-model alarms", async () => {
     const sqlite = createSqliteBurstStore(":memory:");
     const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
@@ -1104,6 +1132,44 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM stream_restarts").get()).toEqual({ n: 1 });
       expect(sent.flatMap(m => m.issues).some(msg => msg.includes("lack model IDs"))).toBe(false);
     } finally {
+      sqlite.close();
+    }
+  });
+
+  it("keeps daily model-cost fitting off cold GET /summary and avoids caching empty model_costs before cron runs", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-20T03:00:00Z"));
+    try {
+      const nowIso = "2026-12-20T03:00:00Z";
+      // Six contributors completing a full UTC day on 2026-12-19.
+      const rows = ["a", "b", "c", "d", "e", "f"].map((id, i) =>
+        timedRun(id, "2026-12-19T12:00:00Z", i, 128_000),
+      );
+      insertStoredRuns(sqlite, rows);
+
+      // 1. Cold GET /api/v1/dashboard/summary must NOT fit daily model costs or poison timeseries cache.
+      const summaryRes = await Effect.runPromise(
+        handleApiRequest(new Request("http://local/api/v1/dashboard/summary")).pipe(Effect.provide(appLayer)),
+      );
+      expect(summaryRes.status).toBe(200);
+
+      // 2. Cold getTimeseries (including 90d) returns empty model_costs without caching [] for 30 minutes.
+      const cold90d = await Effect.runPromise(
+        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "90d", nowIso }).pipe(Effect.provide(appLayer)),
+      );
+      expect(cold90d.model_costs).toEqual([]);
+
+      // 3. Once the hourly cron runs, 90d immediately serves the fitted model_costs without waiting 30m.
+      await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      const warm90d = await Effect.runPromise(
+        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "90d", nowIso }).pipe(Effect.provide(appLayer)),
+      );
+      expect(warm90d.model_costs?.length ?? 0).toBeGreaterThan(0);
+      expect(warm90d.model_costs?.at(-1)?.day).toBe("2026-12-19");
+    } finally {
+      vi.useRealTimers();
       sqlite.close();
     }
   });
