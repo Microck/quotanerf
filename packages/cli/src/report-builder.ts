@@ -217,10 +217,12 @@ export function buildReports(options: ReportBuildOptions): ReportBuildResult {
 
   const reports: Array<BuiltReportEntry> = [];
   let current: ReportChunk = { readings: [], bins: [] };
-  const isRestart = () => !options.streaming && reports.length === 0;
+  let restartPending = !options.streaming;
   const flush = () => {
     if (current.readings.length === 0 && current.bins.length === 0) return;
-    const payload = makePayload(options.provider, options.machineId, isRestart(), current);
+    const restart = restartPending && current.readings.length > 0;
+    if (restart) restartPending = false;
+    const payload = makePayload(options.provider, options.machineId, restart, current);
     reports.push({ key: reportKey(payload), payload });
     current = { readings: [], bins: [] };
   };

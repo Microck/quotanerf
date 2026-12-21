@@ -294,13 +294,29 @@ export function boundPendingQueues(
     return { pendingUploads: nextUploads, pendingReports, v2Streams };
   }
   const dropped = pendingReports.slice(0, dropReports);
-  const nextReports = pendingReports.slice(dropReports);
   const droppedProviders = new Set<ProviderType>(dropped.map(entry => entry.payload.provider));
+  const { pendingReports: nextReports, v2Streams: nextStreams } = applyDroppedReportRestarts(
+    pendingReports.slice(dropReports),
+    v2Streams,
+    droppedProviders,
+  );
+  return { pendingUploads: nextUploads, pendingReports: nextReports, v2Streams: nextStreams };
+}
+
+export function applyDroppedReportRestarts(
+  pendingReports: ReadonlyArray<PendingReportEntry>,
+  v2Streams: ReadonlyArray<ProviderType>,
+  droppedProviders: ReadonlySet<ProviderType>,
+) {
+  if (droppedProviders.size === 0) {
+    return { pendingReports: [...pendingReports], v2Streams: [...v2Streams] };
+  }
+  const nextReports = [...pendingReports];
   const restarted = new Set<ProviderType>();
   for (let i = 0; i < nextReports.length; i++) {
     const entry = nextReports[i]!;
     const provider = entry.payload.provider;
-    if (!droppedProviders.has(provider) || restarted.has(provider)) continue;
+    if (!droppedProviders.has(provider) || restarted.has(provider) || entry.payload.readings.length === 0) continue;
     restarted.add(provider);
     if (entry.payload.restart !== true) {
       const payload: TelemetryPayloadV2 = { ...entry.payload, restart: true };
@@ -309,7 +325,7 @@ export function boundPendingQueues(
     }
   }
   const nextStreams = v2Streams.filter(p => !droppedProviders.has(p) || restarted.has(p));
-  return { pendingUploads: nextUploads, pendingReports: nextReports, v2Streams: nextStreams };
+  return { pendingReports: nextReports, v2Streams: nextStreams };
 }
 
 export async function writeState(paths: CliPaths, state: CliState, lock?: SyncLock, expected?: string | null, switching = false): Promise<string> {

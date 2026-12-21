@@ -196,8 +196,12 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
     yield* store.insertReadings(stream, report.readings, receivedAt);
     yield* store.upsertBins(stream, report.bins, receivedAt);
     if (restart) {
-      const first = Math.min(...readings.map(r => r.ts_ms), ...report.bins.map(b => Date.parse(b.minute_utc)));
-      yield* store.resetChains(stream, first);
+      const times = readings.length > 0
+        ? readings.map(r => r.ts_ms)
+        : report.bins.map(b => Date.parse(b.minute_utc));
+      if (times.length > 0) {
+        yield* store.resetChains(stream, Math.min(...times));
+      }
     }
     const chains = yield* store.loadChains(stream);
     const inputs = { provider: report.provider, machineId: report.machine_id, readings, chains };

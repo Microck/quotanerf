@@ -1006,6 +1006,22 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       const overflowRes = await decodeResponse(await send([{ ...base, readings: [r2], bins: hugeBins }]), IngestResponse);
       expect(overflowRes.excluded).toBe(1);
       expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get()).toEqual({ n: 1 });
+
+      // Same-minute pause/resume or earlier carryover bin must not defeat resetChains.
+      const beforeSameMin = { ...r0, ts: "2026-12-15T16:25:10Z", used_pct: 22 };
+      expect((await send([{ ...base, readings: [beforeSameMin], bins: [] }])).status).toBe(200);
+      expect(sqlite.db.prepare("SELECT anchor_used_pct FROM burst_chains").get()).toEqual({ anchor_used_pct: 22 });
+
+      const countBeforeRestart = sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get();
+      const resumedSameMin = { ...r0, ts: "2026-12-15T16:25:45Z", used_pct: 30 };
+      const carryoverBin = { ...binHigh, minute_utc: "2026-12-15T16:25:00Z", input_tokens: 10_000, turns: 1 };
+      const restartSameMin = await decodeResponse(
+        await send([{ ...base, restart: true, readings: [resumedSameMin], bins: [carryoverBin] }]),
+        IngestResponse,
+      );
+      expect(restartSameMin).toMatchObject({ accepted: 0, diagnostics: 0, excluded: 0 });
+      expect(sqlite.db.prepare("SELECT anchor_used_pct FROM burst_chains").get()).toEqual({ anchor_used_pct: 30 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get()).toEqual(countBeforeRestart);
     } finally {
       vi.useRealTimers();
       sqlite.close();

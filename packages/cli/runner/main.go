@@ -148,14 +148,18 @@ func (s *State) deliver(endpoint, token, statePath, logPath string) error {
 			validUploads = append(validUploads, item)
 		}
 	}
-	validReports := s.PendingReports[:0]
+	validReports := make([]EntryV2, 0, len(s.PendingReports))
+	droppedProviders := map[string]bool{}
 	for _, item := range s.PendingReports {
 		if item.Payload.valid() {
 			validReports = append(validReports, item)
+		} else if item.Payload.Provider != "" {
+			droppedProviders[item.Payload.Provider] = true
 		}
 	}
 	if len(validUploads) != len(s.PendingUploads) || len(validReports) != len(s.PendingReports) {
 		s.PendingUploads, s.PendingReports = validUploads, validReports
+		s.markDroppedReportRestarts(droppedProviders)
 		if err := s.save(statePath); err != nil {
 			return err
 		}
