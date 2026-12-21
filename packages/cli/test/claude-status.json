@@ -1,0 +1,61 @@
+{
+  "now": "2026-12-15T14:00:00Z",
+  "cases": [
+    {
+      "name": "both windows with a detected plan",
+      "plan": "claude_max_100",
+      "input": {
+        "version": "2.1.312",
+        "model": { "id": "claude-sonnet-4-6", "display_name": "Sonnet" },
+        "rate_limits": {
+          "five_hour": { "used_percentage": 20, "resets_at": 1797361200 },
+          "seven_day": { "used_percentage": 10.123456, "resets_at": 1797960000 }
+        }
+      },
+      "lines": [
+        { "ts": "2026-12-15T14:00:00Z", "window_type": "5h", "used_percent": 20, "resets_at": "2026-12-15T19:00:00Z", "model": "claude-sonnet-4-6", "cli_version": "2.1.312", "detected_plan_tier": "claude_max_100" },
+        { "ts": "2026-12-15T14:00:00Z", "window_type": "7d", "used_percent": 10.1235, "resets_at": "2026-12-22T17:20:00Z", "model": "claude-sonnet-4-6", "cli_version": "2.1.312", "detected_plan_tier": "claude_max_100" }
+      ]
+    },
+    {
+      "name": "one window, clamped percentage, fractional reset and no plan",
+      "input": {
+        "version": "v2.1.312 (Claude Code)",
+        "model": { "id": "Claude-Opus-4-7" },
+        "rate_limits": {
+          "five_hour": { "used_percentage": 140, "resets_at": 1797361200.5 },
+          "seven_day": null
+        }
+      },
+      "lines": [
+        { "ts": "2026-12-15T14:00:00Z", "window_type": "5h", "used_percent": 100, "resets_at": "2026-12-15T19:00:00.500Z", "model": "claude-opus-4-7", "cli_version": "2.1.312" }
+      ]
+    },
+    {
+      "name": "missing model and version",
+      "input": {
+        "rate_limits": {
+          "seven_day": { "used_percentage": -3, "resets_at": 1797960000 }
+        }
+      },
+      "lines": [
+        { "ts": "2026-12-15T14:00:00Z", "window_type": "7d", "used_percent": 0, "resets_at": "2026-12-22T17:20:00Z", "model": "unknown", "cli_version": "unknown" }
+      ]
+    },
+    {
+      "name": "skips a window without a reset time",
+      "input": {
+        "rate_limits": {
+          "five_hour": { "used_percentage": 12, "resets_at": 0 },
+          "seven_day": { "used_percentage": 4, "resets_at": 1797960000 }
+        }
+      },
+      "lines": [
+        { "ts": "2026-12-15T14:00:00Z", "window_type": "7d", "used_percent": 4, "resets_at": "2026-12-22T17:20:00Z", "model": "unknown", "cli_version": "unknown" }
+      ]
+    },
+    { "name": "no rate limits", "input": { "version": "2.1.312", "model": { "id": "claude-sonnet-4-6" } }, "lines": [] },
+    { "name": "expired windows only", "input": { "rate_limits": { "five_hour": { "used_percentage": 12, "resets_at": 0 } } }, "lines": [] },
+    { "name": "incomplete window", "input": { "rate_limits": { "five_hour": { "used_percentage": 12 }, "seven_day": { "used_percentage": 4, "resets_at": 1797960000 } } }, "lines": [] }
+  ]
+}

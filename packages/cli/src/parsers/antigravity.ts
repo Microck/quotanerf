@@ -226,6 +226,32 @@ export async function configureAgyStatus(file: string, runner: string, install: 
   return true;
 }
 
+const AGY_HOOK_MARKER = /\bquotanerf-sync(?:\.exe)?(?:['"]|\s|$).*--agy-status(?:\s|$)/;
+
+export type AgyStatusLineHook =
+  | { readonly kind: "local"; readonly runner: string }
+  | { readonly kind: "custom" };
+
+/** The QuotaNerf status line currently configured for Antigravity, if any. */
+export async function readAgyStatusRunner(file: string): Promise<AgyStatusLineHook | undefined> {
+  assertPathNotCredential(file);
+  const raw = await readFile(file, "utf8").catch(() => "");
+  const settings = Schema.decodeUnknownOption(SettingsJson)(raw);
+  if (Option.isNone(settings)) return undefined;
+  const status = Schema.decodeUnknownOption(StatusCommand)(settings.value["statusLine"]);
+  if (Option.isNone(status)) return undefined;
+  const command = status.value.command;
+  const win = /^cd \/d (.+) && \.\\(\S+) --agy-status$/.exec(command);
+  if (win?.[1] !== undefined && win[2] !== undefined) {
+    return { kind: "local", runner: path.join(win[1], win[2]) };
+  }
+  const posix = /^'((?:[^']|'\\'')*)' --agy-status$/.exec(command);
+  if (posix?.[1] !== undefined) {
+    return { kind: "local", runner: posix[1].replaceAll("'\\''", "'") };
+  }
+  return AGY_HOOK_MARKER.test(command) ? { kind: "custom" } : undefined;
+}
+
 async function readAgyPlan(file: string) {
   const planPath = path.join(path.dirname(file), "agy-plan.json");
   assertPathNotCredential(planPath);

@@ -8,6 +8,8 @@ import {
   Provider,
   ReasoningEffort,
   TelemetryPayload,
+  TelemetryPayloadV2,
+  TokenMinuteBin,
   WindowType,
   type Provider as ProviderType,
 } from "@quotanerf/shared";
@@ -27,6 +29,7 @@ export const CliConfig = Schema.Struct({
   machine_id: Schema.NonEmptyString,
   api_base_url: Schema.NonEmptyString,
   sharing_enabled: Schema.Boolean,
+  share_paused: Schema.optionalKey(Schema.Boolean),
   proxy: Schema.optionalKey(Schema.Struct({
     url: Schema.NonEmptyString,
     key_file: Schema.NonEmptyString,
@@ -107,6 +110,12 @@ export const PendingUploadEntry = Schema.Struct({
 });
 export interface PendingUploadEntry extends Schema.Schema.Type<typeof PendingUploadEntry> {}
 
+export const PendingReportEntry = Schema.Struct({
+  key: Schema.NonEmptyString,
+  payload: TelemetryPayloadV2,
+});
+export interface PendingReportEntry extends Schema.Schema.Type<typeof PendingReportEntry> {}
+
 export const ProxyCursor = Schema.Struct({
   incomplete: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.Finite))),
   checked_ms: Schema.Finite,
@@ -118,10 +127,19 @@ export const ProxyCursor = Schema.Struct({
 });
 export interface ProxyCursor extends Schema.Schema.Type<typeof ProxyCursor> {}
 
+export const EmittedMinuteBin = Schema.Struct({
+  provider: Provider,
+  bin: TokenMinuteBin,
+});
+export interface EmittedMinuteBin extends Schema.Schema.Type<typeof EmittedMinuteBin> {}
+
+export const MAX_PENDING_QUEUE_SIZE = 1_000;
+
 export const CliState = Schema.Struct({
   proxy: Schema.optionalKey(ProxyCursor),
   proxy_error: Schema.optionalKey(Schema.String),
   local_since_ms: Schema.optionalKey(Schema.Finite),
+  share_since_ms: Schema.optionalKey(Schema.Finite),
   claude_probe: Schema.optionalKey(Schema.Struct({ checked_ms: Schema.Finite, outcome: Schema.String })),
   last_quota_ms: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
   version: Schema.Literal(1),
@@ -130,9 +148,19 @@ export const CliState = Schema.Struct({
   omp_seen: Schema.optionalKey(Schema.Array(OmpMark)),
   omp_floor_ms: Schema.optionalKey(Schema.Finite),
   emitted_burst_keys: Schema.Array(Schema.String),
+  // Readings and turns not uploaded yet. Collectors before schema v2 used the same
+  // fields for burst anchors and unconsumed turns, which are also not uploaded yet.
   pending_anchors: Schema.Array(StoredQuotaAnchor),
   pending_turns: Schema.Array(StoredTurnEvent),
+  // v1 bursts: CLIProxyAPI reports and reports queued before schema v2.
   pending_uploads: Schema.Array(PendingUploadEntry),
+  // v2 reports waiting for upload. Older collectors ignore and drop both fields below,
+  // and the next v2 report then restarts the server's burst chain.
+  pending_reports: Schema.optionalKey(Schema.Array(PendingReportEntry)),
+  // Providers whose server-side burst chain continues from the last uploaded report.
+  v2_streams: Schema.optionalKey(Schema.Array(Provider)),
+  // Recently emitted minute bins so late turns send cumulative minute totals.
+  emitted_bins: Schema.optionalKey(Schema.Array(EmittedMinuteBin)),
   last_sync_at: Schema.optionalKey(Schema.String),
 });
 export interface CliState extends Schema.Schema.Type<typeof CliState> {}
@@ -248,20 +276,78 @@ export async function loadState(paths: CliPaths) {
   };
 }
 
+export function boundPendingQueues(
+  pendingUploads: ReadonlyArray<PendingUploadEntry>,
+  pendingReports: ReadonlyArray<PendingReportEntry>,
+  v2Streams: ReadonlyArray<ProviderType>,
+  maxEntries = MAX_PENDING_QUEUE_SIZE,
+) {
+  const total = pendingUploads.length + pendingReports.length;
+  if (total <= maxEntries) {
+    return { pendingUploads, pendingReports, v2Streams };
+  }
+  const excess = total - maxEntries;
+  const dropUploads = Math.min(excess, pendingUploads.length);
+  const nextUploads = pendingUploads.slice(dropUploads);
+  const dropReports = excess - dropUploads;
+  if (dropReports === 0) {
+    return { pendingUploads: nextUploads, pendingReports, v2Streams };
+  }
+  const dropped = pendingReports.slice(0, dropReports);
+  const droppedProviders = new Set<ProviderType>(dropped.map(entry => entry.payload.provider));
+  const { pendingReports: nextReports, v2Streams: nextStreams } = applyDroppedReportRestarts(
+    pendingReports.slice(dropReports),
+    v2Streams,
+    droppedProviders,
+  );
+  return { pendingUploads: nextUploads, pendingReports: nextReports, v2Streams: nextStreams };
+}
+
+export function applyDroppedReportRestarts(
+  pendingReports: ReadonlyArray<PendingReportEntry>,
+  v2Streams: ReadonlyArray<ProviderType>,
+  droppedProviders: ReadonlySet<ProviderType>,
+) {
+  if (droppedProviders.size === 0) {
+    return { pendingReports: [...pendingReports], v2Streams: [...v2Streams] };
+  }
+  const nextReports = [...pendingReports];
+  const restarted = new Set<ProviderType>();
+  for (let i = 0; i < nextReports.length; i++) {
+    const entry = nextReports[i]!;
+    const provider = entry.payload.provider;
+    if (!droppedProviders.has(provider) || restarted.has(provider) || entry.payload.readings.length === 0) continue;
+    restarted.add(provider);
+    if (entry.payload.restart !== true) {
+      const payload: TelemetryPayloadV2 = { ...entry.payload, restart: true };
+      const hash = createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
+      nextReports[i] = { key: `v2:${provider}:${hash}`, payload };
+    }
+  }
+  const nextStreams = v2Streams.filter(p => !droppedProviders.has(p) || restarted.has(p));
+  return { pendingReports: nextReports, v2Streams: nextStreams };
+}
+
 export async function writeState(paths: CliPaths, state: CliState, lock?: SyncLock, expected?: string | null, switching = false): Promise<string> {
   assertPathNotCredential(paths.stateFile);
   await mkdir(path.dirname(paths.stateFile), { recursive: true });
+  const bounded = boundPendingQueues(
+    state.pending_uploads,
+    state.pending_reports ?? [],
+    state.v2_streams ?? [],
+  );
   const emittedKeys = new Set<string>(state.emitted_burst_keys.slice(-2_000));
-  for (const pending of state.pending_uploads) {
+  for (const pending of bounded.pendingUploads) {
     emittedKeys.add(pending.key);
   }
-  // Never truncate live pending_turns or pending_uploads; they clear only when consumed or acknowledged.
   const persisted: CliState = {
     ...state,
     claude_watermarks: state.claude_watermarks.slice(-500),
     emitted_burst_keys: [...emittedKeys],
     pending_turns: state.pending_turns,
-    pending_uploads: state.pending_uploads,
+    pending_uploads: [...bounded.pendingUploads],
+    ...(state.pending_reports && { pending_reports: bounded.pendingReports }),
+    ...(state.v2_streams && { v2_streams: bounded.v2Streams }),
   };
   const raw = JSON.stringify(persisted, null, 2) + "\n";
   if (expected !== undefined) await checkCommit(paths.stateFile, { lock, expected }, switching);

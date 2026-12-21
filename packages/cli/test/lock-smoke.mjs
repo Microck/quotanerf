@@ -72,11 +72,15 @@ for (const mode of ["missing", "non-executable"]) {
   });
 }
 
-test("refresh scheduled runner with updates off", async t => {
+test("replace scheduled runner with updates off only when asked", async t => {
   const s = await setup(t);
   await copyFile(join(dist, name), s.helper);
   await writeFile(s.scheduled, "old");
-  assert.equal((await s.run(s.enable)).code, 0);
+  const refused = await s.run(s.enable);
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /--replace-runner/);
+  assert.equal(await readFile(s.scheduled, "utf8"), "old");
+  assert.equal((await s.run([...s.enable, "--replace-runner"])).code, 0);
   const refreshed = (await readFile(s.scheduled)).equals(await readFile(s.helper));
   assert.deepEqual({ refreshed, protocol: JSON.parse(await readFile(s.config)).proxy.lock_protocol },
     { refreshed: true, protocol: 1 });
@@ -152,8 +156,8 @@ for (const action of ["disable", "enable", "upgrade"]) {
   }
 }
 
-for (const args of [sync, ["proxy", "status"]]) {
-  test(args.join(" ") + " upgrades legacy runner", async t => {
+for (const args of [sync, ["proxy", "status"], [...sync, "--replace-runner"]]) {
+  test(args.join(" ") + " with a legacy runner and updates off", async t => {
     const s = await setup(t);
     await copyFile(join(dist, name), s.helper);
     await writeFile(s.scheduled, "old");
@@ -161,10 +165,13 @@ for (const args of [sync, ["proxy", "status"]]) {
     delete config.proxy.lock_protocol;
     await writeFile(s.config, JSON.stringify(config));
     const result = await s.run(args);
-    assert.equal(result.code, 0, result.stderr);
-    assert.equal(JSON.parse(await readFile(s.config)).proxy.lock_protocol, 1);
-    assert.ok((await readFile(s.scheduled)).equals(await readFile(s.helper)));
-    assert.equal(s.pops(), args === sync ? 1 : 0);
+    const upgraded = args.includes("--replace-runner");
+    // Status is read-only. Sync replaces the runner only when asked while updates are off.
+    assert.equal(result.code, args === sync ? 1 : 0, result.stderr);
+    if (args === sync) assert.match(result.stderr, /--replace-runner/);
+    assert.equal(JSON.parse(await readFile(s.config)).proxy.lock_protocol, upgraded ? 1 : undefined);
+    assert.equal((await readFile(s.scheduled)).equals(await readFile(s.helper)), upgraded);
+    assert.equal(s.pops(), upgraded ? 1 : 0);
   });
 }
 

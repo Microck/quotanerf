@@ -1,6 +1,22 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import {
+  blendTokenPrices,
+  buildBurstsFromStream,
+  computeTokenUsd,
+  decodeStrictBatchJson,
+  decodeStrictReportJson,
+  estimateBurstImpliedUsd,
+  MAX_REPORT_BINS,
+  MAX_REPORT_READINGS,
+  reportV2Problem,
+  resolveTokenPrices,
+  toStreamBin,
+  toStreamReading,
+  type QuotaReading,
+  type StreamChains,
+  type TelemetryPayloadV2,
+  type TokenMinuteBin,
   buildPeakOffPeakHeatmap,
   buildVerbosityTrends,
   classifyIncomingBurst,
@@ -9,6 +25,9 @@ import {
   detectNerfShift,
   reporterWeights,
   pairedChanges,
+  receivedOnTime,
+  tenureWeight,
+  TENURE_FULL_WEIGHT_DAYS,
   estimateWindowValue,
   evaluateImpliedWindowUsd,
   filterMadOutliers,
@@ -56,6 +75,17 @@ function makeStoredBurst(overrides?: Partial<StoredBurst>): StoredBurst {
     delta_cache_write_tokens: 0,
     ...overrides,
   };
+}
+
+/** One on-time report per day for `days` days before `nowIso`, to give an installation tenure. */
+function dailyOnTimeHistory(contributor: string, nowIso: string, days: number): StoredBurst[] {
+  return Array.from({ length: days }, (_, d) => {
+    const end = new Date(Date.parse(nowIso) - (d + 1) * 86_400_000).toISOString().replace(".000Z", "Z");
+    return makeStoredBurst({
+      id: `${contributor}-history-${d}`, contributor_hash: contributor,
+      bucket_utc: end.slice(0, 13) + ":00:00Z", end_ts: end, received_at: end,
+    });
+  });
 }
 
 describe("TelemetryPayload strict allowlist", () => {
@@ -277,7 +307,8 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       baseline.push(
         makeStoredBurst({
           id: `base-${i}`,
-          received_at: "2026-12-10T14:26:00Z",
+          start_ts: "2026-12-10T14:05:00Z", end_ts: "2026-12-10T14:25:00Z",
+          bucket_utc: "2026-12-10T14:00:00Z", received_at: "2026-12-10T14:26:00Z",
           contributor_hash: `dev-${i}`,
           delta_pct: 5.0,
           delta_input_tokens: 120_000,
@@ -317,35 +348,143 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     expect(matched.deltaPct).not.toBeNull();
     expect(matched.deltaPct ?? 0).toBeLessThan(-30);
 
+    // Every device has reported on time daily for over a week, so each vote has full weight.
+    const nowIso = "2026-12-15T15:00:00Z";
+    const tenure = baseline.flatMap((b) => dailyOnTimeHistory(b.contributor_hash, nowIso, 8));
     const alert = detectNerfShift({
       provider: "codex",
       planTier: "pro_200",
       windowType: "5h",
+      weights: reporterWeights(tenure, nowIso),
       baselineBursts: baseline,
       recentBursts: recent,
-      nowIso: "2026-12-15T15:00:00Z",
+      nowIso,
     });
     expect(alert).not.toBeNull();
     expect(alert?.severity).toBe("community_quorum");
     expect(alert?.shifted_contributors).toBeGreaterThanOrEqual(25);
+    expect(alert?.summary).toContain("100% of the vote is from established installations");
+
+    // Without history the same devices are brand new: no weight, so no alert.
+    expect(detectNerfShift({
+      provider: "codex", planTier: "pro_200", windowType: "5h",
+      baselineBursts: baseline, recentBursts: recent, nowIso,
+    })).toBeNull();
   });
 
-  it("counts accepted reporters immediately with one comparable vote per installation", () => {
+  it("weights votes by days of on-time reporting, ramping from 0 to a cap without a cliff", () => {
     const now = "2026-12-15T15:00:00Z";
-    const receipt = (days: number) => makeStoredBurst({
-      id: String(days), contributor_hash: "one", received_at: new Date(Date.parse(now) - days * 86400000).toISOString(),
+    const hoursAgo = (h: number) => new Date(Date.parse(now) - h * 3600_000).toISOString().replace(".000Z", "Z");
+    // A burst that ended `endedHoursAgo` hours before now and reached the server `lagHours` later.
+    const report = (id: string, endedHoursAgo: number, lagHours = 0.1) => makeStoredBurst({
+      id: `${id}-${endedHoursAgo}-${lagHours}`, contributor_hash: id,
+      bucket_utc: hoursAgo(endedHoursAgo).slice(0, 13) + ":00:00Z",
+      start_ts: hoursAgo(endedHoursAgo + 0.25), end_ts: hoursAgo(endedHoursAgo),
+      received_at: hoursAgo(endedHoursAgo - lagHours),
     });
-    const weights = (days: number[]) => reporterWeights(days.map(receipt), now);
-    expect(weights([0]).get("one")).toBe(1);
-    const trusted = weights([0, 1]);
+    const weight = (rows: StoredBurst[]) => reporterWeights(rows, now).get(rows[0]!.contributor_hash) ?? 0;
+
+    // Registered today: one day of history, no say yet, however much it reports.
+    expect(weight([report("fresh", 1), report("fresh", 5), report("fresh", 20)])).toBe(0);
+    // Two reports 20 minutes apart either side of midnight are still one day.
+    expect(weight([report("midnight", 15.4), report("midnight", 15.1)])).toBe(0);
+
+    // Each further day of on-time reports adds the same step until the cap.
+    const days = (n: number) => Array.from({ length: n }, (_, d) => report("steady", d * 24 + 2));
+    const ramp = Array.from({ length: 12 }, (_, i) => weight(days(i + 1)));
+    expect(ramp[0]).toBe(0);
+    expect(ramp[1]).toBeCloseTo(1 / (TENURE_FULL_WEIGHT_DAYS - 1));
+    expect(ramp[TENURE_FULL_WEIGHT_DAYS - 2]).toBeLessThan(1);
+    expect(ramp[TENURE_FULL_WEIGHT_DAYS - 1]).toBe(1);
+    expect(ramp.at(-1)).toBe(1);
+    for (let i = 1; i < ramp.length; i++) {
+      expect(ramp[i]! - ramp[i - 1]!).toBeGreaterThanOrEqual(0);
+      expect(ramp[i]! - ramp[i - 1]!).toBeLessThanOrEqual(1 / (TENURE_FULL_WEIGHT_DAYS - 1) + 1e-9);
+    }
+    expect([0, 1, 4, 7, 30].map(tenureWeight)).toEqual([0, 0, 0.5, 1, 1]);
+
+    // A first sync uploading a week of history at once earns nothing for the backdated days.
+    const backfill = Array.from({ length: 7 }, (_, d) => report("backfill", (d + 2) * 24, (d + 2) * 24 - 0.5));
+    expect(backfill.every((row) => !receivedOnTime(row))).toBe(true);
+    expect(weight([...backfill, report("backfill", 2)])).toBe(0);
+    // A generous gap still counts: received 23h after it ended is on time.
+    expect(receivedOnTime(report("offline", 30, 23))).toBe(true);
+    expect(receivedOnTime(report("offline", 30, 25))).toBe(false);
+    expect(receivedOnTime(report("skew", 1, -10 / 60))).toBe(true);
+    expect(receivedOnTime(report("skew", 1, -11 / 60))).toBe(false);
+    expect(weight([report("future", -48, -49), report("future", 30)])).toBe(0);
+    // Receipts after `now` (a rebuild of an earlier hour) and beyond the lookback are ignored.
+    expect(weight([report("future", -48), report("future", 1)])).toBe(0);
+    expect(weight([report("old", 40 * 24), report("old", 1)])).toBe(0);
+  });
+
+  it("pairs one comparable vote per installation, only from on-time reports with weight", () => {
+    const now = "2026-12-15T15:00:00Z";
+    const trusted = reporterWeights(dailyOnTimeHistory("one", now, 8), now);
     expect(trusted.get("one")).toBe(1);
-    const current = {...receipt(0), delta_pct: receipt(1).delta_pct * 2};
-    const paired = pairedChanges([receipt(1)], [
-      current, current, {...current, model:"other"}, {...current, contributor_hash:"new"},
+    const before = makeStoredBurst({ id: "before", contributor_hash: "one", received_at: "2026-12-15T14:26:00Z" });
+    const current = { ...before, id: "current", delta_pct: before.delta_pct * 2 };
+    const paired = pairedChanges([before], [
+      current, current, { ...current, model: "other" }, { ...current, contributor_hash: "new" },
     ], trusted);
-    expect(paired).toMatchObject({total:1, shifted:1, influence:1, matchedDeltaPct:-50});
+    expect(paired).toMatchObject({ total: 1, totalWeight: 1, shifted: 1, influence: 1, matchedDeltaPct: -50, establishedSharePct: 100 });
     expect(paired.recentRows).toHaveLength(2);
     expect(pairedChanges([], [current], trusted).shifted).toBe(0);
+    // The same baseline uploaded two days late is stored history, not a baseline.
+    const late = { ...before, received_at: "2026-12-17T14:26:00Z" };
+    expect(pairedChanges([late], [current], trusted)).toMatchObject({ total: 0, totalWeight: 0, matchedDeltaPct: null, establishedSharePct: null });
+  });
+
+  it("does not let fresh keys with a backdated baseline cancel a real -30% shift", () => {
+    const nowIso = "2026-12-20T15:00:00Z";
+    const at = (iso: string, minutes: number) => new Date(Date.parse(iso) + minutes * 60_000).toISOString().replace(".000Z", "Z");
+    // Same workload for everyone; only delta_pct moves. 5% -> $X, 7.142857% -> 0.7 * $X (-30%).
+    const run = (id: string, hour: string, slot: number, deltaPct: number, receivedAt?: string) => {
+      const end = at(hour, 10 + slot);
+      return makeStoredBurst({
+        id: `${id}-${hour}`, contributor_hash: id, bucket_utc: hour,
+        start_ts: at(hour, 1 + slot), end_ts: end, received_at: receivedAt ?? at(end, 2),
+        delta_pct: deltaPct,
+      });
+    };
+    const dayHour = (day: number, hour: number) => `2026-12-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00:00Z`;
+    const cut = Number((5 / 0.7).toFixed(4));
+
+    // Six real installations: on-time reports every day for a week, then a 30% cut in the last 6h.
+    const real = ["real-a", "real-b", "real-c", "real-d", "real-e", "real-f"];
+    const realBaseline = real.flatMap((id, i) => [12, 13, 14, 15, 16, 17, 18, 19].map((day) => run(id, dayHour(day, 10), i, 5)));
+    const realNow = real.map((id, i) => run(id, dayHour(20, 13), i, cut));
+
+    // Seven keys registered today, everything uploaded in one session at 15:00: a backdated
+    // week (late), an on-time "baseline" from this morning, and a 0% "now".
+    const fresh = ["fresh-1", "fresh-2", "fresh-3", "fresh-4", "fresh-5", "fresh-6", "fresh-7"];
+    const session = "2026-12-20T15:00:00Z";
+    const freshBaseline = fresh.flatMap((id, i) => [
+      ...[13, 14, 15, 16, 17, 18, 19].map((day) => run(id, dayHour(day, 10), 10 + i, 5, session)),
+      run(id, dayHour(20, 3), 10 + i, 5, session),
+    ]);
+    const freshNow = fresh.map((id, i) => run(id, dayHour(20, 14), 10 + i, 5, session));
+
+    const baselineBursts = [...realBaseline, ...freshBaseline];
+    const recentBursts = [...realNow, ...freshNow];
+    const weights = reporterWeights([...baselineBursts, ...recentBursts], nowIso);
+    for (const id of fresh) expect(weights.get(id) ?? 0).toBe(0);
+    for (const id of real) expect(weights.get(id)).toBe(1);
+
+    const alert = detectNerfShift({
+      provider: "codex", planTier: "pro_200", windowType: "5h", weights, baselineBursts, recentBursts, nowIso,
+    });
+    expect(alert?.severity).toBe("watching");
+    expect(alert?.matched_delta_pct).toBeCloseTo(-30, 0);
+    expect(alert).toMatchObject({ shifted_contributors: 6, total_contributors: 6 });
+    expect(alert?.summary).toContain("100% of the vote is from established installations");
+
+    // Control: with the old rule (every key weight 1), this morning's on-time "baseline"
+    // pairs with the 0% "now" and the seven fresh votes pull the median to 0%.
+    const flat = new Map([...real, ...fresh].map((id) => [id, 1]));
+    expect(detectNerfShift({
+      provider: "codex", planTier: "pro_200", windowType: "5h", weights: flat, baselineBursts, recentBursts, nowIso,
+    })).toBeNull();
   });
 
   it("builds peak/off-peak heatmap and verbosity trends, and serializes canonical payloads", async () => {
@@ -418,5 +557,218 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       }],
     );
     expect(postReset7d.status).toBe("accepted");
+  });
+});
+
+function makeReportV2(overrides?: Partial<TelemetryPayloadV2>): TelemetryPayloadV2 {
+  return {
+    schema_version: 2,
+    provider: "claude",
+    machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+    readings: [
+      { ts: "2026-12-15T14:00:30Z", window_type: "5h", used_pct: 10, resets_at: "2026-12-15T18:00:00Z", plan_tier: "claude_max_100" },
+      { ts: "2026-12-15T14:20:30Z", window_type: "5h", used_pct: 14, resets_at: "2026-12-15T18:00:00Z", plan_tier: "claude_max_100" },
+    ],
+    bins: [makeBin({ minute_utc: "2026-12-15T14:05:00Z" })],
+    ...overrides,
+  };
+}
+
+function makeBin(overrides?: Partial<TokenMinuteBin>): TokenMinuteBin {
+  return {
+    minute_utc: "2026-12-15T14:05:00Z",
+    model: "claude-sonnet-4-6",
+    reasoning_effort: "unknown",
+    cli_version: "2.1.312",
+    input_tokens: 1_000,
+    cached_tokens: 20_000,
+    cache_write_tokens: 3_000,
+    output_tokens: 500,
+    reasoning_tokens: 0,
+    turns: 2,
+    ...overrides,
+  };
+}
+
+const reading = (ts: string, used: number, extra?: Partial<QuotaReading>): QuotaReading => ({
+  ts, window_type: "5h", used_pct: used, resets_at: "2026-12-15T18:00:00Z", plan_tier: "claude_max_100", ...extra,
+});
+
+function buildFrom(readings: ReadonlyArray<QuotaReading>, bins: ReadonlyArray<TokenMinuteBin>, chains?: StreamChains) {
+  return buildBurstsFromStream({
+    provider: "claude",
+    machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+    readings: readings.map(toStreamReading),
+    bins: bins.map(toStreamBin),
+    chains,
+  });
+}
+
+describe("Schema v2 reports", () => {
+  it.effect("accepts a v2 report next to v1 bursts and keeps both strict", () =>
+    Effect.gen(function* () {
+      const report = makeReportV2();
+      expect(yield* decodeStrictReportJson(JSON.stringify(report))).toEqual(report);
+      expect((yield* decodeStrictReportJson(JSON.stringify(makePayload()))).schema_version).toBe(1);
+      const batch = yield* decodeStrictBatchJson(JSON.stringify({ bursts: [makePayload(), report, { ...report, restart: true }] }));
+      expect(batch.bursts.map(b => b.schema_version)).toEqual([1, 2, 2]);
+
+      const full = { ...report, readings: Array(MAX_REPORT_READINGS).fill(report.readings[0]) };
+      const oversized = yield* Effect.exit(decodeStrictBatchJson(JSON.stringify({ bursts: [full, report] })));
+      expect(oversized._tag).toBe("Failure");
+      const bins = Array(MAX_REPORT_BINS).fill(makeBin());
+      const excessBins = yield* Effect.exit(decodeStrictBatchJson(JSON.stringify({ bursts: [{ ...report, bins }, report] })));
+      expect(excessBins._tag).toBe("Failure");
+
+      const rejected = [
+        { ...report, hostname: "laptop" },
+        { ...report, restart: false },
+        { ...report, readings: [{ ...report.readings[0], prompt: "fix auth" }] },
+        { ...report, bins: [{ ...makeBin(), cwd: "/home/dev/repo" }] },
+        { ...report, bins: [makeBin({ minute_utc: "2026-12-15T14:05:30Z" })] },
+        { ...report, bins: [makeBin({ model: "/home/dev/model" })] },
+        { ...report, bins: [makeBin({ output_tokens: -1 })] },
+        { ...report, readings: [reading("2026-12-15T14:00:30Z", 100.5)] },
+        { ...report, readings: [reading("2026-12-15 14:00:30", 10)] },
+        { ...report, readings: Array.from({ length: MAX_REPORT_READINGS + 1 }, (_, i) => reading(new Date(Date.UTC(2026, 11, 15, 14, 0, i)).toISOString(), 10)) },
+        { ...report, schema_version: 3 },
+        // v1 fields cannot ride along on a v2 report.
+        { ...report, delta_pct: 5 },
+      ];
+      for (const bad of rejected) {
+        const exit = yield* decodeStrictReportJson(JSON.stringify(bad)).pipe(Effect.exit);
+        expect(exit._tag).toBe("Failure");
+      }
+    }),
+  );
+
+  it("rejects reports that contradict themselves", () => {
+    expect(reportV2Problem(makeReportV2())).toBeUndefined();
+    const now = "2026-12-15T13:00:00Z";
+    expect(reportV2Problem(makeReportV2(), now)).toContain("future");
+    expect(reportV2Problem(makeReportV2({ readings: [] }), now)).toContain("future");
+    expect(reportV2Problem(makeReportV2({ readings: [], bins: [] }))).toContain("no readings");
+    expect(reportV2Problem(makeReportV2({ readings: [reading("2026-12-15T14:00:30Z", 10, { plan_tier: "pro_200" })] })))
+      .toContain("does not belong");
+    const twice = reading("2026-12-15T14:00:30Z", 10);
+    expect(reportV2Problem(makeReportV2({ readings: [twice, twice] }))).toBe("duplicate reading");
+    expect(reportV2Problem(makeReportV2({ bins: [makeBin(), makeBin({ output_tokens: 9 })] }))).toBe("duplicate bin");
+    // Different efforts of one model in one minute are separate bins.
+    expect(reportV2Problem(makeReportV2({ bins: [makeBin(), makeBin({ reasoning_effort: "high" })] }))).toBeUndefined();
+  });
+});
+
+describe("Server-side burst builder", () => {
+  it("keeps the anchor across an empty intraminute interval", () => {
+    const start = reading("2026-12-15T14:00:01Z", 10);
+    const next = reading("2026-12-15T14:00:55Z", 13);
+    const end = reading("2026-12-15T14:05:15Z", 15);
+    const result = buildFrom([start, next, end], [makeBin()]);
+    expect(result.bursts.map(b => b.payload.delta_pct)).toEqual([5]);
+  });
+
+  it("applies the minimum delta, span, reset, plan, decay and saturation rules", () => {
+    const bins = [makeBin({ minute_utc: "2026-12-15T14:05:00Z" }), makeBin({ minute_utc: "2026-12-15T14:25:00Z" })];
+    // +1 waits, +4 from the kept anchor reports.
+    const kept = buildFrom([reading("2026-12-15T14:00:30Z", 10), reading("2026-12-15T14:10:30Z", 11), reading("2026-12-15T14:30:30Z", 14)], bins);
+    expect(kept.bursts.map(b => [b.payload.start_ts, b.payload.end_ts, b.payload.delta_pct, b.payload.turns]))
+      .toEqual([["2026-12-15T14:00:30Z", "2026-12-15T14:30:30Z", 4, 4]]);
+    expect(kept.bursts[0]?.payload).toMatchObject({
+      schema_version: 2, plan_tier: "claude_max_100", model: "claude-sonnet-4-6", cli_version: "2.1.312",
+      bucket_utc: "2026-12-15T14:00:00Z", window_resets_at_bucket: "2026-12-15T18:00:00Z",
+      delta_input_tokens: 2_000, delta_cache_write_tokens: 6_000,
+    });
+
+    const breaks: Array<[string, ReadonlyArray<QuotaReading>]> = [
+      ["span over 3h", [reading("2026-12-15T10:00:00Z", 10), reading("2026-12-15T13:00:01Z", 20)]],
+      ["reset changed", [reading("2026-12-15T14:00:30Z", 10), reading("2026-12-15T14:30:30Z", 20, { resets_at: "2026-12-15T19:00:00Z" })]],
+      ["plan changed", [reading("2026-12-15T14:00:30Z", 10), reading("2026-12-15T14:30:30Z", 20, { plan_tier: "claude_max_200" })]],
+      ["plan unknown", [reading("2026-12-15T14:00:30Z", 10, { plan_tier: null }), reading("2026-12-15T14:30:30Z", 20, { plan_tier: null })]],
+      ["rolling decay", [reading("2026-12-15T14:00:30Z", 30), reading("2026-12-15T14:30:30Z", 20)]],
+      ["saturated", [reading("2026-12-15T14:00:30Z", 90), reading("2026-12-15T14:30:30Z", 100)]],
+    ];
+    for (const [label, readings] of breaks) {
+      const result = buildFrom(readings, bins);
+      expect(result.bursts, label).toEqual([]);
+      // The later reading becomes the next anchor.
+      expect(result.chains["5h"]?.anchor.ts, label).toBe(readings[1]?.ts);
+    }
+
+    // Future reset timestamps rounded by <=1s stay in the same interval across all providers; >1s still breaks.
+    const jittered = buildBurstsFromStream({
+      provider: "antigravity",
+      machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+      readings: [
+        toStreamReading({ ts: "2026-12-15T14:00:30Z", window_type: "5h", used_pct: 10, resets_at: "2026-12-15T18:00:00Z", plan_tier: "google_ai_pro_20" }),
+        toStreamReading({ ts: "2026-12-15T14:20:30Z", window_type: "5h", used_pct: 15, resets_at: "2026-12-15T18:00:01Z", plan_tier: "google_ai_pro_20" }),
+        toStreamReading({ ts: "2026-12-15T14:40:30Z", window_type: "5h", used_pct: 20, resets_at: "2026-12-15T18:00:03Z", plan_tier: "google_ai_pro_20" }),
+      ],
+      bins: bins.map(toStreamBin),
+    });
+    expect(jittered.bursts.map(b => [b.payload.start_ts, b.payload.end_ts, b.payload.delta_pct]))
+      .toEqual([["2026-12-15T14:00:30Z", "2026-12-15T14:20:30Z", 5]]);
+  });
+
+  it("attributes each bin to exactly one burst by minute and continues the chain across uploads", () => {
+    const readings = [
+      reading("2026-12-15T14:00:30Z", 10),
+      reading("2026-12-15T14:10:30Z", 13),
+      reading("2026-12-15T14:20:30Z", 16),
+      reading("2026-12-15T14:30:30Z", 19),
+    ];
+    const bins = ["14:00", "14:05", "14:10", "14:15", "14:20", "14:30"].map((m, i) =>
+      makeBin({ minute_utc: `2026-12-15T${m}:00Z`, input_tokens: 10 ** i }));
+    const whole = buildFrom(readings, bins);
+    // The anchor's own minute belongs to the burst that ended there; the closing minute to this one.
+    expect(whole.bursts.map(b => b.payload.delta_input_tokens)).toEqual([10 + 100, 1_000 + 10_000, 100_000]);
+
+    const first = buildFrom(readings.slice(0, 2), bins.slice(0, 3));
+    const second = buildFrom(readings.slice(2), bins, first.chains);
+    expect([...first.bursts, ...second.bursts]).toEqual(whole.bursts);
+    // Readings at or before the processed point are not replayed.
+    expect(buildFrom(readings, bins, whole.chains).bursts).toEqual([]);
+  });
+
+  it("keeps a per-model breakdown and labels multi-model bursts like v1", () => {
+    const result = buildFrom([reading("2026-12-15T14:00:30Z", 10), reading("2026-12-15T14:30:30Z", 14)], [
+      makeBin({ minute_utc: "2026-12-15T14:05:00Z", output_tokens: 9_000 }),
+      makeBin({ minute_utc: "2026-12-15T14:06:00Z", model: "claude-haiku-4-5", input_tokens: 400, cached_tokens: 0, cache_write_tokens: 0, output_tokens: 100, turns: 1 }),
+      makeBin({ minute_utc: "2026-12-15T14:07:00Z", reasoning_effort: "high", output_tokens: 1_000 }),
+    ]);
+    const burst = result.bursts[0]!;
+    expect(burst.payload.model).toBe("mixed");
+    expect(burst.payload.reasoning_effort).toBe("unknown");
+    expect(burst.models.map(m => [m.model, m.reasoning_effort, m.output_tokens, m.turns])).toEqual([
+      ["claude-haiku-4-5", "unknown", 100, 1],
+      ["claude-sonnet-4-6", "high", 1_000, 2],
+      ["claude-sonnet-4-6", "unknown", 9_000, 2],
+    ]);
+    expect(burst.payload.delta_output_tokens).toBe(10_100);
+  });
+
+  it("prices a multi-model burst per model", () => {
+    const sonnet = resolveTokenPrices("claude", "claude-sonnet-4-6")!;
+    const haiku = resolveTokenPrices("claude", "claude-haiku-4-5")!;
+    const usage = (model: string, input: number, cached: number, write: number, output: number) => ({
+      model, input_tokens: input, cached_tokens: cached, cache_write_tokens: write, output_tokens: output, reasoning_tokens: 0,
+    });
+    const models = [usage("claude-sonnet-4-6", 80_000, 900_000, 60_000, 18_000), usage("claude-haiku-4-5", 50_000, 0, 0, 4_000)];
+    const blended = blendTokenPrices(models, model => resolveTokenPrices("claude", model))!;
+    const totals = {
+      delta_input_tokens: 130_000, delta_cached_tokens: 900_000, delta_cache_write_tokens: 60_000,
+      delta_output_tokens: 22_000, delta_reasoning_tokens: 0,
+    };
+    const perModel = models.reduce((sum, m, i) => sum + computeTokenUsd({
+      delta_input_tokens: m.input_tokens, delta_cached_tokens: m.cached_tokens, delta_cache_write_tokens: m.cache_write_tokens,
+      delta_output_tokens: m.output_tokens, delta_reasoning_tokens: 0,
+    }, i === 0 ? sonnet : haiku), 0);
+    expect(computeTokenUsd(totals, blended)).toBeCloseTo(perModel, 10);
+    // Pricing everything as Sonnet would overstate the Haiku share.
+    expect(computeTokenUsd(totals, sonnet)).toBeGreaterThan(perModel);
+    expect(estimateBurstImpliedUsd({ ...totals, contributor_hash: "a", model: "mixed", delta_pct: 2, rates: blended }, "claude"))
+      .toBeCloseTo((perModel / 2) * 100, 1);
+    // A model without a known rate makes the whole burst unpriceable.
+    expect(blendTokenPrices([...models, usage("claude-unknown-9", 1, 0, 0, 0)], model => resolveTokenPrices("claude", model))).toBeUndefined();
+    expect(blendTokenPrices([...models, usage("claude-unknown-9", 0, 0, 0, 0)], model => resolveTokenPrices("claude", model))).toEqual(blended);
   });
 });

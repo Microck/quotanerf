@@ -1,4 +1,4 @@
-import { createDefaultConfig } from "../src/config.ts";
+import { createDefaultConfig, readConfig } from "../src/config.ts";
 import { claudePlanFromStatus, detectClaudePlan, detectClaudeTeam } from "../src/parsers/claude.ts";
 import { generateKeyPairSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
@@ -14,17 +14,24 @@ import {
   assertPathNotCredential,
   buildSchedulerArtifacts,
   buildSettledBursts,
+  claudeStatusLineCommand,
+  CLI_VERSION,
   detectInstalledClis,
+  hookInvocation,
   installClaudeStatusLineHook,
   installPiExtension,
   OMP_SEEN_LIMIT,
   OmpSeenStore,
   parseAgyUsageOutput,
+  parseClaudeStatusLineHook,
   parseOmpUsageOutput,
   pollAgyUsageCli,
+  previewBursts,
   readState,
+  readInstalledLauncher,
   readStoredQuotaFile,
   recordClaudeStatusLineSnapshot,
+  refreshScheduledRunner,
   removeClaudeStatusLineHook,
   resolveCliPaths,
   resolveSchedulerInvocation,
@@ -79,6 +86,14 @@ interface BufferedIo {
   readonly io: CliIo;
   readonly out: Array<string>;
   readonly err: Array<string>;
+}
+
+/** Install a stand-in scheduled runner the way setup does, with its version manifest. */
+async function installFakeRunner(paths: ReturnType<typeof testPaths>, content = "#!/bin/sh\n") {
+  const source = path.join(paths.homeDir, "fake-runner-" + Math.random().toString(36).slice(2));
+  await writeFile(source, content, { mode: 0o700 });
+  await refreshScheduledRunner(paths, resolveSchedulerInvocation(paths, { source }));
+  return hookInvocation(paths);
 }
 
 function createBufferedIo(stdinContent = ""): BufferedIo {
@@ -500,7 +515,8 @@ describe("Harness detection", () => {
       await mkdir(paths.codexSessionsDir, { recursive: true });
       const setup = createBufferedIo();
       await runCli(["share", "enable", "--skip-scheduler"], { paths, io: setup.io });
-      expect(setup.out.slice(0, 3)).toEqual([
+      expect(setup.out.slice(0, 4)).toEqual([
+        "Existing local usage history will be included on the next sync.",
         "  Codex         Local data only",
         "  Claude Code   Not detected",
         "  Antigravity   Not detected",
@@ -814,6 +830,7 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
       await writeFile(path.join(homeDir, "claude"),
         `#!/bin/sh\n[ "$1" = --version ] && echo 2.1.348 || echo '${status}'\n`, { mode: 0o755 });
     }
+    await installFakeRunner(paths);
     const previousPath = process.env["PATH"];
     try {
       process.env["PATH"] = homeDir;
@@ -823,7 +840,7 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
       const unset = createBufferedIo();
       await runCli(["share", "enable", "--skip-scheduler"], { paths, io: unset.io });
       expect(unset.out).toContain(
-        "  npx -y quotanerf share enable --provider claude --tier claude_team_standard  (or claude_team_premium)",
+        `  npx -y quotanerf@${CLI_VERSION} share enable --provider claude --tier claude_team_standard  (or claude_team_premium)`,
       );
       expect(JSON.parse(await readFile(paths.configFile, "utf8")).plan_tiers.claude).toBeUndefined();
 
@@ -847,11 +864,12 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
     await mkdir(paths.claudeProjectsDir, { recursive: true });
     const settings = { theme: "dark", statusLine: { type: "command", command: "my-status", padding: 3, refreshInterval: 10 } };
     await writeFile(paths.claudeSettingsFile, JSON.stringify(settings));
+    const runner = await installFakeRunner(paths);
     const { io } = createBufferedIo();
     const enable = () => runCli(["share", "enable", "--skip-scheduler"], { paths, io });
     await enable();
     const wrapped = JSON.parse(await readFile(paths.claudeSettingsFile, "utf8"));
-    expect(wrapped.statusLine.command).toContain("quotanerf hook claude-statusline");
+    expect(wrapped.statusLine.command).toBe(claudeStatusLineCommand(runner, "my-status"));
     expect(wrapped.statusLine.padding).toBe(3);
     await enable();
     expect(JSON.parse(await readFile(paths.claudeSettingsFile, "utf8"))).toEqual(wrapped);
@@ -891,10 +909,10 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
       "utf8",
     );
 
-    const installed = await installClaudeStatusLineHook(paths.claudeSettingsFile);
+    const installed = await installClaudeStatusLineHook(paths.claudeSettingsFile, ["/opt/quotanerf-sync", "/conf", "/data"]);
     expect(installed.previousCommand).toBe("~/.claude/my-status.sh");
     const wrappedJson = await readFile(paths.claudeSettingsFile, "utf8");
-    expect(wrappedJson).toContain("quotanerf hook claude-statusline --chain");
+    expect(wrappedJson).toContain("'/opt/quotanerf-sync' --claude-status '/conf' '/data' --chain");
     expect(wrappedJson).toContain("~/.claude/my-status.sh");
 
     // Record two settled statusLine readings
@@ -979,6 +997,248 @@ describe("Claude Code streaming deduplication and statusLine hook", () => {
     expect(restored.statusLine.command).toBe("~/.claude/my-status.sh");
     expect(restored.theme).toBe("dark");
   });
+});
+
+describe("Update freeze", () => {
+  it("records status line quota readings exactly like the Go runner", async () => {
+    // runner/claude_status_test.go checks the same fixture.
+    const fixture = JSON.parse(await readFile(new URL("./claude-status.json", import.meta.url), "utf8"));
+    for (const row of fixture.cases) {
+      const file = path.join(await makeTempWorkspace(), "data", "quota-claude.jsonl");
+      let asked = 0;
+      const written = await recordClaudeStatusLineSnapshot(JSON.stringify(row.input), file, new Date(fixture.now), async () => {
+        asked++;
+        return row.plan;
+      });
+      const lines = (await readFile(file, "utf8").catch(() => "")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+      expect({ name: row.name, written, lines }).toEqual({ name: row.name, written: row.lines.length, lines: row.lines });
+      expect(asked).toBe(row.lines.length === 0 ? 0 : 1);
+    }
+  });
+
+  it("builds and recognizes status line commands without the network", () => {
+    const argv = ["/home/o'brien/Quota Nerf/quotanerf-sync", "/home/o'brien/.config/quotanerf", "/data"];
+    const chain = `bash -c 'echo "$(pwd)"' | tee /tmp/it's.log`;
+    const command = claudeStatusLineCommand(argv, chain);
+    expect(command).not.toContain("npx");
+    expect(parseClaudeStatusLineHook(command)).toEqual({ kind: "local", runner: argv[0], chain });
+    expect(parseClaudeStatusLineHook(claudeStatusLineCommand(argv))).toEqual({ kind: "local", runner: argv[0] });
+    expect(parseClaudeStatusLineHook(claudeStatusLineCommand(argv, ""))).toEqual({ kind: "local", runner: argv[0], chain: "" });
+    expect(parseClaudeStatusLineHook(String.raw`npx --yes quotanerf hook claude-statusline --chain 'my '\''status'\'''`))
+      .toEqual({ kind: "npx", chain: "my 'status'" });
+    expect(parseClaudeStatusLineHook("npx --yes quotanerf hook claude-statusline")).toEqual({ kind: "npx" });
+    expect(parseClaudeStatusLineHook("npx -y quotanerf@0.1.20 hook claude-statusline")).toBeUndefined();
+    expect(parseClaudeStatusLineHook("my-status --claude-status")).toBeUndefined();
+
+    const winArgv = [
+      "C:\\Users\\O'Brien\\App Data\\quotanerf-sync.exe",
+      "C:\\Users\\O'Brien\\AppData\\Roaming\\quotanerf",
+      "C:\\Users\\O'Brien\\AppData\\Local\\quotanerf\\",
+    ];
+    const winChain = String.raw`"C:\Program Files\status.exe" --label "a \"b\""`;
+    const winCmd = claudeStatusLineCommand(winArgv, winChain);
+    expect(parseClaudeStatusLineHook(winCmd)).toEqual({ kind: "local", runner: winArgv[0], chain: winChain });
+    expect(parseClaudeStatusLineHook(claudeStatusLineCommand(winArgv))).toEqual({
+      kind: "local", runner: winArgv[0],
+    });
+  });
+
+  it("migrates an npx status line to the installed runner and restores the original on uninstall", async () => {
+    const paths = testPaths(await makeTempWorkspace());
+    await mkdir(paths.claudeProjectsDir, { recursive: true });
+    const original = "~/.claude/it's-mine.sh --compact";
+    const legacy = `npx --yes quotanerf hook claude-statusline --chain '${original.replace(/'/g, "'\\''")}'`;
+    await writeFile(paths.claudeSettingsFile, JSON.stringify({ theme: "dark", statusLine: { type: "command", command: legacy, padding: 2 } }));
+    // Configs from older setups may not have saved the original command.
+    await writeConfig(paths, { ...createDefaultConfig(), scheduler_installed: false });
+    const runner = await installFakeRunner(paths);
+    const launcher = await readFile(runner[0]!);
+
+    const { io, err } = createBufferedIo();
+    await runCli(["share", "enable", "--skip-scheduler", "--updates", "off"], { paths, io });
+    expect(err).toEqual([]);
+    const settings = JSON.parse(await readFile(paths.claudeSettingsFile, "utf8"));
+    expect(settings.statusLine).toEqual({ type: "command", command: claudeStatusLineCommand(runner, original), padding: 2 });
+    expect(JSON.parse(await readFile(paths.configFile, "utf8")).claude_original_statusline).toBe(original);
+    // Setup keeps a runner that already supports the status line.
+    expect(await readFile(runner[0]!)).toEqual(launcher);
+
+    await runCli(["uninstall", "--force"], { paths, io });
+    expect(JSON.parse(await readFile(paths.claudeSettingsFile, "utf8"))).toEqual({
+      theme: "dark", statusLine: { type: "command", command: original, padding: 2 },
+    });
+  });
+
+  it("keeps a customized QuotaNerf status line without double wrapping", async () => {
+    for (const customCmd of [
+      "npx -y quotanerf@0.1.20 hook claude-statusline",
+      "FOO=1 '/opt/quotanerf-sync' --claude-status '/conf' '/data' --chain 'my-status'",
+      String.raw`C:\custom\quotanerf-sync.exe --claude-status C:\conf C:\data`,
+    ]) {
+      const paths = testPaths(await makeTempWorkspace());
+      await mkdir(paths.claudeProjectsDir, { recursive: true });
+      const custom = JSON.stringify({ statusLine: { type: "command", command: customCmd } });
+      await writeFile(paths.claudeSettingsFile, custom);
+      await installFakeRunner(paths);
+      const { io, err } = createBufferedIo();
+      await runCli(["share", "enable", "--skip-scheduler"], { paths, io });
+      expect(err.join("\n")).toContain("Kept your customized QuotaNerf Claude status line");
+      expect(await removeClaudeStatusLineHook(paths.claudeSettingsFile)).toBe(false);
+      expect(await readFile(paths.claudeSettingsFile, "utf8")).toBe(custom);
+
+      const status = createBufferedIo();
+      await runCli(["share", "status"], { paths, io: status.io });
+      expect(JSON.parse(status.out.join("")).installation.hooks.claude).toBe("custom");
+    }
+  });
+
+  it("validates Claude settings before replacing an unversioned launcher", async () => {
+    const paths = testPaths(await makeTempWorkspace());
+    await mkdir(paths.claudeProjectsDir, { recursive: true });
+    await writeFile(paths.claudeSettingsFile, "{not valid json");
+    await mkdir(paths.dataDir, { recursive: true });
+    const launcher = resolveSchedulerInvocation(paths).argv[0]!;
+    await writeFile(launcher, "old runner");
+
+    const { io, err } = createBufferedIo();
+    await runCli(["init", "--no-input", "--claude-hook"], { paths, io });
+    expect(err.join("\n")).toContain("Check that Claude’s settings.json is valid and writable");
+    expect(await readFile(launcher, "utf8")).toBe("old runner");
+    expect((await readInstalledLauncher(paths)).version).toBeUndefined();
+  });
+
+  it("updates off freezes the status line and reports which versions run", async () => {
+    const paths = testPaths(await makeTempWorkspace());
+    await mkdir(paths.claudeConfigDir, { recursive: true });
+    await writeFile(paths.claudeSettingsFile, JSON.stringify({ statusLine: { type: "command", command: "npx --yes quotanerf hook claude-statusline" } }));
+    await writeConfig(paths, { ...createDefaultConfig(), sharing_enabled: true, scheduler_installed: true });
+    const runner = await installFakeRunner(paths);
+    await writeFile(path.join(paths.dataDir, "updates.json"), JSON.stringify({
+      Checked: "2026-12-01T00:00:00Z", Active: { Version: "99.0.0", SHA256: "ab".repeat(32), Signature: "" }, Previous: {}, Highest: "99.0.0",
+    }));
+
+    const before = createBufferedIo();
+    await runCli(["share", "status"], { paths, io: before.io });
+    expect(JSON.parse(before.out.join("")).installation).toEqual({
+      cli_version: CLI_VERSION,
+      auto_updates: true,
+      launcher: { installed: true, version: CLI_VERSION },
+      downloaded_release: "99.0.0",
+      scheduled_collector: { source: "signed_release", version: "99.0.0" },
+      hooks: { claude: "npx", antigravity: null },
+    });
+
+    const off = createBufferedIo();
+    await runCli(["updates", "off"], { paths, io: off.io });
+    expect(off.err).toEqual([]);
+    const text = off.out.join("\n");
+    expect(text).toContain("Automatic collector updates are off.");
+    expect(text).toContain("now runs the installed runner instead of npx");
+    expect(text).toContain(`Installed runner:      ${CLI_VERSION} at ${runner[0]}`);
+    expect(text).toContain("downloaded release 99.0.0 stays unused while updates are off");
+    expect(text).toContain("Claude Code hook:      installed runner");
+    expect(JSON.parse(await readFile(paths.claudeSettingsFile, "utf8")).statusLine.command).toBe(claudeStatusLineCommand(runner));
+
+    const after = createBufferedIo();
+    await runCli(["share", "status"], { paths, io: after.io });
+    expect(JSON.parse(after.out.join("")).installation).toMatchObject({
+      auto_updates: false,
+      scheduled_collector: { source: "launcher", version: CLI_VERSION },
+      hooks: { claude: "installed_runner" },
+    });
+    // The selection stays on disk so `updates on` resumes the same signed release.
+    expect(JSON.parse(await readFile(path.join(paths.dataDir, "updates.json"), "utf8")).Active.Version).toBe("99.0.0");
+  });
+
+  it("updates off explains how to replace an older runner without replacing it", async () => {
+    const paths = testPaths(await makeTempWorkspace());
+    await mkdir(paths.claudeConfigDir, { recursive: true });
+    const legacy = JSON.stringify({ statusLine: { type: "command", command: "npx --yes quotanerf hook claude-statusline" } });
+    await writeFile(paths.claudeSettingsFile, legacy);
+    await writeConfig(paths, { ...createDefaultConfig(), sharing_enabled: true, scheduler_installed: true });
+    // Setups from 0.1.23 and earlier copied the runner without a version manifest.
+    await mkdir(paths.dataDir, { recursive: true });
+    const launcher = resolveSchedulerInvocation(paths).argv[0]!;
+    await writeFile(launcher, "old runner");
+    await writeFile(path.join(paths.dataDir, "updates.json"), JSON.stringify({
+      Checked: "2026-12-01T00:00:00Z", Active: { Version: "99.0.0", SHA256: "ab".repeat(32), Signature: "" }, Previous: {}, Highest: "99.0.0",
+    }));
+
+    const { io, err, out } = createBufferedIo();
+    await runCli(["updates", "off"], { paths, io });
+    expect(err.join("\n")).toContain("still runs npx quotanerf");
+    expect(err.join("\n")).toContain("predates this setting");
+    expect(err.join("\n")).toContain(`npx -y quotanerf@${CLI_VERSION} share enable --updates off`);
+    expect(out.join("\n")).toContain("unknown version");
+    expect(out.join("\n")).toContain("older runner may still run downloaded release 99.0.0 while updates are off");
+    expect(out.join("\n")).not.toContain("stays unused while updates are off");
+    expect(await readFile(launcher, "utf8")).toBe("old runner");
+    expect(await readFile(paths.claudeSettingsFile, "utf8")).toBe(legacy);
+    expect((await readInstalledLauncher(paths)).version).toBeUndefined();
+
+    const status = createBufferedIo();
+    await runCli(["share", "status"], { paths, io: status.io });
+    expect(JSON.parse(status.out.join("")).installation).toMatchObject({
+      auto_updates: false,
+      launcher: { installed: true, version: null },
+      downloaded_release: "99.0.0",
+      scheduled_collector: { source: "unknown", version: null },
+    });
+  });
+
+  it("reports null scheduled_collector without a scheduler, recognizes custom Antigravity hooks, and preserves a frozen runner on share enable", async () => {
+    const paths = testPaths(await makeTempWorkspace());
+    await mkdir(path.dirname(paths.antigravitySettingsFile), { recursive: true });
+    await writeFile(
+      paths.antigravitySettingsFile,
+      JSON.stringify({ statusLine: { type: "command", command: "FOO=1 '/opt/quotanerf-sync' --agy-status" } }),
+    );
+    await installFakeRunner(paths, "#!/bin/sh\necho frozen\n");
+    await writeConfig(paths, { ...createDefaultConfig(), sharing_enabled: false, auto_updates: false, scheduler_installed: false });
+
+    const before = createBufferedIo();
+    await runCli(["share", "status"], { paths, io: before.io });
+    expect(JSON.parse(before.out.join("")).installation).toMatchObject({
+      auto_updates: false,
+      launcher: { installed: true, version: CLI_VERSION },
+      scheduled_collector: null,
+      hooks: { antigravity: "custom" },
+    });
+
+    // Re-enabling sharing or updating a tier with updates already off must not overwrite the frozen runner.
+    const enable = createBufferedIo();
+    await runCli(["share", "enable", "--provider", "codex", "--tier", "plus_20"], { paths, io: enable.io });
+    expect(await readFile(resolveSchedulerInvocation(paths).argv[0]!, "utf8")).toBe("#!/bin/sh\necho frozen\n");
+    expect((await readConfig(paths)).plan_tiers.codex).toBe("plus_20");
+  });
+
+  it("proxy status never replaces the runner and sync asks before replacing it with updates off", async () => {
+    const paths = testPaths(await makeTempWorkspace());
+    const key_file = path.join(paths.homeDir, "management");
+    await writeFile(key_file, "example-management");
+    const legacy = { url: "http://127.0.0.1:9", key_file, retention_seconds: 900 };
+    await writeConfig(paths, { ...createDefaultConfig(), auto_updates: false, proxy: legacy });
+    await mkdir(paths.dataDir, { recursive: true });
+    const launcher = resolveSchedulerInvocation(paths).argv[0]!;
+    await writeFile(launcher, "old runner");
+
+    const status = createBufferedIo();
+    await runCli(["proxy", "status"], { paths, io: status.io });
+    expect(JSON.parse(status.out.join(""))).toMatchObject({ enabled: true });
+    expect(status.err.join("")).toContain("predates the shared lock");
+    expect(await readFile(launcher, "utf8")).toBe("old runner");
+    expect((await readConfig(paths)).proxy).toEqual(legacy);
+
+    const sync = ["sync", "--no-poll-agy", "--no-poll-omp", "--json"];
+    await expect(runCli(sync, { paths, io: createBufferedIo().io })).rejects.toThrow("Rerun with --replace-runner");
+    expect(await readFile(launcher, "utf8")).toBe("old runner");
+    expect((await readConfig(paths)).proxy).toEqual(legacy);
+
+    await runCli([...sync, "--replace-runner"], { paths, io: createBufferedIo().io });
+    expect(await readFile(launcher, "utf8")).not.toBe("old runner");
+    expect((await readInstalledLauncher(paths)).version).toBe(CLI_VERSION);
+    expect((await readConfig(paths)).proxy?.lock_protocol).toBe(1);
+  }, 60_000);
 });
 
 describe("Antigravity parser, CLI commands, and scheduler", () => {
@@ -1213,11 +1473,18 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
       "utf8",
     );
 
-    // Wakeup 1: delta is only +1% (<2% threshold) -> must keep anchor at 10% and turn in carryover state
+    await writeConfig(paths, createDefaultConfig());
+    // Wakeup 1: both readings and the first turn go out as one v2 report. The +1% change is
+    // below the 2% threshold, so the server's chain keeps the 10% anchor and builds nothing.
     const firstWake = await scanLocalProviders({ paths, providers: ["codex"] });
     expect(firstWake.scans[0]?.turns).toHaveLength(1);
-    expect(firstWake.bursts).toHaveLength(0);
-    expect(firstWake.state.pending_anchors.some((a) => a.provider === "codex" && a.used_percent === 10)).toBe(true);
+    expect(firstWake.reports).toHaveLength(1);
+    const firstReport = firstWake.reports[0]?.payload;
+    expect(firstReport).toMatchObject({ schema_version: 2, provider: "codex", restart: true });
+    expect(firstReport?.schema_version === 2 && firstReport.readings.map(r => r.used_pct)).toEqual([10, 11]);
+    expect(previewBursts(firstWake.reports)).toHaveLength(0);
+    expect(firstWake.state.pending_anchors).toEqual([]);
+    expect(firstWake.state.v2_streams).toEqual(["codex"]);
 
     // Wakeup 2: append total_token_usage-only line bringing cumulative input to 150k and quota to 16% (+6% from anchor 10%)
     await appendFile(
@@ -1241,18 +1508,25 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     // Delta from 100k -> 150k total (60k -> 90k cached) = 20k uncached input, 30k cached
     expect(secondWake.scans[0]?.turns[0]?.input_tokens).toBe(20_000);
     expect(secondWake.scans[0]?.turns[0]?.cached_tokens).toBe(30_000);
-    expect(secondWake.bursts).toHaveLength(1);
-    expect(secondWake.bursts[0]?.payload.delta_pct).toBe(6);
-    expect(secondWake.state.pending_uploads).toHaveLength(1);
+    expect(secondWake.reports).toHaveLength(1);
+    expect(secondWake.reports[0]?.payload).not.toHaveProperty("restart");
+    // The server continues the chain across uploads: 10% -> 16% with only the later turn.
+    const serverBursts = previewBursts([...firstWake.reports, ...secondWake.reports]);
+    expect(serverBursts).toHaveLength(1);
+    expect(serverBursts[0]).toMatchObject({ delta_pct: 6, delta_input_tokens: 20_000, start_ts: "2026-12-15T14:00:00Z" });
+    expect(secondWake.state.pending_reports).toHaveLength(2);
 
-    // 3. Durable pending_uploads retry on HTTP 500 + chunking >32 bursts on HTTP 200
+    // 3. Durable pending queues retry on HTTP 500 + chunking >32 entries on HTTP 200
+    let failSecondChunk = false;
     let failIngest = true;
     let incompleteAck = false;
     const receivedBatchSizes: Array<number> = [];
+    const received: Array<number> = [];
     const srv = createServer(async (req, res) => {
       const chunks: Array<Buffer> = [];
       for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)));
-      if (failIngest) {
+      if (failIngest || (failSecondChunk && receivedBatchSizes.length === 1)) {
+        failSecondChunk = false;
         res.statusCode = 500;
         res.end("temporary outage");
         return;
@@ -1265,6 +1539,7 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
         return;
       }
       receivedBatchSizes.push(decoded.bursts.length);
+      received.push(...decoded.bursts.map(b => b.schema_version));
       res.setHeader("content-type", "application/json");
       res.end(
         JSON.stringify({
@@ -1287,54 +1562,62 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     });
     await writeSigningKey(paths, generateKeyPairSync("ed25519").privateKey.export({format:"der",type:"pkcs8"}).toString("hex"));
 
-    // Failed sync must keep pending_uploads intact
+    // Failed sync must keep the queue intact
     await expect(
       runCli(["sync", "--no-poll-agy"], { paths, io: createBufferedIo().io }),
     ).rejects.toThrow();
-    expect((await readState(paths)).pending_uploads).toHaveLength(1);
+    expect((await readState(paths)).pending_reports).toHaveLength(2);
 
     failIngest = false;
     incompleteAck = true;
-    const queued = (await readState(paths)).pending_uploads;
+    const queued = (await readState(paths)).pending_reports;
     await expect(runCli(["sync", "--no-poll-agy"], { paths, io: createBufferedIo().io }))
       .rejects.toThrow(/acknowledge/);
-    expect((await readState(paths)).pending_uploads).toEqual(queued);
+    expect((await readState(paths)).pending_reports).toEqual(queued);
     incompleteAck = false;
 
-    // Add 39 more bursts (total 40 > MAX_INGEST_BATCH_SIZE 32) and verify 2 chunked batches (32 + 8)
-    let usedPct = 16;
-    let resetEpoch = 1797361200;
-    for (let i = 0; i < 39; i++) {
-      usedPct += 6;
-      if (usedPct >= 96) {
-        usedPct = 6;
-        resetEpoch += 18_000;
-      }
-      const totalMin = 10 + i;
-      const hr = String(14 + Math.floor(totalMin / 60)).padStart(2, "0");
-      const min = String(totalMin % 60).padStart(2, "0");
-      await appendFile(
-        mixedRollout,
-        JSON.stringify({
-          timestamp: "2026-12-15T" + hr + ":" + min + ":00Z",
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: {
-              last_token_usage: { input_tokens: 40_000, cached_input_tokens: 20_000, output_tokens: 2_000, reasoning_output_tokens: 500 },
-            },
-            rate_limits: { plan_type: "pro", primary: { used_percent: usedPct, window_minutes: 300, resets_at: resetEpoch } },
-          },
-        }) + "\n",
-        "utf8",
-      );
-    }
+    // v1 bursts queued before the upgrade still go out, first, next to the v2 reports.
+    // 38 v1 + 2 v2 = 40 entries > MAX_INGEST_BATCH_SIZE 32, so two batches (32 + 8).
+    // Fail the second batch with HTTP 500 first to verify partial ack + idempotent retry.
+    const legacy = Array.from({ length: 38 }, (_, i) => ({
+      key: "codex:5h:legacy-" + String(i),
+      payload: {
+        schema_version: 1 as const,
+        provider: "codex" as const,
+        plan_tier: "pro_200" as const,
+        model: "gpt-5.3-codex",
+        reasoning_effort: "high" as const,
+        cli_version: "0.173.0",
+        window_type: "5h" as const,
+        window_resets_at_bucket: "2026-12-15T19:00:00Z",
+        bucket_utc: "2026-12-15T13:00:00Z",
+        start_ts: "2026-12-15T13:05:00Z",
+        end_ts: "2026-12-15T13:15:00Z",
+        machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+        delta_pct: 2 + i,
+        delta_input_tokens: 50_000,
+        delta_cached_tokens: 100_000,
+        delta_output_tokens: 2_000,
+        delta_reasoning_tokens: 1_000,
+        turns: 2,
+      },
+    }));
+    await writeState(paths, { ...(await readState(paths)), pending_uploads: legacy });
+
+    failSecondChunk = true;
+    await expect(
+      runCli(["sync", "--no-poll-agy", "--json"], { paths, io: createBufferedIo().io }),
+    ).rejects.toThrow();
+    expect(receivedBatchSizes).toEqual([32]);
+    expect((await readState(paths)).pending_uploads).toHaveLength(6);
+    expect((await readState(paths)).pending_reports).toHaveLength(2);
 
     const syncBuf = createBufferedIo();
     await runCli(["sync", "--no-poll-agy", "--json"], { paths, io: syncBuf.io });
-    expect(receivedBatchSizes.length).toBeGreaterThanOrEqual(2);
-    expect(receivedBatchSizes[0]).toBe(32);
+    expect(receivedBatchSizes).toEqual([32, 8]);
+    expect(received).toEqual([...Array(38).fill(1), 2, 2]);
     expect((await readState(paths)).pending_uploads).toHaveLength(0);
+    expect((await readState(paths)).pending_reports).toHaveLength(0);
   });
 
   it("preserves large pending queues without truncation, retains identical-timestamp turns across sessions, and skips ephemeral npx executables in scheduler resolution", async () => {
@@ -1450,10 +1733,11 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     );
 
     const multiScan = await scanLocalProviders({ paths: multiPaths, providers: ["claude"] });
-    expect(multiScan.bursts).toHaveLength(1);
-    expect(multiScan.bursts[0]?.payload.delta_input_tokens).toBe(20_000);
-    expect(multiScan.bursts[0]?.payload.delta_output_tokens).toBe(5_000);
-    expect(multiScan.bursts[0]?.payload.turns).toBe(2);
+    const multiBursts = previewBursts(multiScan.reports);
+    expect(multiBursts).toHaveLength(1);
+    expect(multiBursts[0]?.delta_input_tokens).toBe(20_000);
+    expect(multiBursts[0]?.delta_output_tokens).toBe(5_000);
+    expect(multiBursts[0]?.turns).toBe(2);
 
     // 3. Scheduler invocation skips ephemeral _npx binaries on PATH and runs the local copy directly
     const npxCacheBinDir = path.join(root, ".npm", "_npx", "deadbeef", "node_modules", ".bin");

@@ -1,5 +1,17 @@
 # Statistical methodology and verification
 
+## From readings to bursts
+
+The signed ingest endpoint accepts v1 bursts and v2 reports in the same batch. For local logs, schema v2 sends absolute readings with a UTC timestamp, window, used percentage, reset time and plan (null if unknown). Each active UTC minute has a separate row for each model, reasoning effort and CLI version. Rows contain turn counts and the five token counters below. The collector holds back the current and previous minute and waits for a recognized plan before starting a stream. Pending v1 uploads retain their original format. Cursors, unfinished anchors and unconsumed turns carry over to v2.
+
+A request can carry up to 32 entries, 100 readings and 500 minute rows in total, within 512 KiB. Readings and active minutes more than ten minutes ahead of receipt are rejected. The reset time can legitimately be in the future.
+
+The server tracks each installation, provider and window separately. A burst needs two readings at most three hours apart with the same known plan and reset. Reset timestamps may differ by up to one second while both resets are in the future. A decrease, saturation at 100%, a longer gap or a plan or reset change starts a new interval. Otherwise the server keeps the opening reading until usage rises by at least two percentage points (one for Antigravity's weekly window).
+
+A burst includes minutes after the opening minute through the closing minute, inclusive. For example, 10:02:30 to 10:05:15 includes 10:03, 10:04 and 10:05. A minute cannot be divided between adjacent bursts, so attribution close to a reading can differ from v1. If the threshold is reached in the opening minute, the server waits for a later minute instead of reporting an empty interval. Collectors resend cumulative totals when a late turn updates a recently sent minute. Retrying an older total cannot reduce the stored counts. Late data does not reopen a settled burst. Raw readings and minute totals, including those outside bursts, are eligible for deletion 30 days after receipt. Public JSON and CSV snapshots contain only burst summaries.
+
+CLIProxyAPI continues to settle v1 intervals locally because one proxy can serve several accounts and account matching stays on the machine.
+
 ## Direct quota-consumption model
 
 QuotaNerf models quota consumption directly across settled, contiguous intervals $i$ (requiring sufficient quota movement and rejecting reset crossings, 100% saturation, and rolling-window decay):
@@ -19,7 +31,7 @@ For each provider, QuotaNerf plugs $\hat{\beta}_k$ into a frozen reference codin
 
 $$V_{\text{window}} = \frac{100}{\sum_k \hat{\beta}_k T^{\text{ref}}_k} \cdot C^{\text{ref}}$$
 
-The server matches the provider and model ID exactly. A single quota delta cannot be split reliably across several models. The CLI labels these intervals `mixed` and only reports individual model IDs for single-model intervals. Reports without a verified rate stay in the raw audit export but cannot count toward a finding, a quorum or a dollar estimate. The CLI sends token counts, so adding a price on the server needs no client release. Offline estimates use the catalog bundled with that CLI.
+The server matches the provider and model ID exactly. For v2 the server prices each model’s tokens separately, sums their costs and uses the whole burst’s quota change once. The estimator uses a token-weighted rate for each category, which gives the same cost as summing by model. Reasoning is priced as output. A burst stays unpriced if any model with tokens lacks a rate. Legacy v1 `mixed` bursts lack a breakdown and remain unpriced. Reports without a verified rate stay in the raw audit export but cannot count toward a finding, a quorum or a dollar estimate. The CLI sends token counts, so adding a price on the server needs no client release. Offline estimates use the catalog bundled with that CLI.
 
 ## Maintenance
 
@@ -54,6 +66,10 @@ For example, a Claude reading of 0.25 followed by 0.28 with the same reset gives
 
 ## Comparing installations and confirming a change
 
-Each accepted installation counts immediately. The server pairs earlier and recent observations from the same installation, provider, plan, quota window, model and reasoning effort. It combines matching workloads into one vote per installation. An installation identifies a signing key. Several installations can share one subscription.
+The server pairs earlier and recent observations from the same installation, provider, plan, quota window, model and reasoning effort. It combines matching workloads into one vote per installation. An installation identifies a signing key. Several installations can share one subscription.
 
-A single matched installation can produce a comparison. A median drop of at least 15% with at least five installations down by that much triggers a watch. Confirmation requires at least 25 such installations and non-overlapping confidence intervals for the baseline and recent estimates.
+Reports ending more than ten minutes ahead of receipt are rejected. Only reports the server received within 24 hours of their end time can enter a comparison. Later uploads, such as a first sync or a machine that was offline, are stored and appear in the charts and contributor counts, but they can't serve as a baseline or a recent observation.
+
+Each vote is weighted by how long the server has seen that installation report on time in that provider, plan and quota window over the last 30 days. Days are 24-hour periods counted from its first on-time report. The weight is 0 on the first day, so a new installation appears in the charts right away but has no say in the headline change or alerts. Each further day with an on-time report adds 1/6, up to full weight after seven such days. Keys created together gain weight a day at a time rather than all at once. The outlier filters for comparisons only look at weighted, on-time reports.
+
+A single matched installation can produce a comparison. The headline change is the weighted median of the per-installation changes. A median drop of at least 15% where the installations down by that much add up to a weight of at least five triggers a watch. Confirmation requires a weight of at least 25 and non-overlapping confidence intervals for the baseline and recent estimates. Alerts and summaries show the share of the vote from installations at full weight (`established_vote_share_pct` in the summary).

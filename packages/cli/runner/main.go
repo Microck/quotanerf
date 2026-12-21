@@ -42,18 +42,26 @@ func (r Report) valid() bool {
 		if !timestampPattern.MatchString(stamp) {
 			return false
 		}
-	}
-	for _, n := range []int64{r.DeltaInputTokens, r.DeltaOutputTokens, r.DeltaCachedTokens, r.DeltaCacheWriteTokens, r.DeltaReasoningTokens} {
-		if n < 0 || n > 500000000 {
+		if _, err := time.Parse(time.RFC3339Nano, stamp); err != nil {
 			return false
 		}
 	}
-	return r.DeltaPct >= 0 && r.DeltaPct <= 100 && r.Turns >= 0 && r.Turns <= 10000
+	for _, n := range []int64{r.DeltaInputTokens, r.DeltaOutputTokens, r.DeltaCachedTokens, r.DeltaCacheWriteTokens, r.DeltaReasoningTokens} {
+		if n < 0 || n > maxTokenCount {
+			return false
+		}
+	}
+	if !(r.DeltaPct >= 0 && r.DeltaPct <= 100 && r.Turns >= 0 && r.Turns <= maxTurnCount) {
+		return false
+	}
+	body, err := json.Marshal(r)
+	return err == nil && batchWrapperBytes+len(body) <= maxIngestBatchBytes
 }
 
-func post(client *http.Client, endpoint, token string, reports []Report) (int, error) {
+// post sends v1 bursts and v2 reports. The array keeps its v1 name.
+func post(client *http.Client, endpoint, token string, reports []any) (int, error) {
 	body, err := json.Marshal(struct {
-		Bursts []Report `json:"bursts"`
+		Bursts []any `json:"bursts"`
 	}{reports})
 	if err != nil {
 		return 0, err
@@ -140,17 +148,67 @@ func (s *State) deliver(endpoint, token, statePath, logPath string) error {
 			validUploads = append(validUploads, item)
 		}
 	}
-	if len(validUploads) != len(s.PendingUploads) {
-		s.PendingUploads = validUploads
+	validReports := make([]EntryV2, 0, len(s.PendingReports))
+	droppedProviders := map[string]bool{}
+	for _, item := range s.PendingReports {
+		if item.Payload.valid() {
+			validReports = append(validReports, item)
+		} else if item.Payload.Provider != "" {
+			droppedProviders[item.Payload.Provider] = true
+		}
+	}
+	if len(validUploads) != len(s.PendingUploads) || len(validReports) != len(s.PendingReports) {
+		s.PendingUploads, s.PendingReports = validUploads, validReports
+		s.markDroppedReportRestarts(droppedProviders)
 		if err := s.save(statePath); err != nil {
 			return err
 		}
 	}
-	for len(s.PendingUploads) > 0 {
-		batch := s.PendingUploads[:min(32, len(s.PendingUploads))]
-		reports := make([]Report, len(batch))
-		for i, item := range batch {
-			reports[i] = item.Payload
+	// v1 bursts go first, then v2 reports, split so every batch stays within all shared limits:
+	// <= 32 entries, <= 100 readings, <= 500 bins, and <= 512 KiB JSON body.
+	for len(s.PendingUploads)+len(s.PendingReports) > 0 {
+		reports := make([]any, 0, min(maxIngestBatchSize, len(s.PendingUploads)+len(s.PendingReports)))
+		v1, v2 := 0, 0
+		batchBytes := batchWrapperBytes
+		batchReadings, batchBins := 0, 0
+
+		for v1 < len(s.PendingUploads) && len(reports) < maxIngestBatchSize {
+			item := s.PendingUploads[v1].Payload
+			encoded, err := json.Marshal(item)
+			if err != nil {
+				return err
+			}
+			sep := 0
+			if len(reports) > 0 {
+				sep = 1
+			}
+			if len(reports) > 0 && batchBytes+sep+len(encoded) > maxIngestBatchBytes {
+				break
+			}
+			reports = append(reports, item)
+			batchBytes += sep + len(encoded)
+			v1++
+		}
+		for v2 < len(s.PendingReports) && len(reports) < maxIngestBatchSize {
+			item := s.PendingReports[v2].Payload
+			encoded, err := json.Marshal(item)
+			if err != nil {
+				return err
+			}
+			sep := 0
+			if len(reports) > 0 {
+				sep = 1
+			}
+			if len(reports) > 0 && (batchReadings+len(item.Readings) > maxReportReadings ||
+				batchBins+len(item.Bins) > maxReportBins ||
+				batchBytes+sep+len(encoded) > maxIngestBatchBytes) {
+				break
+			}
+			reports = append(reports, item)
+			batchBytes += sep + len(encoded)
+			batchReadings += len(item.Readings)
+			batchBins += len(item.Bins)
+			v2++
 		}
 		status, err := post(client, endpoint, token, reports)
 		if err != nil {
@@ -174,7 +232,8 @@ func (s *State) deliver(endpoint, token, statePath, logPath string) error {
 		if closeErr != nil {
 			return closeErr
 		}
-		s.PendingUploads = s.PendingUploads[len(batch):]
+		s.PendingUploads = s.PendingUploads[v1:]
+		s.PendingReports = s.PendingReports[v2:]
 		if err := s.save(statePath); err != nil {
 			return err
 		}
@@ -247,6 +306,18 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 	if s.Version != 1 {
 		return errors.New("unsupported state version")
 	}
+	paused := !c.SharingEnabled && c.SharePaused
+	if paused {
+		s.PendingAnchors = []Quota{}
+		s.PendingTurns = []Turn{}
+		s.PendingUploads = []Entry{}
+		s.PendingReports = []EntryV2{}
+		s.V2Streams = []string{}
+		s.EmittedBins = nil
+		s.Proxy = nil
+		s.ProxyError = ""
+		return s.save(statePath)
+	}
 	turns, quotas, _, err := scanSources(paths, &s, c.Proxy != nil)
 	if err != nil {
 		return err
@@ -258,19 +329,23 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 		// Never settle old local anchors against proxy usage.
 		s.PendingTurns = slices.DeleteFunc(s.PendingTurns, func(t Turn) bool { return t.Provider != "antigravity" })
 		s.PendingAnchors = slices.DeleteFunc(s.PendingAnchors, func(q Quota) bool { return q.Provider != "antigravity" })
+		// Local Codex and Claude data resumes after a gap, so their server chains restart.
+		s.V2Streams = slices.DeleteFunc(s.V2Streams, func(p string) bool { return p != "antigravity" })
+		s.EmittedBins = slices.DeleteFunc(s.EmittedBins, func(b EmittedMinuteBin) bool { return b.Provider != "antigravity" })
 	}
-	s.settle(c, turns, quotas)
+	s.collectReports(c, turns, quotas, time.Now().UnixMilli())
 	s.ProxyError = ""
 	if c.Proxy != nil {
 		if err := s.collectProxy(c, statePath); err != nil {
 			s.ProxyError = err.Error()
 			fmt.Fprintln(os.Stderr, "QuotaNerf:", err)
 		}
+		s.trim()
 	}
 	if err := s.save(statePath); err != nil {
 		return err
 	}
-	if !c.SharingEnabled || len(s.PendingUploads) == 0 {
+	if !c.SharingEnabled || len(s.PendingUploads)+len(s.PendingReports) == 0 {
 		return nil
 	}
 	tokenPath := filepath.Join(conf, "reporter.key")
@@ -293,6 +368,10 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--claude-status" {
+		claudeStatusHook(os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--agy-status" {
