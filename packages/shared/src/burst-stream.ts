@@ -101,10 +101,9 @@ function compareReadings(a: StreamReading, b: StreamReading): number {
     compareText(a.resets_at, b.resets_at) || compareText(a.plan_tier ?? "", b.plan_tier ?? "");
 }
 
-// Codex can round the same future reset to neighboring seconds.
-function sameReset(provider: Provider, a: StreamReading, b: StreamReading): boolean {
+// Providers can round the same future reset timestamp to neighboring seconds.
+function sameReset(a: StreamReading, b: StreamReading): boolean {
   if (a.resets_at === b.resets_at) return true;
-  if (provider !== "codex") return false;
   const start = Date.parse(a.resets_at);
   const end = Date.parse(b.resets_at);
   return Math.min(start, end) > b.ts_ms && Math.abs(start - end) <= 1000;
@@ -260,7 +259,7 @@ export function buildBurstsFromStream(options: BuildStreamOptions): BuildStreamR
       const planTier = intervalPlan(options.provider, anchor, current);
       if (
         planTier === undefined ||
-        !sameReset(options.provider, anchor, current) ||
+        !sameReset(anchor, current) ||
         current.ts_ms - anchor.ts_ms > MAX_BURST_SPAN_MS ||
         current.used_pct < anchor.used_pct ||
         current.used_pct >= 100

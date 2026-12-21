@@ -693,6 +693,20 @@ describe("Server-side burst builder", () => {
       // The later reading becomes the next anchor.
       expect(result.chains["5h"]?.anchor.ts, label).toBe(readings[1]?.ts);
     }
+
+    // Future reset timestamps rounded by <=1s stay in the same interval across all providers; >1s still breaks.
+    const jittered = buildBurstsFromStream({
+      provider: "antigravity",
+      machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+      readings: [
+        toStreamReading({ ts: "2026-12-15T14:00:30Z", window_type: "5h", used_pct: 10, resets_at: "2026-12-15T18:00:00Z", plan_tier: "google_ai_pro_20" }),
+        toStreamReading({ ts: "2026-12-15T14:20:30Z", window_type: "5h", used_pct: 15, resets_at: "2026-12-15T18:00:01Z", plan_tier: "google_ai_pro_20" }),
+        toStreamReading({ ts: "2026-12-15T14:40:30Z", window_type: "5h", used_pct: 20, resets_at: "2026-12-15T18:00:03Z", plan_tier: "google_ai_pro_20" }),
+      ],
+      bins: bins.map(toStreamBin),
+    });
+    expect(jittered.bursts.map(b => [b.payload.start_ts, b.payload.end_ts, b.payload.delta_pct]))
+      .toEqual([["2026-12-15T14:00:30Z", "2026-12-15T14:20:30Z", 5]]);
   });
 
   it("attributes each bin to exactly one burst by minute and continues the chain across uploads", () => {

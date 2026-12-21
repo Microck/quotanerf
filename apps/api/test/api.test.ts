@@ -1,4 +1,3 @@
-import { vi } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import { signReport } from "../../../packages/cli/src/client.ts";
 import { createServer, type Server } from "node:http";

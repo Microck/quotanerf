@@ -532,7 +532,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
       const weights = reporterWeights(eligibleRaw, ts);
       const webBleedDiagnostics7d = rawSlice.filter((b) => b.status === "web_bleed_diagnostic" && b.bucket_utc >= since7d).length;
       const eligible = catalog.priced(eligibleRaw);
-      const sliceBursts = withinSliceBounds(eligible, tierMeta.provider, weights);
+      const sliceBursts = withinSliceBounds(eligible, tierMeta.provider);
       if (!sliceBursts.length) continue;
       const votes = votingReports(eligible, weights, tierMeta.provider);
       slicesProcessed += 1;
