@@ -39,9 +39,9 @@ reports from codex and claude code also carry an account tag. it's a sha-256 has
 
 quotanerf keeps the id and email in memory only. it saves and uploads just the tag. five-hour reports use the tag of the weekly window. `quotanerf log` shows it as `account_tag`. reports from antigravity, omp, pi and CLIProxyAPI have no tag, since those sources don't expose an opaque account id without reading credentials (standalone emails are never hashed on their own).
 
-the tag tells the server when two installs use the same account. if both report usage over overlapping time, each quota change includes the other's usage, so the server excludes both reports. while the window is open, installs that share a tag count as one install in estimates and votes. the tag changes at every weekly reset.
+the tag tells the server when two installs use the same account. for v2 uploads it combines readings into one quota timeline and adds each machine's tokens. overlapping busy reports that involve a v1 delta are excluded on both sides. while the window is open, installs that share a tag count as one install in estimates and votes. the tag changes at every weekly reset.
 
-the server never shows the tag in public charts, endpoints or downloads. an hourly job deletes it 48 hours after the weekly reset and files that week's reports under the account's oldest install. cloudflare d1's time travel can still restore deleted data for up to 30 days.
+the server never shows the tag in public charts, endpoints or downloads. an hourly job deletes the tag and the tagged readings and minute bins 48 hours after the weekly reset hour ends. without a weekly reading it uses the first sample plus nine days. the combined bursts stay under the account's oldest install. cloudflare d1's time travel can still restore deleted data for up to 30 days.
 
 anyone who knows your account id and reset time can recompute the tag, so it is pseudonymous personal data under the gdpr. it's on by default whenever sharing is on. `quotanerf share disable` stops all reports, tag included.
 

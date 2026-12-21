@@ -56,6 +56,8 @@ export const FileCursor = Schema.Struct({
   last_total_cached: Schema.optionalKey(Schema.Int),
   last_total_output: Schema.optionalKey(Schema.Int),
   last_total_reasoning: Schema.optionalKey(Schema.Int),
+  account_tag: Schema.optionalKey(Schema.String),
+  account_tag_reset_ms: Schema.optionalKey(Schema.Finite),
 });
 export interface FileCursor extends Schema.Schema.Type<typeof FileCursor> {}
 
@@ -90,6 +92,7 @@ export const StoredQuotaAnchor = Schema.Struct({
 export interface StoredQuotaAnchor extends Schema.Schema.Type<typeof StoredQuotaAnchor> {}
 
 export const StoredTurnEvent = Schema.Struct({
+  account_tag: Schema.optionalKey(Schema.String),
   provider: Provider,
   timestamp_ms: Schema.Finite,
   timestamp_iso: Schema.String,
@@ -130,9 +133,16 @@ export interface ProxyCursor extends Schema.Schema.Type<typeof ProxyCursor> {}
 
 export const EmittedMinuteBin = Schema.Struct({
   provider: Provider,
+  account_tag: Schema.optionalKey(Schema.String),
   bin: TokenMinuteBin,
 });
 export interface EmittedMinuteBin extends Schema.Schema.Type<typeof EmittedMinuteBin> {}
+
+export const ActiveAccountTag = Schema.Struct({
+  tag: Schema.String,
+  reset_ms: Schema.Finite,
+});
+export interface ActiveAccountTag extends Schema.Schema.Type<typeof ActiveAccountTag> {}
 
 export const MAX_PENDING_QUEUE_SIZE = 1_000;
 
@@ -162,6 +172,8 @@ export const CliState = Schema.Struct({
   v2_streams: Schema.optionalKey(Schema.Array(Provider)),
   // Recently emitted minute bins so late turns send cumulative minute totals.
   emitted_bins: Schema.optionalKey(Schema.Array(EmittedMinuteBin)),
+  // Last recognized weekly account tag per provider for turns without a simultaneous reading.
+  active_account_tags: Schema.optionalKey(Schema.Record(Schema.String, ActiveAccountTag)),
   last_sync_at: Schema.optionalKey(Schema.String),
 });
 export interface CliState extends Schema.Schema.Type<typeof CliState> {}
@@ -295,7 +307,9 @@ export function boundPendingQueues(
     return { pendingUploads: nextUploads, pendingReports, v2Streams };
   }
   const dropped = pendingReports.slice(0, dropReports);
-  const droppedProviders = new Set<ProviderType>(dropped.map(entry => entry.payload.provider));
+  const droppedProviders = new Set<ProviderType>(
+    dropped.filter(entry => !entry.payload.account_tag).map(entry => entry.payload.provider),
+  );
   const { pendingReports: nextReports, v2Streams: nextStreams } = applyDroppedReportRestarts(
     pendingReports.slice(dropReports),
     v2Streams,
@@ -317,7 +331,7 @@ export function applyDroppedReportRestarts(
   for (let i = 0; i < nextReports.length; i++) {
     const entry = nextReports[i]!;
     const provider = entry.payload.provider;
-    if (!droppedProviders.has(provider) || restarted.has(provider) || entry.payload.readings.length === 0) continue;
+    if (entry.payload.account_tag || !droppedProviders.has(provider) || restarted.has(provider) || entry.payload.readings.length === 0) continue;
     restarted.add(provider);
     if (entry.payload.restart !== true) {
       const payload: TelemetryPayloadV2 = { ...entry.payload, restart: true };

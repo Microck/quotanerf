@@ -203,6 +203,7 @@ export const TelemetryPayloadV2 = Schema.Struct({
   schema_version: Schema.Literal(2),
   provider: Provider,
   machine_id: MachineId,
+  account_tag: Schema.optionalKey(AccountTag),
   restart: Schema.optionalKey(Schema.Literal(true)),
   readings: Schema.Array(QuotaReading).check(Schema.isMaxLength(MAX_REPORT_READINGS)),
   bins: Schema.Array(TokenMinuteBin).check(Schema.isMaxLength(MAX_REPORT_BINS)),

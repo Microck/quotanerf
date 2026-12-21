@@ -18,6 +18,7 @@ import { assertPathNotCredential } from "../paths.ts";
  * Prompts, replies, tool arguments, and file paths are never stored in memory.
  */
 export interface TokenTurnEvent {
+  readonly account_tag?: string;
   readonly provider: Provider;
   readonly timestamp_ms: number;
   readonly timestamp_iso: string;

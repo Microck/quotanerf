@@ -6,6 +6,7 @@ import type {
   StreamBin,
   StreamChains,
   TokenMinuteBin,
+  TelemetryPayloadV2,
   WindowChainState,
   NerfAlert,
   PlanTier,
@@ -34,6 +35,7 @@ export class AuthError extends Schema.TaggedError<AuthError>()(
 ) {}
 
 export interface BurstQuerySlice {
+  readonly accountTag?: string;
   readonly provider?: Provider | undefined;
   readonly plan_tier?: PlanTier | undefined;
   readonly window_type?: WindowType | undefined;
@@ -79,7 +81,23 @@ export interface AccountTagWindow {
   readonly weekly_reset: string | null;
 }
 
+export interface AccountInput {
+  readonly revision: number;
+  readonly contributor_hash: string;
+  readonly received_at: string;
+  readonly report: TelemetryPayloadV2;
+}
+
 export interface BurstStoreInterface {
+  readonly appendAccountInput: (
+    hash: string,
+    report: TelemetryPayloadV2,
+    receipt: string,
+    receivedAt: string,
+    maxInputs: number,
+  ) => Effect.Effect<"inserted" | "replayed" | "limit_exceeded", StorageError>;
+  readonly accountInputs: (tag: string, provider: Provider, limit: number) => Effect.Effect<readonly AccountInput[], StorageError>;
+  readonly publishAccount: (tag: string, provider: Provider, revision: number, legacyCount: number, rows: readonly StoredBurst[], changed: readonly string[]) => Effect.Effect<boolean, StorageError>;
   readonly priceRevisions: () => Effect.Effect<readonly { readonly day: string; readonly rates: string }[], StorageError>;
   readonly addPriceRevision: (day: string, rates: string) => Effect.Effect<void, StorageError>;
   readonly providerActivity: (since: string, until: string) => Effect.Effect<readonly (typeof ProviderActivity.Type)[], StorageError>;
@@ -97,6 +115,7 @@ export interface BurstStoreInterface {
     readonly provider: Provider;
     readonly windowType: WindowType;
     readonly sinceIso: string;
+    readonly accountTag?: string | undefined;
   }) => Effect.Effect<ReadonlyArray<ExistingBurstInterval>, StorageError>;
   readonly insertBurst: (
     burst: StoredBurst,
@@ -138,13 +157,14 @@ export interface BurstStoreInterface {
    * hourly cap excluded it (the overlap is the more useful reason).
    */
   readonly excludeAccountOverlaps: (ids: ReadonlyArray<string>, relabel: string | null) => Effect.Effect<void, StorageError>;
-  readonly accountTagMembers: () => Effect.Effect<ReadonlyArray<AccountTagMember>, StorageError>;
-  readonly accountTagWindows: () => Effect.Effect<ReadonlyArray<AccountTagWindow>, StorageError>;
+  readonly accountTagMembers: (tag?: string, provider?: Provider) => Effect.Effect<ReadonlyArray<AccountTagMember>, StorageError>;
+  readonly accountTagWindows: (tag?: string) => Effect.Effect<ReadonlyArray<AccountTagWindow>, StorageError>;
+  readonly isRetiredAccountTag: (tag: string) => Effect.Effect<boolean, StorageError>;
   /**
    * Store the tag's reports under `owner` and delete the tag. Accepted reports that would
    * give `owner` two votes in one hour are excluded, as the hourly cap would have done.
    */
-  readonly retireAccountTag: (accountTag: string, owner: string) => Effect.Effect<void, StorageError>;
+  readonly retireAccountTag: (accountTag: string, owner: string, retiredAt?: string) => Effect.Effect<void, StorageError>;
   readonly queryBursts: (slice: BurstQuerySlice) => Effect.Effect<ReadonlyArray<StoredBurst>, StorageError>;
   readonly upsertHourlyAggregates: (rows: readonly HourlyAggregateRow[], pricingVersion: string) => Effect.Effect<void, StorageError>;
   readonly queryHourlyAggregates: (params: {

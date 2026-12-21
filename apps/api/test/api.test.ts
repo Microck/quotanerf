@@ -220,7 +220,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     const sqlite = createSqliteBurstStore(":memory:");
 
     // Keep these synthetic intervals inside the 48-hour overlap lookback.
-    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-15T18:00:00Z") });
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-15T20:00:00Z") });
     try {
       const appLayer = Layer.mergeAll(
         sqlite.layer,
@@ -1122,15 +1122,17 @@ function storedRun(id: string, contributor: string, bucket: string, deltaPct: nu
 }
 
 describe("Account tag", () => {
+  afterEach(() => { vi.useRealTimers(); });
   const TAG = "5e".repeat(32);
   const OTHER_TAG = "a7".repeat(32);
 
   function setup() {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-15T20:00:00Z") });
     const sqlite = createSqliteBurstStore(":memory:");
     const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
     const limits = { authLimiter: new InMemoryRateLimiter(100, 60_000), writeLimiter: new InMemoryRateLimiter(100, 60_000) };
     const call = (req: Request) => Effect.runPromise(handleApiRequest(req, limits).pipe(Effect.provide(appLayer)));
-    const upload = async (key: string, bursts: ReadonlyArray<TelemetryPayload>) => {
+    const upload = async (key: string, bursts: ReadonlyArray<unknown>) => {
       const body = JSON.stringify({ bursts });
       const res = await call(new Request("http://local/api/v1/ingest", {
         method: "POST", headers: { authorization: signReport(key, body) }, body,
@@ -1146,6 +1148,121 @@ describe("Account tag", () => {
   const LAPTOP = "11111111-1111-4111-8111-111111111111";
   const DESKTOP = "22222222-2222-4222-8222-222222222222";
   const idle = { delta_input_tokens: 0, delta_cached_tokens: 0, delta_output_tokens: 0, delta_reasoning_tokens: 0, turns: 0 };
+
+  const reading = { ts: "2026-12-15T14:05:00Z", window_type: "5h", used_pct: 20,
+    resets_at: "2026-12-15T19:00:00Z", plan_tier: "pro_200" };
+  const closing = { ...reading, ts: "2026-12-15T14:25:00Z", used_pct: 30 };
+  const bin = { minute_utc: "2026-12-15T14:10:00Z", model: "gpt-5.3-codex", reasoning_effort: "high",
+    cli_version: "0.173.0", input_tokens: 100000, cached_tokens: 0, cache_write_tokens: 0,
+    output_tokens: 0, reasoning_tokens: 0, turns: 1 };
+  const laptopReport = { schema_version: 2, provider: "codex", machine_id: LAPTOP, account_tag: TAG,
+    restart: true, readings: [reading, closing], bins: [bin] };
+  const desktopReport = { ...laptopReport, machine_id: DESKTOP, bins: [{ ...bin, model: "gpt-5.4-mini" }] };
+
+  it("counts 100k + 100k once for a single 10% change and retires all tagged inputs", async () => {
+    const { sqlite, appLayer, upload, call } = setup();
+    try {
+      const laptop = newKey();
+      const desktop = newKey();
+      await upload(laptop, [laptopReport]);
+      const rows = () => Effect.runPromise(Effect.gen(function* () {
+        return yield* (yield* BurstStore).queryBursts({});
+      }).pipe(Effect.provide(appLayer)));
+      const [original] = await rows();
+      vi.setSystemTime(new Date("2026-12-15T20:01:00Z"));
+      const cache = sqlite.db.prepare(`INSERT INTO hourly_aggregates
+        (provider, plan_tier, window_type, bucket_utc, updated_at) VALUES ('codex','pro_200',?,'2026-12-15T15:00:00Z','sample')`);
+      cache.run("5h");
+      cache.run("7d");
+      await upload(desktop, [desktopReport]);
+      expect(sqlite.db.prepare("SELECT window_type FROM hourly_aggregates").all()).toEqual([{ window_type: "7d" }]);
+      cache.run("5h");
+      expect((await upload(laptop, [laptopReport])).accepted).toBe(0);
+      expect(sqlite.db.prepare("SELECT * FROM hourly_aggregates").all()).toHaveLength(2);
+      await upload(desktop, [{ ...desktopReport, readings: [] }]);
+      const combined = await rows();
+      expect(combined).toHaveLength(1);
+      expect(combined[0]).toMatchObject({ status: "accepted", contributor_hash: original!.contributor_hash,
+        delta_pct: 10, delta_input_tokens: 200000, turns: 2, model: "mixed",
+        models: [{ model: bin.model, input_tokens: 100000 }, { model: "gpt-5.4-mini", input_tokens: 100000 }] });
+      await Effect.runPromise(runNightlySnapshotExport("2026-12-15").pipe(Effect.provide(appLayer)));
+      for (const ext of ["json", "csv"]) {
+        const res = await call(new Request("http://local/api/v1/snapshots/2026-12-15." + ext));
+        const snapshot = await res.text();
+        expect(snapshot).toContain("200000");
+        expect(snapshot).not.toContain(TAG);
+        expect(snapshot).not.toMatch(/minute_utc|used_pct|machine_id|gpt-5.4-mini/);
+      }
+      const weekly = { ...reading, window_type: "7d", resets_at: "2026-12-20T09:30:00Z" };
+      await upload(desktop, [{ ...desktopReport, readings: [weekly], bins: [] }]);
+      const retire = (ts: string) => Effect.runPromise(runAccountTagRetention(ts).pipe(Effect.provide(appLayer)));
+      expect(await retire("2026-12-22T09:59:59Z")).toBe(0);
+      expect(await retire("2026-12-22T10:00:00Z")).toBe(1);
+      expect(sqlite.db.prepare("SELECT * FROM account_inputs").all()).toEqual([]);
+      expect(sqlite.db.prepare("SELECT * FROM account_replays").all()).toEqual([]);
+      const historical = await rows();
+      expect(historical).toHaveLength(1);
+      expect(historical[0]).toMatchObject({ contributor_hash: original!.contributor_hash, machine_id: LAPTOP,
+        delta_input_tokens: 200000, delta_pct: 10, models: combined[0]!.models });
+      expect(historical[0]?.account_tag).toBeUndefined();
+      vi.setSystemTime(new Date("2026-12-22T11:00:00Z"));
+      expect((await upload(desktop, [{ ...desktopReport, readings: [weekly] }])).excluded).toBe(1);
+      expect(sqlite.db.prepare("SELECT * FROM account_inputs").all()).toEqual([]);
+    } finally { sqlite.close(); }
+  });
+
+  it("replaces obsolete intervals after late readings and bins, isolated by account and window", async () => {
+    const { sqlite, upload } = setup();
+    try {
+      const laptop = newKey();
+      const desktop = newKey();
+      await upload(laptop, [{ ...laptopReport, readings: [closing], bins: [] }, { ...laptopReport, readings: [reading] }]);
+      await upload(desktop, [{ ...desktopReport, readings: [{ ...reading, ts: "2026-12-15T14:15:00Z", used_pct: 24 }], bins: [] }]);
+      await upload(desktop, [{ ...desktopReport, readings: [], bins: [{ ...bin, minute_utc: "2026-12-15T14:21:00Z" }] }]);
+      const weekly = [reading, closing].map(r => ({ ...r, window_type: "7d", resets_at: "2026-12-21T09:30:00Z" }));
+      await upload(laptop, [{ ...laptopReport, readings: weekly }, { ...laptopReport, account_tag: OTHER_TAG },
+        { ...laptopReport, account_tag: undefined }]);
+      expect(sqlite.db.prepare("SELECT window_type,delta_pct,delta_input_tokens FROM raw_bursts WHERE account_tag=? ORDER BY window_type,end_ts").all(TAG))
+        .toEqual([{ window_type: "5h", delta_pct: 4, delta_input_tokens: 100000 },
+          { window_type: "5h", delta_pct: 6, delta_input_tokens: 100000 },
+          { window_type: "7d", delta_pct: 10, delta_input_tokens: 200000 }]);
+      expect(sqlite.db.prepare("SELECT delta_input_tokens FROM raw_bursts WHERE account_tag IS NOT ?").all(TAG))
+        .toEqual([{ delta_input_tokens: 100000 }, { delta_input_tokens: 100000 }]);
+    } finally { sqlite.close(); }
+  });
+
+  for (const reversed of [true, false]) {
+    it(`combines matching model bins across machines in either order (reversed: ${reversed})`, async () => {
+      const { sqlite, upload } = setup();
+      try {
+        const reports = [
+          { ...laptopReport, readings: [reading] },
+          { ...laptopReport, machine_id: DESKTOP, readings: [closing] },
+        ];
+        for (const report of reversed ? reports.reverse() : reports) {
+          const key = newKey();
+          await upload(key, [report]);
+          await upload(key, [report]);
+        }
+        expect(sqlite.db.prepare(`SELECT delta_pct, delta_input_tokens, json_extract(models_json, '$[0].input_tokens') AS tokens,
+          json_array_length(models_json) AS models FROM raw_bursts WHERE status='accepted'`).all())
+          .toEqual([{ delta_pct: 10, delta_input_tokens: 200000, tokens: 200000, models: 1 }]);
+      } finally { sqlite.close(); }
+    });
+  }
+
+  for (const legacyFirst of [true, false]) {
+    it(`excludes both busy sides of mixed overlap (legacy first: ${legacyFirst})`, async () => {
+      const { sqlite, upload } = setup();
+      try {
+        const key = newKey();
+        const legacy = makeBurstPayload({ account_tag: TAG });
+        for (const report of legacyFirst ? [legacy, laptopReport] : [laptopReport, legacy]) await upload(key, [report]);
+        expect(sqlite.db.prepare("SELECT status FROM raw_bursts").all())
+          .toEqual([{ status: "overlap_excluded" }, { status: "overlap_excluded" }]);
+      } finally { sqlite.close(); }
+    });
+  }
 
   it("excludes both overlapping reports of one account from different installations", async () => {
     const { sqlite, upload, statusOf } = setup();
@@ -1350,6 +1467,106 @@ describe("Account tag", () => {
       expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM hourly_aggregates WHERE bucket_utc = '2026-12-15T14:00:00Z'").get()).toEqual({ n: 2 });
       expect(await Effect.runPromise(runAccountTagRetention("2026-12-25T00:00:00Z").pipe(Effect.provide(appLayer)))).toBe(1);
       expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM hourly_aggregates WHERE bucket_utc = '2026-12-15T14:00:00Z'").get()).toEqual({ n: 0 });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("isolates cross-provider replay ownership, ignores rejected legacy rows, merges bin columns via MAX, keeps per-burst received_at, and blocks late/retired uploads", async () => {
+    const { sqlite, appLayer, upload } = setup();
+    try {
+      const olderClaude = newKey();
+      const codexLaptop = newKey();
+      const codexDesktop = newKey();
+
+      // 1. Older contributor submits a tagged Claude burst with the same tag; Codex v2 replay must still publish.
+      const claudeV1 = makeBurstPayload({
+        provider: "claude",
+        plan_tier: "claude_pro_20",
+        model: "claude-sonnet-4-6",
+        account_tag: TAG,
+      });
+      expect((await upload(olderClaude, [claudeV1])).outcomes[0]?.status).toBe("accepted");
+
+      vi.setSystemTime(new Date("2026-12-15T20:01:00Z"));
+      // 2. Rejected legacy Codex v1 row with overlapping span must not poison Codex v2 replay.
+      const badLegacy = makeBurstPayload({
+        machine_id: DESKTOP,
+        account_tag: TAG,
+        start_ts: "2026-12-15T14:25:00Z",
+        end_ts: "2026-12-15T14:05:00Z",
+      });
+      expect((await upload(codexDesktop, [badLegacy])).outcomes[0]?.status).toBe("monotonicity_rejected");
+
+      // 3. Per-column MAX bin merging across reports from the same installation (including turns and cache_write_tokens).
+      const binHighInput = { ...bin, input_tokens: 120000, output_tokens: 1000, cache_write_tokens: 0, turns: 1 };
+      const binHighTurns = { ...bin, input_tokens: 90000, output_tokens: 5000, cache_write_tokens: 4000, turns: 4 };
+      await upload(codexLaptop, [{ ...laptopReport, bins: [binHighInput] }]);
+      await upload(codexLaptop, [{ ...laptopReport, readings: [], bins: [binHighTurns] }]);
+
+      const mergedRow = sqlite.db.prepare(
+        "SELECT status, delta_input_tokens, delta_cache_write_tokens, delta_output_tokens, turns, received_at FROM raw_bursts WHERE provider = 'codex' AND schema_version = 2",
+      ).get();
+      expect(mergedRow).toEqual({
+        status: "accepted",
+        delta_input_tokens: 120000,
+        delta_cache_write_tokens: 4000,
+        delta_output_tokens: 5000,
+        turns: 4,
+        received_at: "2026-12-15T20:01:00Z",
+      });
+
+      // 4. Per-burst received_at: a later unrelated upload on Dec 18 must not backdate a Dec 15 burst split.
+      vi.setSystemTime(new Date("2026-12-15T20:05:00Z"));
+      await upload(codexDesktop, [{
+        ...desktopReport,
+        readings: [{ ...reading, ts: "2026-12-15T14:15:00Z", used_pct: 24 }],
+        bins: [],
+      }]);
+      vi.setSystemTime(new Date("2026-12-18T10:00:00Z"));
+      const weekly = { ...reading, ts: "2026-12-18T09:00:00Z", window_type: "7d", resets_at: "2026-12-20T09:30:00Z", used_pct: 40 };
+      await upload(codexDesktop, [{ ...desktopReport, readings: [weekly], bins: [] }]);
+      const splitRows = sqlite.db.prepare(
+        "SELECT start_ts, end_ts, received_at FROM raw_bursts WHERE provider = 'codex' AND schema_version = 2 ORDER BY start_ts",
+      ).all();
+      expect(splitRows).toEqual([
+        { start_ts: "2026-12-15T14:05:00Z", end_ts: "2026-12-15T14:15:00Z", received_at: "2026-12-15T20:05:00Z" },
+        { start_ts: "2026-12-15T14:15:00Z", end_ts: "2026-12-15T14:25:00Z", received_at: "2026-12-15T20:05:00Z" },
+      ]);
+
+      // 5. Once stored weekly_reset expires (before retention runs), late 5h-only v2 and v1 uploads are rejected.
+      vi.setSystemTime(new Date("2026-12-22T10:05:00Z"));
+      const late5h = {
+        ...desktopReport,
+        readings: [{ ...reading, ts: "2026-12-21T14:00:00Z", resets_at: "2026-12-21T19:00:00Z" }],
+        bins: [],
+      };
+      expect((await upload(codexDesktop, [late5h])).outcomes[0]).toMatchObject({
+        status: "monotonicity_rejected",
+        reason: "account upload grace period has ended",
+      });
+      const lateV1 = makeBurstPayload({
+        account_tag: TAG,
+        bucket_utc: "2026-12-21T14:00:00Z",
+        start_ts: "2026-12-21T14:05:00Z",
+        end_ts: "2026-12-21T14:25:00Z",
+        window_resets_at_bucket: "2026-12-21T19:00:00Z",
+      });
+      expect((await upload(codexDesktop, [lateV1])).outcomes[0]).toMatchObject({
+        status: "monotonicity_rejected",
+        reason: "account upload grace period has ended",
+      });
+
+      // 6. After retirement, tombstones still block late 5h-only/bins-only/v1 uploads and purge at 30d.
+      expect(await Effect.runPromise(runAccountTagRetention("2026-12-22T10:05:00Z").pipe(Effect.provide(appLayer)))).toBe(1);
+      expect((await upload(codexDesktop, [late5h])).outcomes[0]?.status).toBe("monotonicity_rejected");
+      expect((await upload(codexDesktop, [lateV1])).outcomes[0]?.status).toBe("monotonicity_rejected");
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM account_inputs").get()).toEqual({ n: 0 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM retired_account_tags WHERE account_tag = ?").get(TAG)).toEqual({ n: 1 });
+      await Effect.runPromise(Effect.gen(function* () {
+        return yield* (yield* BurstStore).purgeRawTelemetry("2027-01-25T00:00:00Z");
+      }).pipe(Effect.provide(appLayer)));
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM retired_account_tags").get()).toEqual({ n: 0 });
     } finally {
       sqlite.close();
     }

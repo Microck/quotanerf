@@ -356,6 +356,34 @@ async function upgradeProxyRunner(paths: CliPaths, lock: SyncLock | undefined, r
   await writeConfig(paths, { ...config, proxy: { ...config.proxy, lock_protocol: 1 } }, { lock, expected: hash });
 }
 
+async function dropInvalidQueuedEntries(
+  paths: CliPaths,
+  pendingEntries: ReadonlyArray<UploadEntry>,
+  lock: SyncLock | undefined,
+): Promise<Array<UploadEntry>> {
+  // Drop permanently invalid queued entries consistently with the Go runner
+  // so one corrupt or retired entry cannot wedge later uploads.
+  const invalidKeys = new Set<string>();
+  const droppedV2Providers = new Set<ProviderType>();
+  let validEntries: Array<UploadEntry> = [];
+  for (const entry of pendingEntries) {
+    if (validateTelemetryReport(entry.payload) === undefined) {
+      validEntries.push(entry);
+    } else {
+      invalidKeys.add(entry.key);
+      if (isReportV2(entry.payload) && !entry.payload.account_tag) droppedV2Providers.add(entry.payload.provider);
+    }
+  }
+  if (invalidKeys.size > 0) {
+    const updatedReports = await acknowledgePendingUploads(paths, invalidKeys, lock, droppedV2Providers);
+    if (droppedV2Providers.size > 0) {
+      const v1Valid = validEntries.filter(entry => !isReportV2(entry.payload));
+      validEntries = [...v1Valid, ...updatedReports];
+    }
+  }
+  return validEntries;
+}
+
 async function runSyncCommand(
   paths: CliPaths,
   io: CliIo,
@@ -410,26 +438,7 @@ async function runSyncCommand(
     return;
   }
 
-  // Drop permanently invalid queued entries consistently with the Go runner
-  // so one corrupt or retired entry cannot wedge later uploads.
-  const invalidKeys = new Set<string>();
-  const droppedV2Providers = new Set<ProviderType>();
-  let validEntries: Array<UploadEntry> = [];
-  for (const entry of pendingEntries) {
-    if (validateTelemetryReport(entry.payload) === undefined) {
-      validEntries.push(entry);
-    } else {
-      invalidKeys.add(entry.key);
-      if (isReportV2(entry.payload)) droppedV2Providers.add(entry.payload.provider);
-    }
-  }
-  if (invalidKeys.size > 0) {
-    const updatedReports = await acknowledgePendingUploads(paths, invalidKeys, options.lock, droppedV2Providers);
-    if (droppedV2Providers.size > 0) {
-      const v1Valid = validEntries.filter(entry => !isReportV2(entry.payload));
-      validEntries = [...v1Valid, ...updatedReports];
-    }
-  }
+  const validEntries = await dropInvalidQueuedEntries(paths, pendingEntries, options.lock);
   if (validEntries.length === 0) {
     if (options.json) {
       io.stdout(JSON.stringify({ uploaded: false, payload_count: 0 }));
@@ -617,7 +626,7 @@ async function configureSources(paths: CliPaths, enabled: CliConfig, detected: r
 }
 
 function pauseSharingState(state: CliState, nowMs: number): CliState {
-  const { proxy: _proxy, proxy_error: _error, ...rest } = state;
+  const { proxy: _proxy, proxy_error: _error, active_account_tags: _tags, ...rest } = state;
   return {
     ...rest,
     share_since_ms: Math.max(state.share_since_ms ?? 0, nowMs),
@@ -853,6 +862,9 @@ function resumeLocal(paths: CliPaths, state: CliState): CliState {
     // Local Codex and Claude data starts again after a gap, so their server chains restart.
     v2_streams: (state.v2_streams ?? []).filter(p => p === "antigravity"),
     emitted_bins: (state.emitted_bins ?? []).filter(b => b.provider === "antigravity"),
+    ...(state.active_account_tags?.["antigravity"]
+      ? { active_account_tags: { antigravity: state.active_account_tags["antigravity"] } }
+      : { active_account_tags: {} }),
   };
 }
 

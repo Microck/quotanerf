@@ -915,7 +915,7 @@ export const buildMethodologyDocument = Effect.fn("Pricing.methodology")(functio
         `report in the last ${TENURE_LOOKBACK_DAYS} days, capped at 1. Only reports received within ` +
         `${ON_TIME_RECEIPT_HOURS}h of their end count toward a paired comparison; later uploads are charted only.`,
       outlier_filter: "3x MAD consistency-scaled per slice",
-      overlap_filter: "exact [start_ts, end_ts] overlap between installations sharing an account tag excludes both reports",
+      overlap_filter: "tagged v2 machines share one quota timeline. Busy overlapping v1 or mixed-version intervals are excluded on both sides.",
     },
     quorum: {
       community_min_contributors: COMMUNITY_QUORUM_CONTRIBUTORS,
