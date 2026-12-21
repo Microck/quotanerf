@@ -39,4 +39,6 @@ It doesn’t pin `npx` itself. `npx -y quotanerf …` runs whatever version npm 
 
 Reports contain a random installation ID, provider, plan, model, effort, CLI version, session times, token counts, turns and quota changes. The CLI signs reports locally. It never sends prompts, code, file names or credentials. Public daily downloads omit the installation ID.
 
+Codex, Claude Code and Antigravity reports also carry a weekly account tag: a SHA-256 hash of the provider, the weekly reset hour and an account ID (Codex user ID, Claude organization ID plus email on Team and Enterprise seats, Antigravity email). The CLI never stores or sends the ID or email. The server uses the tag to exclude overlapping reports from one account on several installations and to count those installations once. It never publishes the tag and deletes it 48 hours after the weekly reset. The tag is pseudonymous personal data and is on whenever sharing is on. See [the account tag](https://github.com/Microck/quotanerf#the-account-tag).
+
 Use `npx quotanerf sync --dry-run` to preview reports, `npx quotanerf log` to inspect uploads, `npx quotanerf share disable` to pause sharing, or `npx quotanerf uninstall` to remove it.

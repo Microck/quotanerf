@@ -62,6 +62,7 @@ type Quota struct {
 	DetectedPlanTier string  `json:"detected_plan_tier,omitempty"`
 	Model            string  `json:"model,omitempty"`
 	CliVersion       string  `json:"cli_version,omitempty"`
+	AccountTag       string  `json:"account_tag,omitempty"`
 }
 
 type Report struct {
@@ -84,6 +85,7 @@ type Report struct {
 	DeltaOutputTokens     int64   `json:"delta_output_tokens"`
 	DeltaReasoningTokens  int64   `json:"delta_reasoning_tokens"`
 	Turns                 int64   `json:"turns"`
+	AccountTag            string  `json:"account_tag,omitempty"`
 }
 
 type Entry struct {

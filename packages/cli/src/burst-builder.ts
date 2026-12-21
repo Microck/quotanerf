@@ -163,9 +163,23 @@ function buildSinglePayload(params: {
     delta_reasoning_tokens: params.totals.reasoningTokens,
     turns: params.totals.turnCount,
   };
-  return params.totals.cacheWriteTokens > 0
+  const withCacheWrite = params.totals.cacheWriteTokens > 0
     ? { ...base, delta_cache_write_tokens: params.totals.cacheWriteTokens }
     : base;
+  const tag = intervalAccountTag(params.anchor, params.current);
+  return tag === undefined ? withCacheWrite : { ...withCacheWrite, account_tag: tag };
+}
+
+/**
+ * Both readings of a report come from one account, so they carry the same tag, or the
+ * anchor has none (for example a reading from a source that cannot derive one).
+ * Conflicting tags send none.
+ */
+export function intervalAccountTag(start: QuotaSnapshotEvent, end: QuotaSnapshotEvent): string | undefined {
+  if (start.account_tag !== undefined && end.account_tag !== undefined && start.account_tag !== end.account_tag) {
+    return undefined;
+  }
+  return end.account_tag ?? start.account_tag;
 }
 
 interface WindowBuildResult {

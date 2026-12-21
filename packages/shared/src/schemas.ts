@@ -101,6 +101,14 @@ const MachineId = Schema.String.check(
   Schema.isPattern(/^[a-f0-9-]{16,64}$/),
 );
 
+/**
+ * Short-lived account tag: SHA-256 hex over provider, the account's weekly reset hour and a
+ * user identifier. Identical on every machine using the same account in the same week, so the
+ * server can link their reports without learning who the account belongs to.
+ */
+export const ACCOUNT_TAG_PATTERN = /^[a-f0-9]{64}$/;
+const AccountTag = Schema.String.check(Schema.isPattern(ACCOUNT_TAG_PATTERN));
+
 const NonNegTokenCount = Schema.Int.check(
   Schema.isBetween({ minimum: 0, maximum: 500_000_000 }),
 );
@@ -137,6 +145,7 @@ export const TelemetryPayload = Schema.Struct({
   delta_output_tokens: NonNegTokenCount,
   delta_reasoning_tokens: NonNegTokenCount,
   turns: TurnCount,
+  account_tag: Schema.optionalKey(AccountTag),
 });
 export interface TelemetryPayload extends Schema.Schema.Type<typeof TelemetryPayload> {}
 

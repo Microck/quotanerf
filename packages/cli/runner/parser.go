@@ -383,6 +383,7 @@ type storedQuotaLine struct {
 	ResetsAt         *string  `json:"resets_at"`
 	Model            string   `json:"model"`
 	CliVersion       string   `json:"cli_version"`
+	AccountTag       string   `json:"account_tag"`
 }
 
 // readStoredQuotaFile incrementally parses QuotaNerf's local quota JSONL log for
@@ -430,6 +431,7 @@ func readStoredQuotaFile(provider, quotaFilePath string, cursors *cursorStore, c
 			Model:            q.Model,
 			CliVersion:       q.CliVersion,
 			DetectedPlanTier: q.DetectedPlanTier,
+			AccountTag:       validAccountTag(q.AccountTag),
 		})
 	})
 	if err != nil {

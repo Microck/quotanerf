@@ -42,6 +42,7 @@ type claudeStatusLine struct {
 	Model      string  `json:"model"`
 	CliVersion string  `json:"cli_version"`
 	Plan       string  `json:"detected_plan_tier,omitempty"`
+	AccountTag string  `json:"account_tag,omitempty"`
 }
 
 // The hook passes both directories on every platform, so it works without the
@@ -66,7 +67,7 @@ func claudeStatusArgs(args []string) (dirs []string, chain string) {
 	return dirs, chain
 }
 
-func recordClaudeStatus(input []byte, quotaFile string, now time.Time, plan func() string) int {
+func recordClaudeStatus(input []byte, quotaFile string, now time.Time, plan func() string, identifier ...func() []string) int {
 	var data claudeStatusInput
 	if json.Unmarshal(input, &data) != nil || data.RateLimits == nil {
 		return 0
@@ -88,6 +89,10 @@ func recordClaudeStatus(input []byte, quotaFile string, now time.Time, plan func
 	}
 	ts := formatUtcIsoMs(now.UnixMilli())
 	tier := plan()
+	tag := ""
+	if data.RateLimits.SevenDay != nil && *data.RateLimits.SevenDay.ResetsAt > 0 && len(identifier) > 0 && identifier[0] != nil {
+		tag = accountTag("claude", unixSecondsToIsoUtc(*data.RateLimits.SevenDay.ResetsAt), identifier[0]())
+	}
 	model := ""
 	if data.Model != nil && data.Model.ID != nil {
 		model = *data.Model.ID
@@ -103,7 +108,7 @@ func recordClaudeStatus(input []byte, quotaFile string, now time.Time, plan func
 			continue
 		}
 		line, err := json.Marshal(claudeStatusLine{ts, w.kind, clampRoundPercent(*w.win.UsedPercentage),
-			unixSecondsToIsoUtc(*w.win.ResetsAt), normalizeModelID(model, "unknown"), version, tier})
+			unixSecondsToIsoUtc(*w.win.ResetsAt), normalizeModelID(model, "unknown"), version, tier, tag})
 		if err != nil {
 			return 0
 		}
@@ -124,15 +129,10 @@ func recordClaudeStatus(input []byte, quotaFile string, now time.Time, plan func
 	return count
 }
 
-// claudeStatusPlan returns a detected plan only when no explicit override exists.
-func claudeStatusPlan(conf string) string {
-	var c Config
-	if readJSON(filepath.Join(conf, "config.json"), &c) == nil && c.PlanTiers["claude"] != "" {
-		return ""
-	}
+func readClaudeAuthStatus() (claudeStatus, bool) {
 	exe, err := exec.LookPath("claude")
 	if err != nil {
-		return ""
+		return claudeStatus{}, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -140,6 +140,19 @@ func claudeStatusPlan(conf string) string {
 	var status claudeStatus
 	// Status can contain account details. Never log the response or error.
 	if err != nil || json.Unmarshal(output, &status) != nil || !status.LoggedIn {
+		return claudeStatus{}, false
+	}
+	return status, true
+}
+
+// claudeStatusPlan returns a detected plan only when no explicit override exists.
+func claudeStatusPlan(conf string) string {
+	var c Config
+	if readJSON(filepath.Join(conf, "config.json"), &c) == nil && c.PlanTiers["claude"] != "" {
+		return ""
+	}
+	status, ok := readClaudeAuthStatus()
+	if !ok {
 		return ""
 	}
 	return status.tier()
@@ -154,7 +167,38 @@ func claudeStatusHook(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 		defer wg.Done()
 		conf, data, err := hookDirectories(dirs)
 		if err == nil {
-			recordClaudeStatus(input, filepath.Join(data, "quota-claude.jsonl"), time.Now(), func() string { return claudeStatusPlan(conf) })
+			// One status call serves both the plan and the account tag. Its output stays in memory.
+			var loaded bool
+			var status claudeStatus
+			var ok bool
+			getStatus := func() (claudeStatus, bool) {
+				if !loaded {
+					status, ok = readClaudeAuthStatus()
+					loaded = true
+				}
+				return status, ok
+			}
+			recordClaudeStatus(
+				input,
+				filepath.Join(data, "quota-claude.jsonl"),
+				time.Now(),
+				func() string {
+					var c Config
+					if readJSON(filepath.Join(conf, "config.json"), &c) == nil && c.PlanTiers["claude"] != "" {
+						return ""
+					}
+					if st, valid := getStatus(); valid {
+						return st.tier()
+					}
+					return ""
+				},
+				func() []string {
+					if st, valid := getStatus(); valid {
+						return claudeAccountIdentifier(st.Subscription, st.OrgID, st.Email)
+					}
+					return nil
+				},
+			)
 		}
 	}()
 	if chain != "" {

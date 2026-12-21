@@ -40,6 +40,9 @@ export interface SqlExecutor {
   ) => Effect.Effect<T | null, StorageError>;
   readonly exists: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<boolean, StorageError>;
   readonly run: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<number, StorageError>;
+  readonly batch: (
+    statements: ReadonlyArray<{ readonly sql: string; readonly binds: ReadonlyArray<SqlPrimitive> }>,
+  ) => Effect.Effect<void, StorageError>;
 }
 
 export function decodeSqlRows<T>(
@@ -87,6 +90,7 @@ const RawBurstRowSchema = Schema.Struct({
   delta_reasoning_tokens: Schema.Int,
   turns: Schema.Int,
   received_at: Schema.String,
+  account_tag: Schema.NullOr(Schema.String),
   models_json: Schema.NullOr(Schema.String),
 });
 
@@ -120,6 +124,33 @@ const decodePlanTier = Schema.decodeUnknownOption(PlanTier);
 function streamBinds(stream: ReportStream): ReadonlyArray<SqlPrimitive> {
   return [stream.contributorHash, stream.machineId, stream.provider];
 }
+
+const AccountBurstRowSchema = Schema.Struct({
+  id: Schema.String,
+  contributor_hash: Schema.String,
+  start_ts: Schema.String,
+  end_ts: Schema.String,
+  local_tokens: Schema.Int,
+});
+
+const AccountTagMemberSchema = Schema.Struct({
+  account_tag: Schema.String,
+  contributor_hash: Schema.String,
+  first_seen: Schema.String,
+});
+
+const AccountTagWindowSchema = Schema.Struct({
+  account_tag: Schema.String,
+  first_start_ts: Schema.String,
+  weekly_reset: Schema.NullOr(Schema.String),
+});
+
+// Move every report of the tag that is not already under `owner`. OR IGNORE skips accepted
+// reports that would collide with one of owner's votes in the same hour.
+const REASSIGN_ACCOUNT_SQL = `UPDATE OR IGNORE raw_bursts
+  SET contributor_hash = ?1,
+      machine_id = COALESCE((SELECT machine_id FROM raw_bursts WHERE contributor_hash = ?1 ORDER BY received_at LIMIT 1), machine_id)
+  WHERE account_tag = ?2 AND contributor_hash != ?1`;
 
 const HourlyAggregateRowSchema = Schema.Struct({
   provider: Provider,
@@ -218,8 +249,8 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
            provider, plan_tier, model, reasoning_effort, cli_version, window_type,
            window_resets_at_bucket, bucket_utc, start_ts, end_ts,
            delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
-           delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json
-         ) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+           delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json, account_tag
+         ) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
         const makeBinds = (status: StoredBurst["status"]): ReadonlyArray<SqlPrimitive> => [
           burst.id,
           burst.contributor_hash,
@@ -245,6 +276,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
           burst.turns,
           burst.received_at,
           burst.models === undefined ? null : JSON.stringify(burst.models),
+          burst.account_tag ?? null,
         ];
 
         const changes = yield* sql.run(insertSql, makeBinds(burst.status));
@@ -259,6 +291,96 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
         }
         return { kind: "inserted" } as const;
       }),
+
+    findAccountBursts: (params) =>
+      sql.all(
+        `SELECT id, contributor_hash, start_ts, end_ts,
+                delta_input_tokens + delta_cached_tokens + delta_cache_write_tokens
+                  + delta_output_tokens + delta_reasoning_tokens AS local_tokens
+         FROM raw_bursts
+         WHERE account_tag = ?
+           AND provider = ?
+           AND status != 'monotonicity_rejected'
+           AND start_ts <= ?
+           AND end_ts >= ?
+           AND contributor_hash != ?
+           AND is_canary = 0`,
+        [params.accountTag, params.provider, params.untilIso, params.sinceIso, params.excludeContributor],
+        AccountBurstRowSchema,
+      ),
+
+    excludeAccountOverlaps: (ids, relabel) => {
+      const encodedIds = JSON.stringify(ids);
+      return sql.batch([
+        {
+          sql: `UPDATE raw_bursts SET status = 'overlap_excluded'
+                WHERE id IN (SELECT value FROM json_each(?))
+                  AND (status = 'accepted' OR (id = ? AND status = 'outlier_excluded'))`,
+          binds: [encodedIds, relabel],
+        },
+        {
+          sql: `DELETE FROM hourly_aggregates
+                WHERE EXISTS (
+                  SELECT 1 FROM raw_bursts rb
+                  WHERE rb.id IN (SELECT value FROM json_each(?))
+                    AND rb.provider = hourly_aggregates.provider
+                    AND rb.plan_tier = hourly_aggregates.plan_tier
+                    AND rb.window_type = hourly_aggregates.window_type
+                    AND hourly_aggregates.bucket_utc >= rb.bucket_utc
+                    AND hourly_aggregates.bucket_utc <= strftime('%Y-%m-%dT%H:%M:%SZ', datetime(rb.bucket_utc, '+24 hours'))
+                )`,
+          binds: [encodedIds],
+        },
+      ]);
+    },
+
+    accountTagMembers: () =>
+      sql.all(
+        `SELECT m.account_tag, m.contributor_hash,
+                (SELECT MIN(f.received_at) FROM raw_bursts f WHERE f.contributor_hash = m.contributor_hash AND f.is_canary = 0) AS first_seen
+         FROM (SELECT DISTINCT account_tag, contributor_hash FROM raw_bursts
+               WHERE account_tag IS NOT NULL AND is_canary = 0 AND status != 'monotonicity_rejected') m`,
+        [],
+        AccountTagMemberSchema,
+      ),
+
+    accountTagWindows: () =>
+      sql.all(
+        `SELECT account_tag, MIN(start_ts) AS first_start_ts,
+                MIN(CASE WHEN window_type = '7d' THEN window_resets_at_bucket END) AS weekly_reset
+         FROM raw_bursts
+         WHERE account_tag IS NOT NULL AND is_canary = 0 AND status != 'monotonicity_rejected'
+         GROUP BY account_tag`,
+        [],
+        AccountTagWindowSchema,
+      ),
+
+    retireAccountTag: (accountTag, owner) =>
+      sql.batch([
+        {
+          // Invalidate cached hourly rows (>48h included) whose 24h trailing window saw this tag.
+          sql: `DELETE FROM hourly_aggregates
+                WHERE EXISTS (
+                  SELECT 1 FROM raw_bursts rb
+                  WHERE rb.account_tag = ? AND rb.is_canary = 0
+                    AND rb.provider = hourly_aggregates.provider
+                    AND rb.plan_tier = hourly_aggregates.plan_tier
+                    AND rb.window_type = hourly_aggregates.window_type
+                    AND hourly_aggregates.bucket_utc >= rb.bucket_utc
+                    AND hourly_aggregates.bucket_utc <= strftime('%Y-%m-%dT%H:%M:%SZ', datetime(rb.bucket_utc, '+24 hours'))
+                )`,
+          binds: [accountTag],
+        },
+        { sql: REASSIGN_ACCOUNT_SQL, binds: [owner, accountTag] },
+        {
+          // Left behind only by a vote collision: one account keeps one vote per hour.
+          sql: `UPDATE raw_bursts SET status = 'outlier_excluded'
+                WHERE account_tag = ? AND contributor_hash != ? AND status = 'accepted'`,
+          binds: [accountTag, owner],
+        },
+        { sql: REASSIGN_ACCOUNT_SQL, binds: [owner, accountTag] },
+        { sql: "UPDATE raw_bursts SET account_tag = NULL WHERE account_tag = ?", binds: [accountTag] },
+      ]),
 
     queryBursts: (slice: BurstQuerySlice) => {
       const clauses: Array<string> = ["is_canary = 0"];
@@ -289,11 +411,12 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
                 provider, plan_tier, model, reasoning_effort, cli_version, window_type,
                 window_resets_at_bucket, bucket_utc, start_ts, end_ts,
                 delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
-                delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json
+                delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json, account_tag
          FROM raw_bursts ${where} ORDER BY bucket_utc ASC, start_ts ASC`,
         binds,
         RawBurstRowSchema,
-      ).pipe(Effect.map(rows => rows.map(({ models_json, ...row }): StoredBurst => {
+      ).pipe(Effect.map(rows => rows.map(({ models_json, account_tag, ...fields }): StoredBurst => {
+        const row = account_tag === null ? fields : { ...fields, account_tag };
         const models = models_json === null ? Option.none() : Schema.decodeUnknownOption(ModelsJson)(models_json);
         return Option.isSome(models) ? { ...row, models: models.value } : row;
       })));

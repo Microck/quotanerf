@@ -26,6 +26,26 @@ type claudeStatus struct {
 	LoggedIn     bool   `json:"loggedIn"`
 	Subscription string `json:"subscriptionType"`
 	Plan         string `json:"planTier"`
+	// Identity behind the account tag. Kept in memory only, never stored or sent.
+	OrgID string `json:"orgId"`
+	Email string `json:"email"`
+}
+
+// tagSamples tags every reading of one probe with the weekly window's reset.
+func (a claudeStatus) tagSamples(samples []Quota) {
+	if !a.LoggedIn {
+		return
+	}
+	for _, q := range samples {
+		if q.WindowType != "7d" {
+			continue
+		}
+		tag := accountTag("claude", q.ResetsAtIso, claudeAccountIdentifier(a.Subscription, a.OrgID, a.Email))
+		for i := range samples {
+			samples[i].AccountTag = tag
+		}
+		return
+	}
 }
 
 // tier maps signed-in status to a plan. Team seats come back as "team" with
@@ -99,6 +119,7 @@ func (s *State) checkClaude(paths Paths, c Config, readings []Quota) []Quota {
 	dir := filepath.Join(filepath.Dir(paths.ClaudeQuotaFile), "claude-usage")
 	samples, outcome := probeUsage(exe, dir, tier)
 	probe.Outcome = outcome
+	status.tagSamples(samples)
 	return samples
 }
 

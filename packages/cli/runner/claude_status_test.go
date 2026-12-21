@@ -126,4 +126,18 @@ func TestClaudeStatusPlanDetection(t *testing.T) {
 	if got := claudeStatusPlan(dir); got != "" {
 		t.Fatalf("override still detected %q", got)
 	}
+
+	// Hook emits weekly account_tag on both 5h and 7d lines even with an explicit plan override, without storing orgId/email.
+	teamStatus := `{"loggedIn":true,"subscriptionType":"team","orgId":"00000000-0000-4000-8000-0000000007ea","email":"dev@example.com"}`
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\necho '"+teamStatus+"'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	input := `{"version":"2.1.312","model":{"id":"claude-sonnet-4-6"},"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":1797361200},"seven_day":{"used_percentage":10,"resets_at":1797960000}}}`
+	var out bytes.Buffer
+	claudeStatusHook([]string{dir, dir}, strings.NewReader(input), &out, &out)
+	raw, err := os.ReadFile(filepath.Join(dir, "quota-claude.jsonl"))
+	wantTag := accountTag("claude", unixSecondsToIsoUtc(1797960000), claudeAccountIdentifier("team", "00000000-0000-4000-8000-0000000007ea", "dev@example.com"))
+	if err != nil || strings.Count(string(raw), `"account_tag":"`+wantTag+`"`) != 2 || strings.Contains(string(raw), "example.com") || strings.Contains(string(raw), "0000000007ea") {
+		t.Fatalf("unexpected tagged hook output: %s %v", raw, err)
+	}
 }

@@ -1,5 +1,6 @@
 import { Context, Effect, Schema } from "effect";
 import type {
+  AccountBurstInterval,
   ExistingBurstInterval,
   QuotaReading,
   StreamBin,
@@ -63,6 +64,21 @@ export interface ReportStream {
   readonly provider: Provider;
 }
 
+/** An installation that reported with an account tag, and when the server first saw it. */
+export interface AccountTagMember {
+  readonly account_tag: string;
+  readonly contributor_hash: string;
+  readonly first_seen: string;
+}
+
+/** What the retention job needs to know about a tag's weekly window. */
+export interface AccountTagWindow {
+  readonly account_tag: string;
+  readonly first_start_ts: string;
+  /** Earliest weekly reset bucket among the tag's 7d reports, if any. */
+  readonly weekly_reset: string | null;
+}
+
 export interface BurstStoreInterface {
   readonly priceRevisions: () => Effect.Effect<readonly { readonly day: string; readonly rates: string }[], StorageError>;
   readonly addPriceRevision: (day: string, rates: string) => Effect.Effect<void, StorageError>;
@@ -109,6 +125,26 @@ export interface BurstStoreInterface {
   readonly resetChains: (stream: ReportStream, firstMs: number) => Effect.Effect<void, StorageError>;
   /** Purges raw v2 tables (quota_readings, token_bins, stream_restarts) older than cutoffIso. */
   readonly purgeRawTelemetry: (cutoffIso: string) => Effect.Effect<number, StorageError>;
+  /** Reports from other installations with this tag whose span may touch [sinceIso, untilIso]. */
+  readonly findAccountBursts: (params: {
+    readonly accountTag: string;
+    readonly provider: Provider;
+    readonly excludeContributor: string;
+    readonly sinceIso: string;
+    readonly untilIso: string;
+  }) => Effect.Effect<ReadonlyArray<AccountBurstInterval>, StorageError>;
+  /**
+   * Mark the accepted reports among `ids` as overlap_excluded, and `relabel` too when the
+   * hourly cap excluded it (the overlap is the more useful reason).
+   */
+  readonly excludeAccountOverlaps: (ids: ReadonlyArray<string>, relabel: string | null) => Effect.Effect<void, StorageError>;
+  readonly accountTagMembers: () => Effect.Effect<ReadonlyArray<AccountTagMember>, StorageError>;
+  readonly accountTagWindows: () => Effect.Effect<ReadonlyArray<AccountTagWindow>, StorageError>;
+  /**
+   * Store the tag's reports under `owner` and delete the tag. Accepted reports that would
+   * give `owner` two votes in one hour are excluded, as the hourly cap would have done.
+   */
+  readonly retireAccountTag: (accountTag: string, owner: string) => Effect.Effect<void, StorageError>;
   readonly queryBursts: (slice: BurstQuerySlice) => Effect.Effect<ReadonlyArray<StoredBurst>, StorageError>;
   readonly upsertHourlyAggregates: (rows: readonly HourlyAggregateRow[], pricingVersion: string) => Effect.Effect<void, StorageError>;
   readonly queryHourlyAggregates: (params: {

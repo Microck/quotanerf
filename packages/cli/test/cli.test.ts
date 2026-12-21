@@ -1,5 +1,6 @@
 import { createDefaultConfig, readConfig } from "../src/config.ts";
-import { claudePlanFromStatus, detectClaudePlan, detectClaudeTeam } from "../src/parsers/claude.ts";
+import { claudeAccountTag, claudeIdentifierFromStatus, claudePlanFromStatus, detectClaudePlan, detectClaudeTeam } from "../src/parsers/claude.ts";
+import accountTagFixture from "./account-tag.json" with { type: "json" };
 import { generateKeyPairSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { copyFile, appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -9,8 +10,9 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import { Option, Schema } from "effect";
-import { TelemetryBatchRequest } from "@quotanerf/shared";
+import { Provider, TelemetryBatchRequest } from "@quotanerf/shared";
 import {
+  accountTag,
   assertPathNotCredential,
   buildSchedulerArtifacts,
   buildSettledBursts,
@@ -48,6 +50,7 @@ import {
   writeSchedulerFiles,
   writeState,
   type CliIo,
+  type FileCursor,
 } from "../src/index.ts";
 
 const tempDirs: Array<string> = [];
@@ -1945,5 +1948,144 @@ describe("Bounded chunked JSONL parser streaming", () => {
       if (prevPath === undefined) delete process.env["PATH"];
       else process.env["PATH"] = prevPath;
     }
+  });
+});
+
+describe("Account tag", () => {
+  it("matches the fixture shared with the Go runner", () => {
+    for (const c of accountTagFixture.tags) {
+      expect(accountTag(Schema.decodeUnknownSync(Provider)(c.provider), c.weekly_reset, c.identifier) ?? "", c.name).toBe(c.tag);
+    }
+    for (const c of accountTagFixture.claude) {
+      expect(claudeAccountTag(JSON.stringify(c.status), c.weekly_reset) ?? "", c.name).toBe(c.tag);
+    }
+  });
+
+  it("keeps Claude Team members apart while individual plans ignore the email", () => {
+    const status = (subscriptionType: string, email: string) =>
+      JSON.stringify({ loggedIn: true, subscriptionType, orgId: "00000000-0000-4000-8000-0000000007ea", email });
+    const reset = "2026-12-22T09:00:00Z";
+    const a = claudeAccountTag(status("team", "a@example.com"), reset);
+    const b = claudeAccountTag(status("team", "b@example.com"), reset);
+    expect(a).toMatch(/^[a-f0-9]{64}$/);
+    expect(a).not.toBe(b);
+    expect(claudeAccountTag(status("max", "a@example.com"), reset)).toBe(claudeAccountTag(status("max", "b@example.com"), reset));
+    expect(claudeAccountTag(status("team", "a@example.com"), "2026-12-29T09:00:00Z")).not.toBe(a);
+  });
+
+  it("tags Codex readings from session_meta on resumed scans without storing the user ID", async () => {
+    const root = await makeTempWorkspace();
+    const paths = testPaths(root);
+    const sessionDir = path.join(paths.codexSessionsDir, "2026", "12", "15");
+    await mkdir(sessionDir, { recursive: true });
+    const event = (minute: number, used: number) => JSON.stringify({
+      timestamp: `2026-12-15T14:${String(minute).padStart(2, "0")}:00Z`,
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: { last_token_usage: { input_tokens: 1_000, output_tokens: 10 } },
+        rate_limits: {
+          plan_type: "plus",
+          primary: { used_percent: used, window_minutes: 300, resets_at: 1797361200 },
+          secondary: { used_percent: 3, window_minutes: 10080, resets_at: 1797960000 },
+        },
+      },
+    }) + "\n";
+    const meta = (payload: Record<string, string>) => JSON.stringify({ timestamp: "2026-12-15T14:00:00Z", type: "session_meta", payload }) + "\n";
+    await writeFile(path.join(sessionDir, "rollout-a.jsonl"),
+      meta({ cli_version: "0.173.0", creator_user_id: "user-Sample0000Example" }) + event(1, 10));
+    await writeFile(path.join(sessionDir, "rollout-b.jsonl"),
+      meta({ cli_version: "0.173.0", creator_user_id: "user-Other0000Example" }) + event(1, 10));
+    await writeFile(path.join(sessionDir, "rollout-c.jsonl"), meta({ cli_version: "0.173.0" }) + event(1, 10));
+
+    // Both windows use the weekly reset, matching runner/account_tag_test.go.
+    const weekly = accountTag("codex", "2026-12-22T17:20:00Z", ["user-Sample0000Example"]);
+    const cursors = new Map<string, FileCursor>();
+    const first = await scanCodexLogs({ sessionsDir: paths.codexSessionsDir, cursors });
+    expect(first.quotas.map(q => q.account_tag)).toEqual([weekly, weekly, expect.any(String), expect.any(String), undefined, undefined]);
+    expect(first.quotas[2]?.account_tag).not.toBe(weekly);
+
+    await appendFile(path.join(sessionDir, "rollout-a.jsonl"), event(9, 14));
+    const resumed = await scanCodexLogs({ sessionsDir: paths.codexSessionsDir, cursors });
+    expect(resumed.quotas.map(q => q.account_tag)).toEqual([weekly, weekly]);
+    expect(JSON.stringify([...cursors.values()])).not.toContain("0000Example");
+
+    const bursts = buildSettledBursts({
+      provider: "codex",
+      machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+      turns: [...first.turns, ...resumed.turns],
+      quotas: [first.quotas[0]!, resumed.quotas[0]!],
+    });
+    expect(bursts).toHaveLength(1);
+    expect(bursts[0]?.payload.account_tag).toBe(weekly);
+  });
+
+  it("sends no tag when two readings of one report disagree", () => {
+    const reading = (tag: string | undefined, minute: number, used: number) => ({
+      provider: "codex" as const, timestamp_ms: Date.parse(`2026-12-15T14:${minute}:00Z`), timestamp_iso: `2026-12-15T14:${minute}:00Z`,
+      window_type: "5h" as const, used_percent: used, resets_at_iso: "2026-12-15T19:00:00Z", detected_plan_tier: "plus_20" as const, account_tag: tag,
+    });
+    const build = (a?: string, b?: string) => buildSettledBursts({
+      provider: "codex", machineId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789", turns: [], quotas: [reading(a, 10, 10), reading(b, 20, 14)],
+    })[0]?.payload.account_tag;
+    expect(build("a".repeat(64), "b".repeat(64))).toBeUndefined();
+    expect(build(undefined, "b".repeat(64))).toBe("b".repeat(64));
+    expect(build("a".repeat(64), undefined)).toBe("a".repeat(64));
+  });
+
+  it("records only the tag from the Claude status line and reads it back", async () => {
+    const root = await makeTempWorkspace();
+    const paths = testPaths(root);
+    const status = JSON.stringify({ loggedIn: true, subscriptionType: "team", orgId: "00000000-0000-4000-8000-0000000007ea", email: "dev@example.com" });
+    const input = JSON.stringify({
+      version: "2.1.312",
+      model: { id: "claude-sonnet-4-6" },
+      rate_limits: {
+        five_hour: { used_percentage: 20, resets_at: 1797361200 },
+        seven_day: { used_percentage: 10, resets_at: 1797960000 },
+      },
+    });
+    await recordClaudeStatusLineSnapshot(input, paths.claudeQuotaFile, new Date("2026-12-15T14:00:00Z"),
+      async () => "claude_team_standard", async () => claudeIdentifierFromStatus(status));
+    const raw = await readFile(paths.claudeQuotaFile, "utf8");
+    expect(raw).not.toContain("example.com");
+    expect(raw).not.toContain("07ea");
+    const quotas = await readStoredQuotaFile("claude", paths.claudeQuotaFile);
+    const tag = claudeAccountTag(status, "2026-12-22T17:20:00Z");
+    expect(tag).toBeDefined();
+    expect(quotas.map(q => q.account_tag)).toEqual([tag, tag]);
+
+    // Signed out, or a hand-edited value that is not a tag: no tag.
+    await writeFile(paths.claudeQuotaFile, raw.replaceAll(tag!, "dev@example.com"));
+    expect((await readStoredQuotaFile("claude", paths.claudeQuotaFile)).map(q => q.account_tag)).toEqual([undefined, undefined]);
+    expect(claudeIdentifierFromStatus(JSON.stringify({ loggedIn: false, orgId: "x" }))).toBeUndefined();
+  });
+
+  it("applies Antigravity status-line plan only while the weekly reset matches without emitting an email-derived tag", () => {
+    const usage = (reset: string) => JSON.stringify({ command: { data: { groups: [{ buckets: [
+      { id: "gemini-weekly", remaining_fraction: 0.5, reset_time: reset },
+      { id: "gemini-5h", remaining_fraction: 0.9, reset_time: "2027-01-01T03:00:00Z" },
+    ] }] } } });
+    const cached = { tier: "google_ai_pro_20" as const, reset: "2027-01-02T00:00:00Z" };
+    const matched = parseAgyUsageOutput(usage("2027-01-02T00:00:00.000Z"), "2027-01-01T00:00:00Z", "1.5.32", cached);
+    expect(matched.map(q => q.detected_plan_tier)).toEqual(["google_ai_pro_20", "google_ai_pro_20"]);
+    expect(matched.map(q => q.account_tag)).toEqual([undefined, undefined]);
+    const mismatched = parseAgyUsageOutput(usage("2027-01-03T00:00:00Z"), "2027-01-01T00:00:00Z", "1.5.32", cached);
+    expect(mismatched.map(q => q.detected_plan_tier)).toEqual([undefined, undefined]);
+    expect(mismatched.map(q => q.account_tag)).toEqual([undefined, undefined]);
+  });
+
+  it("shows the uploaded tag in quotanerf log", async () => {
+    const root = await makeTempWorkspace();
+    const paths = testPaths(root);
+    const tag = "c".repeat(64);
+    await mkdir(path.dirname(paths.sentLogFile), { recursive: true });
+    await writeFile(paths.sentLogFile, JSON.stringify({
+      sent_at: "2026-12-15T15:00:00Z", endpoint: "https://quotanerf.micr.dev/api/v1/ingest", status: 200,
+      payload: { provider: "codex", account_tag: tag },
+    }) + "\n");
+    const out = createBufferedIo();
+    await runCli(["log"], { paths, io: out.io });
+    expect(out.out.join("\n")).toContain(`"account_tag":"${tag}"`);
   });
 });

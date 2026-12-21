@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"strings"
@@ -63,6 +65,7 @@ type codexPayload struct {
 	ModelName         *string          `json:"model_name"`
 	Type              string           `json:"type"`
 	CliVersion        *string          `json:"cli_version"`
+	CreatorUserID     *string          `json:"creator_user_id"`
 	Model             *string          `json:"model"`
 	Effort            *string          `json:"effort"`
 	CollaborationMode *codexCollabMode `json:"collaboration_mode"`
@@ -87,6 +90,8 @@ type codexFileState struct {
 	lastTotalCached      int64
 	lastTotalOutput      int64
 	lastTotalReasoning   int64
+	// Held in memory for this scan only. Only the derived account tag is stored or sent.
+	userID string
 }
 
 type rawTokenCounts struct {
@@ -262,6 +267,15 @@ func appendCodexRateSnapshots(
 	quotas *[]Quota,
 ) string {
 	tier := mapCodexPlanType(rl.PlanType)
+	// Every reading of this event, 5h included, is tagged with the weekly reset.
+	tag := ""
+	for _, win := range []*codexRateWindow{rl.Primary, rl.Secondary} {
+		if tag == "" && win != nil && win.WindowMinutes != nil && win.ResetsAt != nil &&
+			!math.IsNaN(*win.ResetsAt) && !math.IsInf(*win.ResetsAt, 0) && *win.ResetsAt > 0 &&
+			classifyWindowMinutes(*win.WindowMinutes) == "7d" {
+			tag = accountTag("codex", unixSecondsToIsoUtc(*win.ResetsAt), []string{st.userID})
+		}
+	}
 	for _, win := range []*codexRateWindow{rl.Primary, rl.Secondary} {
 		if win == nil || win.UsedPercent == nil || win.WindowMinutes == nil || win.ResetsAt == nil {
 			continue
@@ -284,6 +298,7 @@ func appendCodexRateSnapshots(
 			DetectedPlanTier: tier,
 			Model:            st.normalizedModel,
 			CliVersion:       st.normalizedCliVersion,
+			AccountTag:       tag,
 		})
 	}
 	return tier
@@ -330,6 +345,9 @@ func processCodexLine(line []byte, st *codexFileState, turns *[]Turn, quotas *[]
 			st.cliVersion = *payload.CliVersion
 			st.normalizedCliVersion = normalizeCliVersion(*payload.CliVersion)
 		}
+		if payload.CreatorUserID != nil && *payload.CreatorUserID != "" {
+			st.userID = *payload.CreatorUserID
+		}
 		return ""
 	case "turn_context":
 		applyCodexTurnContext(payload, st)
@@ -374,6 +392,9 @@ func scanCodexLogs(sessionsDir string, cursors *cursorStore, chunkBuf []byte) ([
 	for _, filePath := range files {
 		prev, hasPrev := cursors.get(filePath)
 		st := initialCodexFileState(prev, hasPrev)
+		if info, err := os.Lstat(filePath); err == nil && prev.Offset > 0 && info.Size() > prev.Offset {
+			st.userID = readSessionMetaUserID(filePath)
+		}
 
 		res, err := streamAppendedLines(
 			filePath,
@@ -419,4 +440,29 @@ func scanCodexLogs(sessionsDir string, cursors *cursorStore, chunkBuf []byte) ([
 	}
 
 	return turns, quotas, detectedPlanTier, nil
+}
+
+const maxSessionMetaBytes = 1 << 20
+
+// readSessionMetaUserID rereads the first line of a rollout file, its session_meta,
+// when a scan resumes past it, instead of storing the user ID in the cursor.
+func readSessionMetaUserID(filePath string) string {
+	if safePath(filePath) != nil {
+		return ""
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	line, err := bufio.NewReaderSize(io.LimitReader(f, maxSessionMetaBytes), 64*1024).ReadBytes('\n')
+	if err != nil {
+		return ""
+	}
+	var record codexLine
+	if json.Unmarshal(trimLineBytes(line), &record) != nil || record.Type != "session_meta" ||
+		record.Payload == nil || record.Payload.CreatorUserID == nil {
+		return ""
+	}
+	return *record.Payload.CreatorUserID
 }

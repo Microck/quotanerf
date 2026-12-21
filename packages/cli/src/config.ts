@@ -85,6 +85,7 @@ export const StoredQuotaAnchor = Schema.Struct({
   detected_plan_tier: Schema.optionalKey(PlanTier),
   model: Schema.optionalKey(Schema.String),
   cli_version: Schema.optionalKey(Schema.String),
+  account_tag: Schema.optionalKey(Schema.String),
 });
 export interface StoredQuotaAnchor extends Schema.Schema.Type<typeof StoredQuotaAnchor> {}
 
