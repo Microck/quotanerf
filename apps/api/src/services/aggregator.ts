@@ -317,9 +317,10 @@ export function buildProviderTierSummary(
   bursts7d: ReadonlyArray<StoredBurst>,
   alert: NerfAlert | null,
   nowIso: string,
+  webBleedDiagnostics7d?: number,
 ): ProviderTierSummary {
   const accepted7d = bursts7d.filter((b) => b.status === "accepted");
-  const diagnostics7d = bursts7d.filter((b) => b.status === "web_bleed_diagnostic");
+  const diagnostics7dCount = webBleedDiagnostics7d ?? bursts7d.filter((b) => b.status === "web_bleed_diagnostic").length;
   const comm7d = filterMadOutliers(accepted7d, provider).accepted;
 
   const since6h = shiftIsoHours(nowIso, -6);
@@ -380,7 +381,7 @@ export function buildProviderTierSummary(
     matched_delta_pct: hasMatched ? matched.matchedDeltaPct : null,
     unique_contributors_7d: new Set(comm7d.map((b) => b.contributor_hash)).size,
     accepted_bursts_7d: accepted7d.length,
-    web_bleed_diagnostics_7d: diagnostics7d.length,
+    web_bleed_diagnostics_7d: diagnostics7dCount,
     alert_severity: alert?.severity ?? "normal",
     beta_q25: cur.betaQ25,
     beta_baseline_7d: base.betaQ25,
@@ -484,6 +485,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
       const rawSlice = burstsBySlice.get(`${tierMeta.provider}|${tierMeta.tier}|${windowType}`);
       if (!rawSlice) continue;
       const weights = reporterWeights(rawSlice, ts);
+      const webBleedDiagnostics7d = rawSlice.filter((b) => b.status === "web_bleed_diagnostic" && b.bucket_utc >= since7d).length;
       const sliceBursts = withinSliceBounds(catalog.priced(eligibleReports(rawSlice, ts, weights)), tierMeta.provider);
       if (!sliceBursts.length) continue;
       slicesProcessed += 1;
@@ -545,6 +547,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
         bursts7d,
         alert,
         ts,
+        webBleedDiagnostics7d,
       );
       summaries.push(summary);
 

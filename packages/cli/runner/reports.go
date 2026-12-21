@@ -22,8 +22,15 @@ const reportHoldBackMs = 60_000
 // Without a recognized plan, local data waits at most this long for one.
 const maxUnplannedAgeMs = 48 * 60 * 60 * 1000
 
-const maxReportReadings = 500
+const maxReportReadings = 100
 const maxReportBins = 500
+const maxIngestBatchSize = 32
+const maxIngestBatchBytes = 512 * 1024
+const maxEmittedBinAgeMs = 4 * 60 * 60 * 1000
+const maxEmittedBins = 500
+const maxTokenCount = 500_000_000
+const maxTurnCount = 10_000
+const batchWrapperBytes = len(`{"bursts":[]}`)
 
 var minutePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00Z$`)
 
@@ -93,31 +100,89 @@ func planOf(r Reading) string {
 	return *r.PlanTier
 }
 
-func binTurns(turns []Turn) []Bin {
+func clampToken(n int64) int64 {
+	if n < 0 {
+		return 0
+	}
+	if n > maxTokenCount {
+		return maxTokenCount
+	}
+	return n
+}
+
+func clampTurns(n int64) int64 {
+	if n < 0 {
+		return 0
+	}
+	if n > maxTurnCount {
+		return maxTurnCount
+	}
+	return n
+}
+
+func sortBins(bins []Bin) {
+	slices.SortFunc(bins, func(a, b Bin) int {
+		return cmp.Or(cmp.Compare(a.MinuteUtc, b.MinuteUtc), cmp.Compare(a.Model, b.Model),
+			cmp.Compare(a.ReasoningEffort, b.ReasoningEffort), cmp.Compare(a.CliVersion, b.CliVersion))
+	})
+}
+
+func pruneEmittedBins(bins []Bin, nowMs int64) []Bin {
+	floorMs := floorMinuteMs(nowMs) - maxEmittedBinAgeMs
 	type key struct{ minute, model, effort, cli string }
+	byKey := map[key]Bin{}
+	for _, b := range bins {
+		ts, err := time.Parse(time.RFC3339, b.MinuteUtc)
+		if err != nil || ts.UnixMilli() < floorMs {
+			continue
+		}
+		byKey[key{b.MinuteUtc, b.Model, b.ReasoningEffort, b.CliVersion}] = b
+	}
+	out := make([]Bin, 0, len(byKey))
+	for _, b := range byKey {
+		out = append(out, b)
+	}
+	sortBins(out)
+	if len(out) > maxEmittedBins {
+		out = out[len(out)-maxEmittedBins:]
+	}
+	return out
+}
+
+func binTurns(turns []Turn, priorBins []Bin) []Bin {
+	type key struct{ minute, model, effort, cli string }
+	priorByKey := map[key]Bin{}
+	for _, b := range priorBins {
+		priorByKey[key{b.MinuteUtc, b.Model, b.ReasoningEffort, b.CliVersion}] = b
+	}
 	byKey := map[key]*Bin{}
 	for _, t := range turns {
+		if len(t.CliVersion) > 128 {
+			t.CliVersion = "unknown"
+		}
 		k := key{minuteUtcIso(t.TimestampMs), t.Model, t.ReasoningEffort, t.CliVersion}
 		b := byKey[k]
 		if b == nil {
-			b = &Bin{MinuteUtc: k.minute, Model: k.model, ReasoningEffort: k.effort, CliVersion: k.cli}
+			if prior, ok := priorByKey[k]; ok {
+				copyBin := prior
+				b = &copyBin
+			} else {
+				b = &Bin{MinuteUtc: k.minute, Model: k.model, ReasoningEffort: k.effort, CliVersion: k.cli}
+			}
 			byKey[k] = b
 		}
-		b.InputTokens += t.InputTokens
-		b.CachedTokens += t.CachedTokens
-		b.CacheWriteTokens += t.CacheWriteTokens
-		b.OutputTokens += t.OutputTokens
-		b.ReasoningTokens += t.ReasoningTokens
-		b.Turns += t.Turns
+		b.InputTokens = clampToken(b.InputTokens + t.InputTokens)
+		b.CachedTokens = clampToken(b.CachedTokens + t.CachedTokens)
+		b.CacheWriteTokens = clampToken(b.CacheWriteTokens + t.CacheWriteTokens)
+		b.OutputTokens = clampToken(b.OutputTokens + t.OutputTokens)
+		b.ReasoningTokens = clampToken(b.ReasoningTokens + t.ReasoningTokens)
+		b.Turns = clampTurns(b.Turns + t.Turns)
 	}
 	bins := make([]Bin, 0, len(byKey))
 	for _, b := range byKey {
 		bins = append(bins, *b)
 	}
-	slices.SortFunc(bins, func(a, b Bin) int {
-		return cmp.Or(cmp.Compare(a.MinuteUtc, b.MinuteUtc), cmp.Compare(a.Model, b.Model),
-			cmp.Compare(a.ReasoningEffort, b.ReasoningEffort), cmp.Compare(a.CliVersion, b.CliVersion))
-	})
+	sortBins(bins)
 	return bins
 }
 
@@ -127,11 +192,16 @@ func reportKey(r ReportV2) string {
 	return "v2:" + r.Provider + ":" + hex.EncodeToString(sum[:16])
 }
 
+func reportBatchBytes(r ReportV2) int {
+	body, _ := json.Marshal(r)
+	return batchWrapperBytes + len(body)
+}
+
 // buildReports turns local turns and readings into v2 reports. Each report covers
 // whole minutes in time order, and a minute's bins always travel with or before
 // that minute's readings. Without a server chain (streaming false) the first report
 // is marked restart, and nothing leaves until a reading has a recognized plan.
-func buildReports(provider, override, machineID string, turns []Turn, quotas []Quota, nowMs int64, streaming bool) (reports []EntryV2, heldTurns []Turn, heldQuotas []Quota) {
+func buildReports(provider, override, machineID string, turns []Turn, quotas []Quota, nowMs int64, streaming bool, priorBins []Bin) (reports []EntryV2, heldTurns []Turn, heldQuotas []Quota, emittedBins []Bin) {
 	type group struct {
 		turns  []Turn
 		quotas []Quota
@@ -158,18 +228,26 @@ func buildReports(provider, override, machineID string, turns []Turn, quotas []Q
 		g := get(t.AccountTag)
 		g.turns = append(g.turns, t)
 	}
+	emittedBins = pruneEmittedBins(priorBins, nowMs)
 	slices.Sort(tags)
 	for _, tag := range tags {
 		g := groups[tag]
-		r, t, q := buildStream(provider, override, machineID, tag, g.turns, g.quotas, nowMs, streaming)
+		streamPrior := []Bin(nil)
+		if tag == "" {
+			streamPrior = priorBins
+		}
+		r, t, q, eb := buildStream(provider, override, machineID, tag, g.turns, g.quotas, nowMs, streaming, streamPrior)
 		reports = append(reports, r...)
 		heldTurns = append(heldTurns, t...)
 		heldQuotas = append(heldQuotas, q...)
+		if tag == "" {
+			emittedBins = eb
+		}
 	}
 	return
 }
 
-func buildStream(provider, override, machineID, tag string, turns []Turn, quotas []Quota, nowMs int64, streaming bool) (reports []EntryV2, heldTurns []Turn, heldQuotas []Quota) {
+func buildStream(provider, override, machineID, tag string, turns []Turn, quotas []Quota, nowMs int64, streaming bool, priorBins []Bin) (reports []EntryV2, heldTurns []Turn, heldQuotas []Quota, emittedBins []Bin) {
 	holdFrom := floorMinuteMs(nowMs) - reportHoldBackMs
 	sendable := func(ms int64) bool { return floorMinuteMs(ms) < holdFrom }
 	var sendTurns []Turn
@@ -220,14 +298,14 @@ func buildStream(provider, override, machineID, tag string, turns []Turn, quotas
 		floor := latest - maxUnplannedAgeMs
 		heldTurns = slices.DeleteFunc(slices.Clone(turns), func(t Turn) bool { return t.TimestampMs <= floor })
 		heldQuotas = slices.DeleteFunc(slices.Clone(quotas), func(q Quota) bool { return q.TimestampMs <= floor })
-		return nil, heldTurns, heldQuotas
+		return nil, heldTurns, heldQuotas, pruneEmittedBins(priorBins, nowMs)
 	}
 	sort.SliceStable(readings, func(i, j int) bool {
 		a, b := readings[i], readings[j]
 		return cmp.Or(cmp.Compare(a.ms, b.ms), cmp.Compare(a.WindowType, b.WindowType), cmp.Compare(a.UsedPct, b.UsedPct),
 			cmp.Compare(a.ResetsAt, b.ResetsAt), cmp.Compare(planOf(a.Reading), planOf(b.Reading))) < 0
 	})
-	bins := binTurns(sendTurns)
+	bins := binTurns(sendTurns, priorBins)
 	var weekly *Reading
 	if tag != "" {
 		for i := range readings {
@@ -243,6 +321,7 @@ func buildStream(provider, override, machineID, tag string, turns []Turn, quotas
 	}
 
 	current := ReportV2{AccountTag: tag, SchemaVersion: 2, Provider: provider, MachineID: machineID, Readings: []Reading{}, Bins: []Bin{}}
+	restartPending := !streaming
 	flush := func() {
 		if len(current.Readings) == 0 && len(current.Bins) == 0 {
 			return
@@ -250,7 +329,11 @@ func buildStream(provider, override, machineID, tag string, turns []Turn, quotas
 		if weekly != nil && !slices.ContainsFunc(current.Readings, func(r Reading) bool { return r.WindowType == "7d" }) {
 			current.Readings = append(current.Readings, *weekly)
 		}
-		current.Restart = !streaming && len(reports) == 0
+		restart := restartPending && len(current.Readings) > 0
+		if restart {
+			restartPending = false
+		}
+		current.Restart = restart
 		reports = append(reports, EntryV2{reportKey(current), current})
 		current = ReportV2{AccountTag: tag, SchemaVersion: 2, Provider: provider, MachineID: machineID, Readings: []Reading{}, Bins: []Bin{}}
 	}
@@ -268,18 +351,23 @@ func buildStream(provider, override, machineID, tag string, turns []Turn, quotas
 			if len(current.Bins) >= maxReportBins {
 				flush()
 			}
-			current.Bins = append(current.Bins, bins[b])
+			nextBin := bins[b]
 			b++
+			current.Bins = append(current.Bins, nextBin)
 		} else {
 			if len(current.Readings) >= limit {
 				flush()
 			}
-			current.Readings = append(current.Readings, readings[r].Reading)
+			nextReading := readings[r].Reading
 			r++
+			current.Readings = append(current.Readings, nextReading)
 		}
 	}
 	flush()
-	return reports, heldTurns, heldQuotas
+	combined := make([]Bin, 0, len(priorBins)+len(bins))
+	combined = append(combined, priorBins...)
+	combined = append(combined, bins...)
+	return reports, heldTurns, heldQuotas, pruneEmittedBins(combined, nowMs)
 }
 
 // collectReports queues v2 reports for every provider with local data. Pending
@@ -288,6 +376,7 @@ func buildStream(provider, override, machineID, tag string, turns []Turn, quotas
 func (s *State) collectReports(c Config, fresh []Turn, readings []Quota, nowMs int64) {
 	turns := map[string][]Turn{}
 	quotas := map[string][]Quota{}
+	priorBins := map[string][]Bin{}
 	for _, t := range append(s.PendingTurns, fresh...) {
 		turns[t.Provider] = append(turns[t.Provider], t)
 	}
@@ -300,20 +389,27 @@ func (s *State) collectReports(c Config, fresh []Turn, readings []Quota, nowMs i
 	for _, q := range append(s.PendingAnchors, readings...) {
 		quotas[q.Provider] = append(quotas[q.Provider], q)
 	}
+	for _, eb := range s.EmittedBins {
+		priorBins[eb.Provider] = append(priorBins[eb.Provider], eb.Bin)
+	}
 	s.PendingTurns = []Turn{}
 	s.PendingAnchors = []Quota{}
+	s.EmittedBins = nil
 	streams := map[string]bool{}
 	for _, p := range s.V2Streams {
 		streams[p] = true
 	}
 	for _, provider := range []string{"codex", "claude", "antigravity"} {
-		built, heldTurns, heldQuotas := buildReports(provider, c.PlanTiers[provider], c.MachineID, turns[provider], quotas[provider], nowMs, streams[provider])
+		built, heldTurns, heldQuotas, nextBins := buildReports(provider, c.PlanTiers[provider], c.MachineID, turns[provider], quotas[provider], nowMs, streams[provider], priorBins[provider])
 		if len(built) > 0 {
 			streams[provider] = true
 		}
 		s.PendingReports = append(s.PendingReports, built...)
 		s.PendingTurns = append(s.PendingTurns, heldTurns...)
 		s.PendingAnchors = append(s.PendingAnchors, heldQuotas...)
+		for _, b := range nextBins {
+			s.EmittedBins = append(s.EmittedBins, EmittedMinuteBin{Provider: provider, Bin: b})
+		}
 	}
 	s.V2Streams = []string{}
 	for p := range streams {
@@ -340,21 +436,30 @@ func (r ReportV2) valid() bool {
 			(q.PlanTier != nil && !slices.Contains(providerPlans[r.Provider], *q.PlanTier)) {
 			return false
 		}
+		if _, err := time.Parse(time.RFC3339Nano, q.Ts); err != nil {
+			return false
+		}
+		if _, err := time.Parse(time.RFC3339Nano, q.ResetsAt); err != nil {
+			return false
+		}
 		readings[id] = true
 	}
 	bins := map[[4]string]bool{}
 	for _, b := range r.Bins {
 		id := [4]string{b.MinuteUtc, b.Model, b.ReasoningEffort, b.CliVersion}
-		if bins[id] || !minutePattern.MatchString(b.MinuteUtc) || !modelPattern.MatchString(b.Model) || !versionPattern.MatchString(b.CliVersion) ||
-			!slices.Contains([]string{"none", "low", "medium", "high", "xhigh", "unknown"}, b.ReasoningEffort) || b.Turns < 0 || b.Turns > 10000 {
+		if bins[id] || !minutePattern.MatchString(b.MinuteUtc) || !modelPattern.MatchString(b.Model) || len(b.CliVersion) > 128 || !versionPattern.MatchString(b.CliVersion) ||
+			!slices.Contains([]string{"none", "low", "medium", "high", "xhigh", "unknown"}, b.ReasoningEffort) || b.Turns < 0 || b.Turns > maxTurnCount {
+			return false
+		}
+		if _, err := time.Parse(time.RFC3339, b.MinuteUtc); err != nil {
 			return false
 		}
 		for _, n := range []int64{b.InputTokens, b.CachedTokens, b.CacheWriteTokens, b.OutputTokens, b.ReasoningTokens} {
-			if n < 0 || n > 500000000 {
+			if n < 0 || n > maxTokenCount {
 				return false
 			}
 		}
 		bins[id] = true
 	}
-	return true
+	return reportBatchBytes(r) <= maxIngestBatchBytes
 }

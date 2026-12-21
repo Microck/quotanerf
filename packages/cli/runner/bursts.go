@@ -144,8 +144,56 @@ func (s *State) settle(c Config, fresh []Turn, readings []Quota) {
 	s.trim()
 }
 
-// trim bounds the dedupe sets without dropping keys of queued uploads.
+const maxPendingQueueSize = 1000
+
+// boundPendingQueues caps the combined v1+v2 queue size. If v2 reports are dropped,
+// the earliest remaining report for each affected provider restarts its server chain.
+func (s *State) boundPendingQueues() {
+	total := len(s.PendingUploads) + len(s.PendingReports)
+	if total <= maxPendingQueueSize {
+		return
+	}
+	excess := total - maxPendingQueueSize
+	dropUploads := min(excess, len(s.PendingUploads))
+	if dropUploads > 0 {
+		s.PendingUploads = append([]Entry(nil), s.PendingUploads[dropUploads:]...)
+	}
+	dropReports := excess - dropUploads
+	if dropReports <= 0 {
+		return
+	}
+	droppedProviders := map[string]bool{}
+	for _, entry := range s.PendingReports[:dropReports] {
+		droppedProviders[entry.Payload.Provider] = true
+	}
+	s.PendingReports = append([]EntryV2(nil), s.PendingReports[dropReports:]...)
+	s.markDroppedReportRestarts(droppedProviders)
+}
+
+func (s *State) markDroppedReportRestarts(droppedProviders map[string]bool) {
+	if len(droppedProviders) == 0 {
+		return
+	}
+	restarted := map[string]bool{}
+	for i := range s.PendingReports {
+		provider := s.PendingReports[i].Payload.Provider
+		if !droppedProviders[provider] || restarted[provider] || len(s.PendingReports[i].Payload.Readings) == 0 {
+			continue
+		}
+		restarted[provider] = true
+		if !s.PendingReports[i].Payload.Restart {
+			s.PendingReports[i].Payload.Restart = true
+			s.PendingReports[i].Key = reportKey(s.PendingReports[i].Payload)
+		}
+	}
+	s.V2Streams = slices.DeleteFunc(s.V2Streams, func(p string) bool {
+		return droppedProviders[p] && !restarted[p]
+	})
+}
+
+// trim bounds the dedupe sets and pending queues without dropping keys of retained uploads.
 func (s *State) trim() {
+	s.boundPendingQueues()
 	if len(s.ClaudeWatermarks) > 500 {
 		s.ClaudeWatermarks = s.ClaudeWatermarks[len(s.ClaudeWatermarks)-500:]
 	}

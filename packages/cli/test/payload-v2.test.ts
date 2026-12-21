@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
@@ -15,9 +15,29 @@ import {
   type TokenMinuteBin,
 } from "@quotanerf/shared";
 import { buildSettledBurstsWithCarryover } from "../src/burst-builder.ts";
-import { createDefaultConfig, createEmptyState, readState, writeConfig, writeState, type CliState } from "../src/config.ts";
+import { splitIngestBatches, validateTelemetryReport } from "../src/client.ts";
+import { runCli } from "../src/commands.ts";
+import {
+  boundPendingQueues,
+  createDefaultConfig,
+  createEmptyState,
+  MAX_PENDING_QUEUE_SIZE,
+  readConfig,
+  readState,
+  writeConfig,
+  writeState,
+  type CliState,
+} from "../src/config.ts";
 import { resolveCliPaths } from "../src/paths.ts";
-import { buildReports, MAX_UNPLANNED_AGE_MS } from "../src/report-builder.ts";
+import {
+  buildReports,
+  CLIENT_MAX_REPORT_BINS,
+  CLIENT_MAX_REPORT_READINGS,
+  MAX_EMITTED_BIN_AGE_MS,
+  MAX_EMITTED_BINS,
+  MAX_INGEST_BATCH_BYTES,
+  MAX_UNPLANNED_AGE_MS,
+} from "../src/report-builder.ts";
 import { previewBursts, scanLocalProviders } from "../src/scanner.ts";
 import type { QuotaSnapshotEvent, TokenTurnEvent } from "../src/parsers/types.ts";
 
@@ -328,6 +348,342 @@ describe("Collector state migration to schema v2", () => {
     expect(result.reports).toEqual([]);
     expect(result.state.pending_anchors).toEqual([]);
     expect(result.state.pending_turns).toEqual([late]);
+  });
+
+  it("emits cumulative minute totals for late turns with bounded carryover", async () => {
+    const paths = await freshHome();
+    await writeState(paths, {
+      ...createEmptyState(),
+      pending_anchors: [anchor(T0, 10)],
+      pending_turns: [turn(T0 + MINUTE + 5_000, 1_000)],
+    });
+    const first = await scanLocalProviders({ paths, providers: ["codex"], nowMs: T0 + 10 * MINUTE });
+    expect(first.reports).toHaveLength(1);
+    const firstBin = first.reports[0]!.payload.schema_version === 2 ? first.reports[0]!.payload.bins[0] : undefined;
+    expect(firstBin?.input_tokens).toBe(1_000);
+    expect(firstBin?.turns).toBe(1);
+
+    // Late turn arrives for the already-emitted minute; next report must send the cumulative total.
+    await writeState(paths, {
+      ...(await readState(paths)),
+      pending_turns: [turn(T0 + MINUTE + 25_000, 2_500)],
+    });
+    const second = await scanLocalProviders({ paths, providers: ["codex"], nowMs: T0 + 12 * MINUTE });
+    expect(second.reports).toHaveLength(1);
+    const secondBin = second.reports[0]!.payload.schema_version === 2 ? second.reports[0]!.payload.bins[0] : undefined;
+    expect(secondBin?.input_tokens).toBe(3_500);
+    expect(secondBin?.turns).toBe(2);
+
+    // Carryover is bounded by age (4h) and count (500).
+    const manyTurns = Array.from({ length: MAX_EMITTED_BINS + 40 }, (_, i) => turn(T0 + i * MINUTE + 1_000, 100));
+    const built = buildReports({
+      provider: "codex",
+      machineId: MACHINE,
+      turns: manyTurns,
+      quotas: [anchor(T0, 10)],
+      nowMs: T0 + (MAX_EMITTED_BINS + 50) * MINUTE,
+      streaming: true,
+    });
+    expect(built.emittedBins.length).toBeLessThanOrEqual(MAX_EMITTED_BINS);
+    const aged = buildReports({
+      provider: "codex",
+      machineId: MACHINE,
+      turns: [],
+      quotas: [],
+      nowMs: T0 + (MAX_EMITTED_BINS + 50) * MINUTE + MAX_EMITTED_BIN_AGE_MS + MINUTE,
+      streaming: true,
+      priorBins: built.emittedBins,
+    });
+    expect(aged.emittedBins).toEqual([]);
+  });
+
+  it("enforces shared limits (100 readings, 500 bins, 32 entries, 512KiB) and consistent validation", () => {
+    const quotas = Array.from({ length: 145 }, (_, i) => anchor(T0 + i * MINUTE, 10 + (i % 50)));
+    const turns = Array.from({ length: 560 }, (_, i) => turn(T0 + i * MINUTE + 10_000, 500));
+    const built = buildReports({
+      provider: "codex",
+      machineId: MACHINE,
+      turns,
+      quotas,
+      nowMs: T0 + 700 * MINUTE,
+      streaming: false,
+    });
+    expect(built.reports.length).toBeGreaterThanOrEqual(2);
+    for (const entry of built.reports) {
+      expect(entry.payload.readings.length).toBeLessThanOrEqual(CLIENT_MAX_REPORT_READINGS);
+      expect(entry.payload.bins.length).toBeLessThanOrEqual(CLIENT_MAX_REPORT_BINS);
+      expect(validateTelemetryReport(entry.payload)).toBeUndefined();
+    }
+
+    // Batch splitting across multiple v2 reports enforces <=100 readings, <=500 bins, <=32 entries, <=512KiB.
+    const reportWith60Readings = buildReports({
+      provider: "codex",
+      machineId: MACHINE,
+      turns: [],
+      quotas: Array.from({ length: 60 }, (_, i) => anchor(T0 + i * MINUTE, 10 + (i % 40))),
+      nowMs: T0 + 200 * MINUTE,
+      streaming: true,
+    }).reports[0]!.payload;
+    const batches = splitIngestBatches([reportWith60Readings, reportWith60Readings]);
+    expect(batches).toHaveLength(2);
+    for (const batch of batches) {
+      const totalReadings = batch.payloads.reduce((sum, p) => sum + (p.schema_version === 2 ? p.readings.length : 0), 0);
+      const totalBins = batch.payloads.reduce((sum, p) => sum + (p.schema_version === 2 ? p.bins.length : 0), 0);
+      expect(batch.payloads.length).toBeLessThanOrEqual(32);
+      expect(totalReadings).toBeLessThanOrEqual(CLIENT_MAX_REPORT_READINGS);
+      expect(totalBins).toBeLessThanOrEqual(CLIENT_MAX_REPORT_BINS);
+      expect(Buffer.byteLength(batch.bodyJson, "utf8")).toBeLessThanOrEqual(MAX_INGEST_BATCH_BYTES);
+    }
+
+    // Validation rejects >100 readings on a single v2 report.
+    const oversized: TelemetryPayloadV2 = {
+      schema_version: 2,
+      provider: "codex",
+      machine_id: MACHINE,
+      readings: Array.from({ length: 101 }, (_, i) => ({
+        ts: iso(T0 + i * MINUTE),
+        window_type: "5h",
+        used_pct: 10 + (i % 50),
+        resets_at: "2026-12-15T18:00:00Z",
+        plan_tier: "pro_100",
+      })),
+      bins: [],
+    };
+    expect(validateTelemetryReport(oversized)).toBeDefined();
+  });
+
+  it("bounds pending queues and restarts server chains when older v2 reports are dropped", () => {
+    const reports = Array.from({ length: MAX_PENDING_QUEUE_SIZE + 5 }, (_, i) => ({
+      key: `v2:codex:${i}`,
+      payload: {
+        schema_version: 2 as const,
+        provider: "codex" as const,
+        machine_id: MACHINE,
+        readings: [{ ts: iso(T0 + i * MINUTE), window_type: "5h" as const, used_pct: 10, resets_at: "2026-12-15T18:00:00Z", plan_tier: "pro_100" as const }],
+        bins: [],
+      },
+    }));
+    const bounded = boundPendingQueues([v1Burst], reports, ["codex"]);
+    expect(bounded.pendingUploads).toHaveLength(0);
+    expect(bounded.pendingReports).toHaveLength(MAX_PENDING_QUEUE_SIZE);
+    expect(bounded.pendingReports[0]?.payload.restart).toBe(true);
+    expect(bounded.v2Streams).toEqual(["codex"]);
+  });
+
+  it("never uploads paused v1/v2/late-discovered/proxy activity on resume, restarts chains, keeps offline stats, and prints first-activation notice", async () => {
+    const paths = await freshHome();
+    const out: Array<string> = [];
+    const io = {
+      isTty: false,
+      stdout: (line: string) => out.push(line),
+      stderr: (line: string) => out.push(line),
+      readStdin: async () => "",
+    };
+    const codexDir = path.join(paths.codexSessionsDir, "2026", "12", "15");
+    await mkdir(codexDir, { recursive: true });
+    await writeFile(
+      path.join(codexDir, "rollout-before.jsonl"),
+      [
+        JSON.stringify({
+          timestamp: "2026-12-15T14:00:00Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: { last_token_usage: { input_tokens: 10_000, cached_input_tokens: 0, output_tokens: 1_000, reasoning_output_tokens: 0 } },
+            rate_limits: { plan_type: "pro", primary: { used_percent: 10, window_minutes: 300, resets_at: 1797361200 } },
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-15T14:05:00Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: { last_token_usage: { input_tokens: 20_000, cached_input_tokens: 0, output_tokens: 2_000, reasoning_output_tokens: 0 } },
+            rate_limits: { plan_type: "pro", primary: { used_percent: 16, window_minutes: 300, resets_at: 1797361200 } },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 1. First activation prints notice and preserves existing history for upload.
+    await runCli(["share", "enable", "--skip-scheduler"], { paths, io });
+    expect(out.join("\n")).toContain("Existing local usage history will be included on the next sync.");
+    const firstScan = await scanLocalProviders({ paths, providers: ["codex"] });
+    expect(firstScan.reports).toHaveLength(1);
+    expect(firstScan.state.v2_streams).toEqual(["codex"]);
+
+    // 2. Explicit share disable clears queues, sets share_paused, and retains offline stats.
+    await writeState(paths, { ...(await readState(paths)), pending_uploads: [v1Burst] });
+    await writeConfig(paths, {
+      ...(await readConfig(paths)),
+      proxy: { url: "http://127.0.0.1:8317/v8/management", key_file: "/tmp/key", retention_seconds: 900, enabled_at: 1_000 },
+    });
+    await runCli(["share", "disable"], { paths, io });
+    const pausedConfig = await readConfig(paths);
+    const pausedState = await readState(paths);
+    expect(pausedConfig.sharing_enabled).toBe(false);
+    expect(pausedConfig.share_paused).toBe(true);
+    expect(pausedState.pending_uploads).toEqual([]);
+    expect(pausedState.pending_reports).toEqual([]);
+    expect(pausedState.v2_streams).toEqual([]);
+    expect(pausedState.share_since_ms).toBeTypeOf("number");
+
+    // Offline stats still see the full local history while sharing is disabled.
+    const statsOut: Array<string> = [];
+    await runCli(["stats", "--json", "--provider", "codex"], {
+      paths,
+      io: { isTty: false, stdout: (s) => statsOut.push(s), stderr: () => {}, readStdin: async () => "" },
+    });
+    const statsJson = JSON.parse(statsOut.join("\n"));
+    expect(statsJson.stats).toHaveLength(1);
+    expect(statsJson.stats[0].burst_count).toBe(1);
+
+    // 3. Activity written while paused (even in a log discovered later) must never be uploaded on resume.
+    const pausedTs = Date.now() - 1_000;
+    const pausedIso = iso(pausedTs);
+    await writeFile(
+      path.join(codexDir, "rollout-paused-discovered-later.jsonl"),
+      JSON.stringify({
+        timestamp: pausedIso,
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: { last_token_usage: { input_tokens: 99_000, cached_input_tokens: 0, output_tokens: 9_000, reasoning_output_tokens: 0 } },
+          rate_limits: { plan_type: "pro", primary: { used_percent: 25, window_minutes: 300, resets_at: Math.floor(pausedTs / 1000) + 18_000 } },
+        },
+      }) + "\n",
+      "utf8",
+    );
+
+    // Resume sharing: advances share_since_ms & proxy.enabled_at, clears share_paused.
+    await new Promise((r) => setTimeout(r, 10));
+    await runCli(["share", "enable", "--skip-scheduler"], { paths, io });
+    const resumedConfig = await readConfig(paths);
+    expect(resumedConfig.sharing_enabled).toBe(true);
+    expect(resumedConfig.share_paused).toBeUndefined();
+    expect(resumedConfig.proxy?.enabled_at).toBeGreaterThan(pausedTs);
+
+    // Drop proxy from config to test local codex scan after resume.
+    const { proxy: _proxy, ...localOnlyConfig } = resumedConfig;
+    await writeConfig(paths, localOnlyConfig);
+
+    // Scanning now must ignore the paused log discovered after resume, and restart chains for new post-resume logs.
+    const afterResumeMs = Date.now() + 5 * MINUTE;
+    const postTs = Date.now() + 60_000;
+    await writeFile(
+      path.join(codexDir, "rollout-after-resume.jsonl"),
+      JSON.stringify({
+        timestamp: iso(postTs),
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: { last_token_usage: { input_tokens: 5_000, cached_input_tokens: 0, output_tokens: 500, reasoning_output_tokens: 0 } },
+          rate_limits: { plan_type: "pro", primary: { used_percent: 30, window_minutes: 300, resets_at: Math.floor(postTs / 1000) + 18_000 } },
+        },
+      }) + "\n",
+      "utf8",
+    );
+
+    const resumedScan = await scanLocalProviders({ paths, providers: ["codex"], nowMs: afterResumeMs });
+    expect(resumedScan.reports).toHaveLength(1);
+    const payload = resumedScan.reports[0]!.payload;
+    expect(payload).toMatchObject({ schema_version: 2, provider: "codex", restart: true });
+    expect(payload.schema_version === 2 && payload.readings.map(r => r.used_pct)).toEqual([30]);
+    expect(payload.schema_version === 2 && payload.bins.map(b => b.input_tokens)).toEqual([5_000]);
+  });
+
+  it("places restart on the first reading-bearing chunk past 500 bins, MAX-merges previewBursts, and restarts chains after dropping invalid reports", async () => {
+    const start = Date.parse("2026-12-15T00:00:00Z");
+    const turns: Array<TokenTurnEvent> = Array.from({ length: CLIENT_MAX_REPORT_BINS + 5 }, (_, i) => ({
+      provider: "codex",
+      timestamp_ms: start + i * MINUTE,
+      timestamp_iso: iso(start + i * MINUTE),
+      model: "gpt-5.3-codex",
+      reasoning_effort: "medium",
+      cli_version: "0.173.0",
+      input_tokens: 1_000,
+      cached_tokens: 0,
+      cache_write_tokens: 0,
+      output_tokens: 100,
+      reasoning_tokens: 0,
+      turns: 1,
+    }));
+    const readingMs = start + (CLIENT_MAX_REPORT_BINS + 10) * MINUTE;
+    const quotas: Array<QuotaSnapshotEvent> = [{
+      provider: "codex",
+      detected_plan_tier: "pro_200",
+      timestamp_ms: readingMs,
+      timestamp_iso: iso(readingMs),
+      window_type: "5h",
+      used_percent: 10,
+      resets_at_iso: iso(readingMs + 5 * 60 * MINUTE),
+      cli_version: "0.173.0",
+    }];
+    const built = buildReports({
+      provider: "codex",
+      planTier: "pro_200",
+      machineId: MACHINE,
+      turns,
+      quotas,
+      nowMs: readingMs + 10 * MINUTE,
+      streaming: false,
+    });
+    expect(built.reports.length).toBeGreaterThanOrEqual(2);
+    expect(built.reports[0]!.payload.readings).toHaveLength(0);
+    expect(built.reports[0]!.payload.restart).toBeUndefined();
+    expect(built.reports[1]!.payload.readings).toHaveLength(1);
+    expect(built.reports[1]!.payload.restart).toBe(true);
+
+    // previewBursts MAX-merges duplicate bins and splits chains on restart: true.
+    const resets = "2026-12-15T19:00:00Z";
+    const r0 = { ts: "2026-12-15T14:00:00Z", window_type: "5h" as const, used_pct: 10, resets_at: resets, plan_tier: "pro_200" as const };
+    const r1 = { ts: "2026-12-15T14:05:00Z", window_type: "5h" as const, used_pct: 15, resets_at: resets, plan_tier: "pro_200" as const };
+    const r2 = { ts: "2026-12-15T14:10:00Z", window_type: "5h" as const, used_pct: 22, resets_at: resets, plan_tier: "pro_200" as const };
+    const binLow = {
+      minute_utc: "2026-12-15T14:03:00Z",
+      model: "gpt-5.3-codex",
+      reasoning_effort: "high" as const,
+      cli_version: "0.173.0",
+      input_tokens: 10_000,
+      cached_tokens: 0,
+      cache_write_tokens: 0,
+      output_tokens: 1_000,
+      reasoning_tokens: 0,
+      turns: 1,
+    };
+    const binHigh = { ...binLow, input_tokens: 25_000, output_tokens: 2_500, turns: 3 };
+    const preview = previewBursts([
+      { key: "k1", payload: { schema_version: 2, provider: "codex", machine_id: MACHINE, readings: [r0], bins: [binLow] } },
+      { key: "k2", payload: { schema_version: 2, provider: "codex", machine_id: MACHINE, readings: [r1], bins: [binHigh] } },
+      { key: "k3", payload: { schema_version: 2, provider: "codex", machine_id: MACHINE, restart: true, readings: [r2], bins: [] } },
+    ]);
+    expect(preview).toHaveLength(1);
+    expect(preview[0]).toMatchObject({ delta_pct: 5, delta_input_tokens: 25_000, delta_output_tokens: 2_500, turns: 3 });
+
+    // Dropping an invalid queued v2 report removes the provider from v2_streams when no valid reading report remains.
+    const paths = await freshHome();
+    await writeConfig(paths, { ...createDefaultConfig(), sharing_enabled: true });
+    const badReport = {
+      schema_version: 2 as const,
+      provider: "codex" as const,
+      machine_id: "not-a-uuid",
+      readings: [r0],
+      bins: [],
+    };
+    await writeState(paths, {
+      ...createEmptyState(),
+      v2_streams: ["codex"],
+      pending_reports: [{ key: "bad", payload: badReport }],
+    });
+    const out: Array<string> = [];
+    await runCli(["sync", "--no-poll-agy", "--no-poll-omp", "--json"], {
+      paths,
+      io: { isTty: false, stdout: (s) => out.push(s), stderr: () => {}, readStdin: async () => "" },
+    });
+    const after = await readState(paths);
+    expect(after.pending_reports).toEqual([]);
+    expect(after.v2_streams).toEqual([]);
   });
 });
 

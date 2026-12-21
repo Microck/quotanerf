@@ -5,8 +5,8 @@ import {
   floorToMinuteMs,
   formatUtcIso,
   isPlanTierForProvider,
-  MAX_REPORT_BINS,
-  MAX_REPORT_READINGS,
+  MAX_REPORT_BINS as SHARED_MAX_REPORT_BINS,
+  MAX_REPORT_READINGS as SHARED_MAX_REPORT_READINGS,
   minuteUtcIso,
   readingKey,
   type PlanTier,
@@ -29,6 +29,18 @@ export const REPORT_HOLD_BACK_MS = 60_000;
 /** Without a recognized plan, local data waits at most this long for one. */
 export const MAX_UNPLANNED_AGE_MS = 48 * 60 * 60 * 1000;
 
+/** Shared protocol limits enforced on every built v2 report and outbound batch. */
+export const CLIENT_MAX_REPORT_READINGS = SHARED_MAX_REPORT_READINGS;
+export const CLIENT_MAX_REPORT_BINS = SHARED_MAX_REPORT_BINS;
+export const MAX_INGEST_BATCH_BYTES = 512 * 1024;
+
+/** Bounded carryover for emitted minute bins so late turns send cumulative totals. */
+export const MAX_EMITTED_BIN_AGE_MS = 4 * 60 * 60 * 1000;
+export const MAX_EMITTED_BINS = 500;
+
+const MAX_TOKEN_COUNT = 500_000_000;
+const MAX_TURN_COUNT = 10_000;
+
 export interface ReportBuildOptions {
   readonly provider: Provider;
   readonly planTier?: PlanTier | undefined;
@@ -42,6 +54,12 @@ export interface ReportBuildOptions {
    * plan, so unsupported plans keep everything local as they did with v1.
    */
   readonly streaming: boolean;
+  /**
+   * Previously emitted minute bins for this provider. When late turns arrive for an
+   * already-emitted minute, their tokens are added to the prior bin so the server's
+   * upsert receives the cumulative minute total.
+   */
+  readonly priorBins?: ReadonlyArray<TokenMinuteBin> | undefined;
 }
 
 interface ReportChunk { readings: Array<QuotaReading>; bins: Array<TokenMinuteBin> }
@@ -56,10 +74,43 @@ export interface ReportBuildResult {
   /** Turns and readings too recent to send. They stay in local state. */
   readonly heldTurns: ReadonlyArray<TokenTurnEvent>;
   readonly heldQuotas: ReadonlyArray<QuotaSnapshotEvent>;
+  /** Bounded set of recently emitted minute bins to carry into the next sync. */
+  readonly emittedBins: ReadonlyArray<TokenMinuteBin>;
 }
 
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function clampToken(value: number): number {
+  return Math.min(MAX_TOKEN_COUNT, Math.max(0, Math.trunc(value)));
+}
+
+function clampTurns(value: number): number {
+  return Math.min(MAX_TURN_COUNT, Math.max(0, Math.trunc(value)));
+}
+
+function sortBins(bins: Array<TokenMinuteBin>): Array<TokenMinuteBin> {
+  return bins.sort((a, b) =>
+    compareText(a.minute_utc, b.minute_utc) || compareText(a.model, b.model) ||
+    compareText(a.reasoning_effort, b.reasoning_effort) || compareText(a.cli_version, b.cli_version));
+}
+
+export function pruneEmittedBins(
+  bins: ReadonlyArray<TokenMinuteBin>,
+  nowMs: number,
+  maxAgeMs = MAX_EMITTED_BIN_AGE_MS,
+  maxCount = MAX_EMITTED_BINS,
+): ReadonlyArray<TokenMinuteBin> {
+  const floorMs = floorToMinuteMs(nowMs) - maxAgeMs;
+  const deduped = new Map<string, TokenMinuteBin>();
+  for (const bin of bins) {
+    const ms = Date.parse(bin.minute_utc);
+    if (Number.isNaN(ms) || ms < floorMs) continue;
+    deduped.set(binKey(bin), bin);
+  }
+  const sorted = sortBins([...deduped.values()]);
+  return sorted.length > maxCount ? sorted.slice(sorted.length - maxCount) : sorted;
 }
 
 export function toQuotaReading(provider: Provider, override: PlanTier | undefined, q: QuotaSnapshotEvent): QuotaReading | undefined {
@@ -75,30 +126,35 @@ export function toQuotaReading(provider: Provider, override: PlanTier | undefine
   };
 }
 
-export function binTurns(turns: ReadonlyArray<TokenTurnEvent>): ReadonlyArray<TokenMinuteBin> {
+export function binTurns(
+  turns: ReadonlyArray<TokenTurnEvent>,
+  priorBins?: ReadonlyArray<TokenMinuteBin> | undefined,
+): ReadonlyArray<TokenMinuteBin> {
+  const priorByKey = new Map<string, TokenMinuteBin>();
+  if (priorBins) {
+    for (const bin of priorBins) priorByKey.set(binKey(bin), bin);
+  }
   const bins = new Map<string, TokenMinuteBin>();
   for (const t of turns) {
     const base = {
       minute_utc: minuteUtcIso(t.timestamp_ms),
       model: t.model,
       reasoning_effort: t.reasoning_effort,
-      cli_version: t.cli_version,
+      cli_version: t.cli_version.length <= 128 ? t.cli_version : "unknown",
     };
     const key = binKey(base);
-    const prior = bins.get(key);
+    const prior = bins.get(key) ?? priorByKey.get(key);
     bins.set(key, {
       ...base,
-      input_tokens: (prior?.input_tokens ?? 0) + t.input_tokens,
-      cached_tokens: (prior?.cached_tokens ?? 0) + t.cached_tokens,
-      cache_write_tokens: (prior?.cache_write_tokens ?? 0) + t.cache_write_tokens,
-      output_tokens: (prior?.output_tokens ?? 0) + t.output_tokens,
-      reasoning_tokens: (prior?.reasoning_tokens ?? 0) + t.reasoning_tokens,
-      turns: (prior?.turns ?? 0) + t.turns,
+      input_tokens: clampToken((prior?.input_tokens ?? 0) + t.input_tokens),
+      cached_tokens: clampToken((prior?.cached_tokens ?? 0) + t.cached_tokens),
+      cache_write_tokens: clampToken((prior?.cache_write_tokens ?? 0) + t.cache_write_tokens),
+      output_tokens: clampToken((prior?.output_tokens ?? 0) + t.output_tokens),
+      reasoning_tokens: clampToken((prior?.reasoning_tokens ?? 0) + t.reasoning_tokens),
+      turns: clampTurns((prior?.turns ?? 0) + t.turns),
     });
   }
-  return [...bins.values()].sort((a, b) =>
-    compareText(a.minute_utc, b.minute_utc) || compareText(a.model, b.model) ||
-    compareText(a.reasoning_effort, b.reasoning_effort) || compareText(a.cli_version, b.cli_version));
+  return sortBins([...bins.values()]);
 }
 
 function sortReadings(readings: Array<QuotaReading & { readonly ms: number }>) {
@@ -111,6 +167,17 @@ function reportKey(payload: TelemetryPayloadV2): string {
   return `v2:${payload.provider}:${createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32)}`;
 }
 
+function makePayload(provider: Provider, machineId: string, restart: boolean, chunk: ReportChunk): TelemetryPayloadV2 {
+  const base: TelemetryPayloadV2 = {
+    schema_version: 2,
+    provider,
+    machine_id: machineId,
+    readings: chunk.readings,
+    bins: chunk.bins,
+  };
+  return restart ? { ...base, restart: true } : base;
+}
+
 /**
  * Turn local turns and readings into v2 reports. Each report covers whole minutes in
  * time order, and a minute's bins always travel with or before that minute's readings,
@@ -119,6 +186,7 @@ function reportKey(payload: TelemetryPayloadV2): string {
 export function buildReports(options: ReportBuildOptions): ReportBuildResult {
   // Partition before deduplication and binning. Codex tags turns at the source
   // (Pi/OMP turns must stay untagged). Other providers sample quota separately.
+  const priorBins = options.priorBins ?? [];
   const groups = new Map<string, { turns: TokenTurnEvent[]; quotas: QuotaSnapshotEvent[] }>();
   const group = (tag?: string) => {
     const key = tag && ACCOUNT_TAG_PATTERN.test(tag) ? tag : "";
@@ -132,15 +200,28 @@ export function buildReports(options: ReportBuildOptions): ReportBuildResult {
     const tag = t.account_tag ?? sampled;
     group(tag).turns.push(tag && ACCOUNT_TAG_PATTERN.test(tag) ? { ...t, account_tag: tag } : t);
   }
-  const results = [...groups.keys()].sort().map(tag => buildStream({ ...options, ...groups.get(tag)! }, tag));
+  if (groups.size === 0) {
+    return {
+      reports: [],
+      heldTurns: [],
+      heldQuotas: [],
+      emittedBins: pruneEmittedBins(priorBins, options.nowMs),
+    };
+  }
+  const results = [...groups.keys()].sort().map(tag =>
+    buildStream({ ...options, ...groups.get(tag)!, priorBins: tag === "" ? priorBins : [] }, tag),
+  );
+  const untaggedEmitted = results.find((_, i) => [...groups.keys()].sort()[i] === "")?.emittedBins ?? priorBins;
   return {
     reports: results.flatMap(r => r.reports),
     heldTurns: results.flatMap(r => r.heldTurns),
     heldQuotas: results.flatMap(r => r.heldQuotas),
+    emittedBins: pruneEmittedBins(untaggedEmitted, options.nowMs),
   };
 }
 
 function buildStream(options: ReportBuildOptions, tag: string): ReportBuildResult {
+  const priorBins = options.priorBins ?? [];
   const holdFrom = floorToMinuteMs(options.nowMs) - REPORT_HOLD_BACK_MS;
   const sendable = (ms: number) => floorToMinuteMs(ms) < holdFrom;
   const heldTurns = options.turns.filter(t => !sendable(t.timestamp_ms));
@@ -167,31 +248,27 @@ function buildStream(options: ReportBuildOptions, tag: string): ReportBuildResul
       reports: [],
       heldTurns: options.turns.filter(t => t.timestamp_ms > floor),
       heldQuotas: options.quotas.filter(q => q.timestamp_ms > floor),
+      emittedBins: pruneEmittedBins(priorBins, options.nowMs),
     };
   }
-  const bins = binTurns(options.turns.filter(t => sendable(t.timestamp_ms)));
+  const bins = binTurns(options.turns.filter(t => sendable(t.timestamp_ms)), priorBins);
 
   const reports: Array<BuiltReportEntry> = [];
   // Repeat a weekly sample on split chunks so even a bins-only retry carries
   // the retention boundary. Account replay deduplicates simultaneous readings.
   const weekly = tag ? readings.find(r => r.window_type === "7d") : undefined;
   let current: ReportChunk = { readings: [], bins: [] };
+  let restartPending = !options.streaming;
   const flush = () => {
     if (current.readings.length === 0 && current.bins.length === 0) return;
     if (weekly && !current.readings.some(r => r.window_type === "7d")) {
       const { ms: _ms, ...sample } = weekly;
       current.readings.push(sample);
     }
-    const restart = !options.streaming && reports.length === 0;
-    const base: TelemetryPayloadV2 = {
-      schema_version: 2,
-      provider: options.provider,
-      machine_id: options.machineId,
-      readings: current.readings,
-      bins: current.bins,
-    };
-    const tagged = tag ? { ...base, account_tag: tag } : base;
-    const payload: TelemetryPayloadV2 = restart ? { ...tagged, restart: true } : tagged;
+    const restart = restartPending && current.readings.length > 0;
+    if (restart) restartPending = false;
+    const base = makePayload(options.provider, options.machineId, restart, current);
+    const payload: TelemetryPayloadV2 = tag ? { ...base, account_tag: tag } : base;
     reports.push({ key: reportKey(payload), payload });
     current = { readings: [], bins: [] };
   };
@@ -201,14 +278,16 @@ function buildStream(options: ReportBuildOptions, tag: string): ReportBuildResul
     const binMinute = b < bins.length ? Date.parse(bins[b]!.minute_utc) : Number.POSITIVE_INFINITY;
     const readingMinute = r < readings.length ? floorToMinuteMs(readings[r]!.ms) : Number.POSITIVE_INFINITY;
     if (binMinute <= readingMinute) {
-      if (current.bins.length >= MAX_REPORT_BINS) flush();
-      current.bins.push(bins[b++]!);
+      const nextBin = bins[b++]!;
+      if (current.bins.length >= CLIENT_MAX_REPORT_BINS) flush();
+      current.bins.push(nextBin);
     } else {
-      if (current.readings.length >= MAX_REPORT_READINGS - (weekly ? 1 : 0)) flush();
       const { ms: _ms, ...reading } = readings[r++]!;
+      if (current.readings.length >= CLIENT_MAX_REPORT_READINGS - (weekly ? 1 : 0)) flush();
       current.readings.push(reading);
     }
   }
   flush();
-  return { reports, heldTurns, heldQuotas };
+  const emittedBins = pruneEmittedBins([...priorBins, ...bins], options.nowMs);
+  return { reports, heldTurns, heldQuotas, emittedBins };
 }

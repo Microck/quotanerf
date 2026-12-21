@@ -7,6 +7,7 @@ import type {
   StreamChains,
   TokenMinuteBin,
   TelemetryPayloadV2,
+  WindowChainState,
   NerfAlert,
   PlanTier,
   Provider,
@@ -119,14 +120,24 @@ export interface BurstStoreInterface {
   >;
   /** Stores readings, ignoring exact repeats. */
   readonly insertReadings: (stream: ReportStream, readings: ReadonlyArray<QuotaReading>, receivedAt: string) => Effect.Effect<void, StorageError>;
-  /** Stores bins. A repeated bin replaces the earlier copy, so retries never add tokens twice. */
+  /** Stores bins. Cumulative totals only advance (MAX), so retries or races never regress them. */
   readonly upsertBins: (stream: ReportStream, bins: ReadonlyArray<TokenMinuteBin>, receivedAt: string) => Effect.Effect<void, StorageError>;
-  readonly queryBins: (stream: ReportStream, fromMinuteMs: number, toMinuteMs: number) => Effect.Effect<ReadonlyArray<StreamBin>, StorageError>;
+  readonly queryBins: (stream: ReportStream, ranges: ReadonlyArray<readonly [number, number]>, limit: number) => Effect.Effect<ReadonlyArray<StreamBin>, StorageError>;
   readonly loadChains: (stream: ReportStream) => Effect.Effect<StreamChains, StorageError>;
-  readonly saveChains: (stream: ReportStream, chains: StreamChains, updatedAt: string) => Effect.Effect<void, StorageError>;
+  /** Atomically advances one window chain via CAS; returns false if a concurrent writer moved it first. */
+  readonly advanceChain: (
+    stream: ReportStream,
+    chain: WindowChainState,
+    expectedLastTsMs: number | null,
+    updatedAt: string,
+  ) => Effect.Effect<boolean, StorageError>;
+  readonly beginWrite: (stream: ReportStream, owner: string) => Effect.Effect<boolean, StorageError>;
+  readonly endWrite: (stream: ReportStream, owner: string) => Effect.Effect<void, StorageError>;
   readonly hasRestart: (receipt: string) => Effect.Effect<boolean, StorageError>;
   readonly rememberRestart: (receipt: string, receivedAt: string) => Effect.Effect<void, StorageError>;
-  readonly resetChains: (stream: ReportStream) => Effect.Effect<void, StorageError>;
+  readonly resetChains: (stream: ReportStream, firstMs: number) => Effect.Effect<void, StorageError>;
+  /** Purges raw v2 tables (quota_readings, token_bins, stream_restarts) older than cutoffIso. */
+  readonly purgeRawTelemetry: (cutoffIso: string) => Effect.Effect<number, StorageError>;
   /** Reports from other installations with this tag whose span may touch [sinceIso, untilIso]. */
   readonly findAccountBursts: (params: {
     readonly accountTag: string;

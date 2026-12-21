@@ -503,7 +503,8 @@ describe("Harness detection", () => {
       await mkdir(paths.codexSessionsDir, { recursive: true });
       const setup = createBufferedIo();
       await runCli(["share", "enable", "--skip-scheduler"], { paths, io: setup.io });
-      expect(setup.out.slice(0, 3)).toEqual([
+      expect(setup.out.slice(0, 4)).toEqual([
+        "Existing local usage history will be included on the next sync.",
         "  Codex         Local data only",
         "  Claude Code   Not detected",
         "  Antigravity   Not detected",
@@ -1012,6 +1013,7 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     expect(secondWake.state.pending_reports).toHaveLength(2);
 
     // 3. Durable pending queues retry on HTTP 500 + chunking >32 entries on HTTP 200
+    let failSecondChunk = false;
     let failIngest = true;
     let incompleteAck = false;
     const receivedBatchSizes: Array<number> = [];
@@ -1019,7 +1021,8 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     const srv = createServer(async (req, res) => {
       const chunks: Array<Buffer> = [];
       for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)));
-      if (failIngest) {
+      if (failIngest || (failSecondChunk && receivedBatchSizes.length === 1)) {
+        failSecondChunk = false;
         res.statusCode = 500;
         res.end("temporary outage");
         return;
@@ -1070,8 +1073,9 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     incompleteAck = false;
 
     // v1 bursts queued before the upgrade still go out, first, next to the v2 reports.
-    // 39 + 2 = 41 entries > MAX_INGEST_BATCH_SIZE 32, so two batches (32 + 9).
-    const legacy = Array.from({ length: 39 }, (_, i) => ({
+    // 38 v1 + 2 v2 = 40 entries > MAX_INGEST_BATCH_SIZE 32, so two batches (32 + 8).
+    // Fail the second batch with HTTP 500 first to verify partial ack + idempotent retry.
+    const legacy = Array.from({ length: 38 }, (_, i) => ({
       key: "codex:5h:legacy-" + String(i),
       payload: {
         schema_version: 1 as const,
@@ -1096,10 +1100,18 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     }));
     await writeState(paths, { ...(await readState(paths)), pending_uploads: legacy });
 
+    failSecondChunk = true;
+    await expect(
+      runCli(["sync", "--no-poll-agy", "--json"], { paths, io: createBufferedIo().io }),
+    ).rejects.toThrow();
+    expect(receivedBatchSizes).toEqual([32]);
+    expect((await readState(paths)).pending_uploads).toHaveLength(6);
+    expect((await readState(paths)).pending_reports).toHaveLength(2);
+
     const syncBuf = createBufferedIo();
     await runCli(["sync", "--no-poll-agy", "--json"], { paths, io: syncBuf.io });
-    expect(receivedBatchSizes).toEqual([32, 9]);
-    expect(received).toEqual([...Array(39).fill(1), 2, 2]);
+    expect(receivedBatchSizes).toEqual([32, 8]);
+    expect(received).toEqual([...Array(38).fill(1), 2, 2]);
     expect((await readState(paths)).pending_uploads).toHaveLength(0);
     expect((await readState(paths)).pending_reports).toHaveLength(0);
   });

@@ -48,6 +48,8 @@ anyone who knows your account id and reset time can recompute the tag, so it is 
 
 ## share your usage
 
+the first time you enable sharing, existing logs can be included. preview them with `npx -y quotanerf --dry-run` first. `share disable` clears queued uploads. when you enable sharing again, collection for upload starts from that point. local `stats` still works while sharing is off.
+
 ```sh
 npx -y quotanerf share enable
 ```

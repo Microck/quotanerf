@@ -113,8 +113,14 @@ type proxyCursor struct {
 	Preview     []Entry            `json:"preview"`
 }
 
+type EmittedMinuteBin struct {
+	Provider string `json:"provider"`
+	Bin      Bin    `json:"bin"`
+}
+
 type State struct {
 	LocalSinceMs     int64            `json:"local_since_ms,omitempty"`
+	ShareSinceMs     int64            `json:"share_since_ms,omitempty"`
 	ProxyError       string           `json:"proxy_error,omitempty"`
 	Proxy            *proxyCursor     `json:"proxy,omitempty"`
 	ClaudeProbe      *claudeProbe     `json:"claude_probe,omitempty"`
@@ -133,9 +139,10 @@ type State struct {
 	PendingUploads []Entry `json:"pending_uploads"`
 	// v2 reports. Older collectors drop both fields below, so the next v2 report
 	// restarts the server's burst chain.
-	PendingReports []EntryV2 `json:"pending_reports,omitempty"`
-	V2Streams      []string  `json:"v2_streams,omitempty"`
-	LastSyncAt     string    `json:"last_sync_at,omitempty"`
+	PendingReports []EntryV2          `json:"pending_reports,omitempty"`
+	V2Streams      []string           `json:"v2_streams,omitempty"`
+	EmittedBins    []EmittedMinuteBin `json:"emitted_bins,omitempty"`
+	LastSyncAt     string             `json:"last_sync_at,omitempty"`
 }
 
 type Config struct {
@@ -145,6 +152,7 @@ type Config struct {
 	MachineID      string            `json:"machine_id"`
 	ApiBaseUrl     string            `json:"api_base_url"`
 	SharingEnabled bool              `json:"sharing_enabled"`
+	SharePaused    bool              `json:"share_paused,omitempty"`
 	PlanTiers      map[string]string `json:"plan_tiers"`
 }
 

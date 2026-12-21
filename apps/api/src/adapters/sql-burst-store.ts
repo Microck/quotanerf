@@ -216,7 +216,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
       `SELECT substr(received_at, 1, 10) AS day, provider, model, SUM(is_canary = 0) AS reports,
               SUM(is_canary = 0 AND status = 'monotonicity_rejected') AS rejected
        FROM raw_bursts
-       WHERE received_at >= ? AND received_at < ?
+       WHERE received_at >= ? AND received_at < ? AND status != 'web_bleed_diagnostic'
        GROUP BY day, provider, model ORDER BY day, provider, model`,
       [since, until],
       Schema.Struct({ day: Schema.String, provider: Provider, model: Schema.String, reports: Schema.Int, rejected: Schema.Int }),
@@ -449,23 +449,24 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
          json_extract(value, '$.reasoning_tokens'), json_extract(value, '$.turns'), ?
        FROM json_each(?) WHERE true
        ON CONFLICT(contributor_hash, machine_id, provider, minute_ms, model, reasoning_effort, cli_version) DO UPDATE SET
-         input_tokens = excluded.input_tokens,
-         cached_tokens = excluded.cached_tokens,
-         cache_write_tokens = excluded.cache_write_tokens,
-         output_tokens = excluded.output_tokens,
-         reasoning_tokens = excluded.reasoning_tokens,
-         turns = excluded.turns,
-         received_at = excluded.received_at`,
+         input_tokens = MAX(token_bins.input_tokens, excluded.input_tokens),
+         cached_tokens = MAX(token_bins.cached_tokens, excluded.cached_tokens),
+         cache_write_tokens = MAX(token_bins.cache_write_tokens, excluded.cache_write_tokens),
+         output_tokens = MAX(token_bins.output_tokens, excluded.output_tokens),
+         reasoning_tokens = MAX(token_bins.reasoning_tokens, excluded.reasoning_tokens),
+         turns = MAX(token_bins.turns, excluded.turns),
+         received_at = MAX(token_bins.received_at, excluded.received_at)`,
       [...streamBinds(stream), receivedAt, JSON.stringify(bins.map(b => ({ ...b, minute_ms: Date.parse(b.minute_utc) })))],
     ).pipe(Effect.asVoid),
 
-    queryBins: (stream, fromMinuteMs, toMinuteMs) => sql.all(
-      `SELECT minute_ms, minute_utc, model, reasoning_effort, cli_version,
+    queryBins: (stream, ranges, limit) => sql.all(
+      `SELECT DISTINCT minute_ms, minute_utc, model, reasoning_effort, cli_version,
               input_tokens, cached_tokens, cache_write_tokens, output_tokens, reasoning_tokens, turns
-       FROM token_bins
-       WHERE contributor_hash = ? AND machine_id = ? AND provider = ? AND minute_ms >= ? AND minute_ms <= ?
-       ORDER BY minute_ms, model, reasoning_effort, cli_version`,
-      [...streamBinds(stream), fromMinuteMs, toMinuteMs],
+       FROM json_each(?) AS spans CROSS JOIN token_bins
+       WHERE contributor_hash = ? AND machine_id = ? AND provider = ?
+         AND minute_ms > json_extract(spans.value, '$[0]') AND minute_ms <= json_extract(spans.value, '$[1]')
+       ORDER BY minute_ms, model, reasoning_effort, cli_version LIMIT ?`,
+      [JSON.stringify(ranges), ...streamBinds(stream), limit],
       BinRowSchema,
     ),
 
@@ -493,31 +494,61 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
       return chains satisfies StreamChains;
     })),
 
-    saveChains: (stream, chains, updatedAt) => Effect.forEach(Object.values(chains), chain => sql.run(
-      `INSERT INTO burst_chains (
-         contributor_hash, machine_id, provider, window_type, last_ts_ms,
-         anchor_ts, anchor_used_pct, anchor_resets_at, anchor_plan_tier, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(contributor_hash, machine_id, provider, window_type) DO UPDATE SET
-         last_ts_ms = excluded.last_ts_ms,
-         anchor_ts = excluded.anchor_ts,
-         anchor_used_pct = excluded.anchor_used_pct,
-         anchor_resets_at = excluded.anchor_resets_at,
-         anchor_plan_tier = excluded.anchor_plan_tier,
-         updated_at = excluded.updated_at`,
-      [...streamBinds(stream), chain.anchor.window_type, chain.last_ts_ms, chain.anchor.ts,
-        chain.anchor.used_pct, chain.anchor.resets_at, chain.anchor.plan_tier ?? "", updatedAt],
-    ), { discard: true }),
+    advanceChain: (stream, chain, expectedLastTsMs, updatedAt) => expectedLastTsMs === null
+      ? sql.run(
+          `INSERT OR IGNORE INTO burst_chains (
+             contributor_hash, machine_id, provider, window_type, last_ts_ms,
+             anchor_ts, anchor_used_pct, anchor_resets_at, anchor_plan_tier, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [...streamBinds(stream), chain.anchor.window_type, chain.last_ts_ms, chain.anchor.ts,
+            chain.anchor.used_pct, chain.anchor.resets_at, chain.anchor.plan_tier ?? "", updatedAt],
+        ).pipe(Effect.map(changes => changes > 0))
+      : sql.run(
+          `UPDATE burst_chains
+           SET last_ts_ms = ?,
+               anchor_ts = ?,
+               anchor_used_pct = ?,
+               anchor_resets_at = ?,
+               anchor_plan_tier = ?,
+               updated_at = ?
+           WHERE contributor_hash = ?
+             AND machine_id = ?
+             AND provider = ?
+             AND window_type = ?
+             AND last_ts_ms = ?
+             AND ? > last_ts_ms`,
+          [chain.last_ts_ms, chain.anchor.ts, chain.anchor.used_pct, chain.anchor.resets_at,
+            chain.anchor.plan_tier ?? "", updatedAt, ...streamBinds(stream), chain.anchor.window_type,
+            expectedLastTsMs, chain.last_ts_ms],
+        ).pipe(Effect.map(changes => changes > 0)),
 
+    beginWrite: (stream, owner) => sql.run(
+      `INSERT INTO stream_writers VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(contributor_hash, machine_id, provider) DO UPDATE SET
+         owner = excluded.owner, expires_ms = excluded.expires_ms
+       WHERE stream_writers.expires_ms <= ?`,
+      [...streamBinds(stream), owner, Date.now() + 120_000, Date.now()],
+    ).pipe(Effect.map(changes => changes > 0)),
+    endWrite: (stream, owner) => sql.run(
+      "DELETE FROM stream_writers WHERE contributor_hash = ? AND machine_id = ? AND provider = ? AND owner = ?",
+      [...streamBinds(stream), owner],
+    ).pipe(Effect.asVoid),
     hasRestart: receipt => sql.exists("SELECT 1 FROM stream_restarts WHERE receipt = ?", [receipt]),
     rememberRestart: (receipt, receivedAt) => sql.run(
       "INSERT OR IGNORE INTO stream_restarts (receipt, received_at) VALUES (?, ?)", [receipt, receivedAt],
     ).pipe(Effect.asVoid),
-
-    resetChains: stream => sql.run(
-      "DELETE FROM burst_chains WHERE contributor_hash = ? AND machine_id = ? AND provider = ?",
-      streamBinds(stream),
+    resetChains: (stream, firstMs) => sql.run(
+      "DELETE FROM burst_chains WHERE contributor_hash = ? AND machine_id = ? AND provider = ? AND last_ts_ms < ?",
+      [...streamBinds(stream), firstMs],
     ).pipe(Effect.asVoid),
+
+    purgeRawTelemetry: (cutoffIso) => Effect.gen(function* () {
+      yield* sql.run("DELETE FROM stream_writers WHERE expires_ms <= ?", [Date.now()]);
+      const readings = yield* sql.run("DELETE FROM quota_readings WHERE received_at < ?", [cutoffIso]);
+      const bins = yield* sql.run("DELETE FROM token_bins WHERE received_at < ?", [cutoffIso]);
+      const restarts = yield* sql.run("DELETE FROM stream_restarts WHERE received_at < ?", [cutoffIso]);
+      return readings + bins + restarts;
+    }),
 
     upsertHourlyAggregates: (rows, pricingVersion) =>
       sql.run(
