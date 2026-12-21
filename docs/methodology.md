@@ -1,5 +1,17 @@
 # Statistical methodology and verification
 
+## From readings to bursts
+
+The signed ingest endpoint accepts v1 bursts and v2 reports in the same batch. For local logs, schema v2 sends absolute readings with a UTC timestamp, window, used percentage, reset time and plan (null if unknown). Each active UTC minute has a separate row for each model, reasoning effort and CLI version. Rows contain turn counts and the five token counters below. The collector holds back the current and previous minute and waits for a recognized plan before starting a stream. Pending v1 uploads retain their original format. Cursors, unfinished anchors and unconsumed turns carry over to v2.
+
+A request can carry up to 32 entries, 100 readings and 500 minute rows in total, within 512 KiB. Readings and active minutes more than ten minutes ahead of receipt are rejected. The reset time can legitimately be in the future.
+
+The server tracks each installation, provider and window separately. A burst needs two readings at most three hours apart with the same known plan and reset. Reset timestamps may differ by up to one second while both resets are in the future. A decrease, saturation at 100%, a longer gap or a plan or reset change starts a new interval. Otherwise the server keeps the opening reading until usage rises by at least two percentage points (one for Antigravity's weekly window).
+
+A burst includes minutes after the opening minute through the closing minute, inclusive. For example, 10:02:30 to 10:05:15 includes 10:03, 10:04 and 10:05. A minute cannot be divided between adjacent bursts, so attribution close to a reading can differ from v1. If the threshold is reached in the opening minute, the server waits for a later minute instead of reporting an empty interval. Collectors resend cumulative totals when a late turn updates a recently sent minute. Retrying an older total cannot reduce the stored counts. Late data does not reopen a settled burst. Raw readings and minute totals, including those outside bursts, are eligible for deletion 30 days after receipt. Public JSON and CSV snapshots contain only burst summaries.
+
+CLIProxyAPI continues to settle v1 intervals locally because one proxy can serve several accounts and account matching stays on the machine.
+
 ## Direct quota-consumption model
 
 QuotaNerf models quota consumption directly across settled, contiguous intervals $i$ (requiring sufficient quota movement and rejecting reset crossings, 100% saturation, and rolling-window decay):
@@ -19,7 +31,7 @@ For each provider, QuotaNerf plugs $\hat{\beta}_k$ into a frozen reference codin
 
 $$V_{\text{window}} = \frac{100}{\sum_k \hat{\beta}_k T^{\text{ref}}_k} \cdot C^{\text{ref}}$$
 
-The server matches the provider and model ID exactly. A single quota delta cannot be split reliably across several models. The CLI labels these intervals `mixed` and only reports individual model IDs for single-model intervals. Reports without a verified rate stay in the raw audit export but cannot count toward a finding, a quorum or a dollar estimate. The CLI sends token counts, so adding a price on the server needs no client release. Offline estimates use the catalog bundled with that CLI.
+The server matches the provider and model ID exactly. For v2 the server prices each model’s tokens separately, sums their costs and uses the whole burst’s quota change once. The estimator uses a token-weighted rate for each category, which gives the same cost as summing by model. Reasoning is priced as output. A burst stays unpriced if any model with tokens lacks a rate. Legacy v1 `mixed` bursts lack a breakdown and remain unpriced. Reports without a verified rate stay in the raw audit export but cannot count toward a finding, a quorum or a dollar estimate. The CLI sends token counts, so adding a price on the server needs no client release. Offline estimates use the catalog bundled with that CLI.
 
 ## Maintenance
 

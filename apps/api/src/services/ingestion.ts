@@ -1,22 +1,45 @@
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import {
+  buildBurstsFromStream,
   MAX_CLOCK_SKEW_MS,
   classifyIncomingBurst,
   decodeStrictBatchJson,
+  floorToMinuteMs,
   floorToUtcHourIso,
   formatUtcIso,
   isPlanTierForProvider,
+  isReportV2,
+  reportV2Problem,
   sha256Hex,
   serializeCanonicalTelemetryPayload,
+  toStreamReading,
+  type BurstInput,
+  type BurstModelUsage,
   type ExistingBurstInterval,
   type IngestBurstOutcome,
-  type StoredBurst,
+  StoredBurst,
   type TelemetryPayload,
+  type TelemetryPayloadV2,
 } from "@quotanerf/shared";
-import { AuthError, BurstStore } from "./storage.ts";
+import { AuthError, BurstStore, StorageError, type ReportStream } from "./storage.ts";
 
 const SYBIL_CAP_REASON =
   "Sybil cap: at most 1 accepted vote per contributor per (provider, plan_tier, window_type, hour)";
+const MAX_BIN_QUERY_ROWS = 5_000;
+const validTotals = Schema.is(Schema.Struct({
+  delta_input_tokens: StoredBurst.fields.delta_input_tokens,
+  delta_cached_tokens: StoredBurst.fields.delta_cached_tokens,
+  delta_cache_write_tokens: StoredBurst.fields.delta_cache_write_tokens,
+  delta_output_tokens: StoredBurst.fields.delta_output_tokens,
+  delta_reasoning_tokens: StoredBurst.fields.delta_reasoning_tokens,
+  turns: StoredBurst.fields.turns,
+}));
+
+interface BurstOrigin {
+  readonly id: string;
+  readonly schemaVersion: 1 | 2;
+  readonly models?: ReadonlyArray<BurstModelUsage> | undefined;
+}
 
 function burstProblem(payload: TelemetryPayload, receivedAt: string) {
   if (Date.parse(payload.end_ts) > Date.parse(receivedAt) + MAX_CLOCK_SKEW_MS) return "burst ends in the future";
@@ -27,20 +50,20 @@ function burstProblem(payload: TelemetryPayload, receivedAt: string) {
 }
 
 function toStoredBurst(
-  id: string,
+  origin: BurstOrigin,
   contributorHash: string,
   status: StoredBurst["status"],
   receivedAt: string,
   canonicalBucketUtc: string,
   canonicalResetsBucket: string,
-  payload: TelemetryPayload,
+  payload: BurstInput,
 ): StoredBurst {
-  return {
-    id,
+  const stored: StoredBurst = {
+    id: origin.id,
     contributor_hash: contributorHash,
     status,
     received_at: receivedAt,
-    schema_version: payload.schema_version,
+    schema_version: origin.schemaVersion,
     provider: payload.provider,
     plan_tier: payload.plan_tier,
     model: payload.model,
@@ -60,6 +83,7 @@ function toStoredBurst(
     delta_reasoning_tokens: payload.delta_reasoning_tokens,
     turns: payload.turns,
   };
+  return origin.models === undefined ? stored : { ...stored, models: origin.models };
 }
 
 /**
@@ -100,17 +124,8 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
   let excluded = 0;
   const outcomes: Array<IngestBurstOutcome> = [];
 
-  for (let i = 0; i < batch.bursts.length; i++) {
-    const payload = batch.bursts[i];
-    if (payload === undefined) continue;
-
-    const reason = burstProblem(payload, receivedAt);
-    if (reason) {
-      excluded += 1;
-      outcomes.push({ index: i, status: "monotonicity_rejected", reason });
-      continue;
-    }
-
+  // Classify and store one burst, whether a v1 client or this server built it.
+  const recordBurst = (payload: BurstInput, origin: BurstOrigin) => Effect.gen(function* () {
     const endMs = Date.parse(payload.end_ts);
     const resetsMs = Date.parse(payload.window_resets_at_bucket);
     const canonicalBucketUtc = Number.isNaN(endMs) ? payload.bucket_utc : floorToUtcHourIso(new Date(endMs));
@@ -135,13 +150,8 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
     const classified = classifyIncomingBurst(payload, recentIntervals);
     let finalStatus = classified.status;
     let finalReason = classified.reason;
-
-    // The row is also the retry receipt, scoped to this contributor for its retention period.
-    const receipt = yield* Effect.promise(() =>
-      sha256Hex(`${contributorHash}:${serializeCanonicalTelemetryPayload(payload)}`),
-    );
     const stored = toStoredBurst(
-      `b_${receipt}`,
+      origin,
       contributorHash,
       finalStatus,
       receivedAt,
@@ -174,12 +184,100 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
     if (finalStatus === "accepted") accepted += 1;
     else if (finalStatus === "web_bleed_diagnostic") diagnostics += 1;
     else excluded += 1;
+    return finalReason === undefined ? { status: finalStatus } : { status: finalStatus, reason: finalReason };
+  });
 
-    outcomes.push(
-      finalReason !== undefined
-        ? { index: i, status: finalStatus, reason: finalReason }
-        : { index: i, status: finalStatus },
+  // Persist the deterministic burst IDs before the cursor. A failed write can be
+  // retried from the old anchor, even when some intervals were already inserted.
+  const writeReport = (stream: ReportStream, report: TelemetryPayloadV2) => Effect.gen(function* () {
+    const readings = report.readings.map(toStreamReading);
+    const restart = report.restart && (yield* Effect.promise(() => sha256Hex(contributorHash + JSON.stringify(report))));
+    if (restart && (yield* store.hasRestart(restart))) return 0;
+    yield* store.insertReadings(stream, report.readings, receivedAt);
+    yield* store.upsertBins(stream, report.bins, receivedAt);
+    if (restart) {
+      const times = readings.length > 0
+        ? readings.map(r => r.ts_ms)
+        : report.bins.map(b => Date.parse(b.minute_utc));
+      if (times.length > 0) {
+        yield* store.resetChains(stream, Math.min(...times));
+      }
+    }
+    const chains = yield* store.loadChains(stream);
+    const inputs = { provider: report.provider, machineId: report.machine_id, readings, chains };
+    // Probe only intervals that can close. A sparse backfill may span months.
+    const plan = buildBurstsFromStream({ ...inputs, bins: [] });
+    const ranges = plan.bursts.map(({ payload }) => [
+      floorToMinuteMs(Date.parse(payload.start_ts)), floorToMinuteMs(Date.parse(payload.end_ts)),
+    ] as const);
+    const bins = ranges.length ? yield* store.queryBins(stream, ranges, MAX_BIN_QUERY_ROWS + 1) : [];
+    const built = bins.length ? buildBurstsFromStream({ ...inputs, bins }) : plan;
+    let count = 0;
+    for (const burst of built.bursts) {
+      if (!validTotals(burst.payload) || (bins.length > MAX_BIN_QUERY_ROWS &&
+        floorToMinuteMs(Date.parse(burst.payload.end_ts)) >= bins[MAX_BIN_QUERY_ROWS]!.minute_ms)) {
+        excluded++;
+        continue;
+      }
+      const id = `s_${yield* Effect.promise(() => sha256Hex(`${contributorHash}:${report.machine_id}:${burst.key}`))}`;
+      yield* recordBurst(burst.payload, { id, schemaVersion: 2, models: burst.models });
+      count++;
+    }
+    for (const chain of Object.values(built.chains)) {
+      const prior = chains[chain.anchor.window_type];
+      if (chain === prior) continue;
+      if (!(yield* store.advanceChain(stream, chain, prior?.last_ts_ms ?? null, receivedAt))) {
+        return yield* Effect.fail(busy());
+      }
+    }
+    if (restart) yield* store.rememberRestart(restart, receivedAt);
+    return count;
+  });
+
+  const busy = () => new StorageError({ operation: "ingestion.write", message: "Concurrent stream update. Retry shortly." });
+  const ingestReport = (report: TelemetryPayloadV2) => {
+    const stream = { contributorHash, machineId: report.machine_id, provider: report.provider };
+    const owner = crypto.randomUUID();
+    return Effect.acquireUseRelease(
+      store.beginWrite(stream, owner),
+      acquired => acquired ? writeReport(stream, report) : Effect.fail(busy()),
+      acquired => acquired ? store.endWrite(stream, owner).pipe(Effect.ignore) : Effect.void,
     );
+  };
+
+  for (let i = 0; i < batch.bursts.length; i++) {
+    const payload = batch.bursts[i];
+    if (payload === undefined) continue;
+
+    if (isReportV2(payload)) {
+      const problem = reportV2Problem(payload, receivedAt);
+      if (problem !== undefined) {
+        excluded += 1;
+        outcomes.push({ index: i, status: "monotonicity_rejected", reason: problem });
+        continue;
+      }
+      const built = yield* ingestReport(payload);
+      outcomes.push({
+        index: i,
+        status: "accepted",
+        reason: `stored ${payload.readings.length} readings and ${payload.bins.length} bins, built ${built} bursts`,
+      });
+      continue;
+    }
+
+    const reason = burstProblem(payload, receivedAt);
+    if (reason) {
+      excluded += 1;
+      outcomes.push({ index: i, status: "monotonicity_rejected", reason });
+      continue;
+    }
+
+    // The row is also the retry receipt, scoped to this contributor for its retention period.
+    const receipt = yield* Effect.promise(() =>
+      sha256Hex(`${contributorHash}:${serializeCanonicalTelemetryPayload(payload)}`),
+    );
+    const result = yield* recordBurst(payload, { id: `b_${receipt}`, schemaVersion: 1 });
+    outcomes.push({ index: i, ...result });
   }
 
   return { accepted, diagnostics, excluded, outcomes };

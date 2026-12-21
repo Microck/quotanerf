@@ -9,6 +9,7 @@ import { Effect, Option, Schema } from "effect";
 import { cli, define } from "gunshi";
 import {
   isPlanTierForProvider,
+  isReportV2,
   PlanTier,
   Provider,
   type PlanTier as PlanTierType,
@@ -17,6 +18,7 @@ import {
 import {
   readSentLog,
   uploadBursts,
+  validateTelemetryReport,
 } from "./client.ts";
 import {
   type CliConfig,
@@ -47,8 +49,10 @@ import {
   collectionHealth,
   detectInstalledClis,
   type DetectedProviderCli,
+  previewBursts,
   scanLocalProviders,
   summarizeLocalStats,
+  type UploadEntry,
 } from "./scanner.ts";
 import { configureAgyStatus, readAgyStatusRunner } from "./parsers/antigravity.ts";
 import { installPiExtension, removePiExtension } from "./parsers/omp.ts";
@@ -120,7 +124,9 @@ async function runDryRunInspect(paths: CliPaths, io: CliIo, providerArg?: string
     pollAgy: false,
   });
 
-  const payloads = scan.bursts.map((b) => b.payload);
+  const payloads = [...scan.state.pending_uploads, ...(scan.state.pending_reports ?? [])]
+    .map(entry => entry.payload)
+    .filter(payload => !providers || providers.includes(payload.provider));
   io.stdout(
     JSON.stringify(
       {
@@ -149,11 +155,11 @@ async function runStatsCommand(
     paths,
     providers,
     dryRun: true,
+    fullHistory: true,
     pollAgy: false,
   });
 
-  const allPayloads = scan.bursts.map((b) => b.payload);
-  let stats = summarizeLocalStats(scan.scans, allPayloads);
+  let stats = summarizeLocalStats(scan.scans, previewBursts(scan.reports));
   if (windowArg === "5h" || windowArg === "7d") {
     stats = stats.filter((s) => s.window_type === windowArg);
   }
@@ -365,9 +371,7 @@ async function runSyncCommand(
     pollOmp: options.pollOmp,
   });
   if (!options.dryRun && scan.state.proxy_error) io.stderr(scan.state.proxy_error);
-  const pendingEntries = options.dryRun
-    ? scan.bursts.map((b) => ({ key: b.key, payload: b.payload }))
-    : scan.state.pending_uploads;
+  const pendingEntries: ReadonlyArray<UploadEntry> = [...scan.state.pending_uploads, ...(scan.state.pending_reports ?? [])];
   const payloads = pendingEntries.map((entry) => entry.payload);
 
   if (options.dryRun || !scan.config.sharing_enabled) {
@@ -389,7 +393,7 @@ async function runSyncCommand(
       io.stdout(JSON.stringify({ dry_run: true, payloads }, null, 2));
     } else {
       io.stdout(
-        `Local scan complete (${scan.bursts.length} new, ${payloads.length} queued). Sharing is disabled; nothing uploaded.`,
+        `Local scan complete (${scan.reports.length} new, ${payloads.length} queued). Sharing is disabled; nothing uploaded.`,
       );
     }
     return;
@@ -399,7 +403,36 @@ async function runSyncCommand(
     if (options.json) {
       io.stdout(JSON.stringify({ uploaded: false, payload_count: 0 }));
     } else {
-      io.stdout("No new settled bursts ready to upload.");
+      io.stdout("No new usage ready to upload.");
+    }
+    return;
+  }
+
+  // Drop permanently invalid queued entries consistently with the Go runner
+  // so one corrupt or retired entry cannot wedge later uploads.
+  const invalidKeys = new Set<string>();
+  const droppedV2Providers = new Set<ProviderType>();
+  let validEntries: Array<UploadEntry> = [];
+  for (const entry of pendingEntries) {
+    if (validateTelemetryReport(entry.payload) === undefined) {
+      validEntries.push(entry);
+    } else {
+      invalidKeys.add(entry.key);
+      if (isReportV2(entry.payload)) droppedV2Providers.add(entry.payload.provider);
+    }
+  }
+  if (invalidKeys.size > 0) {
+    const updatedReports = await acknowledgePendingUploads(paths, invalidKeys, options.lock, droppedV2Providers);
+    if (droppedV2Providers.size > 0) {
+      const v1Valid = validEntries.filter(entry => !isReportV2(entry.payload));
+      validEntries = [...v1Valid, ...updatedReports];
+    }
+  }
+  if (validEntries.length === 0) {
+    if (options.json) {
+      io.stdout(JSON.stringify({ uploaded: false, payload_count: 0 }));
+    } else {
+      io.stdout("No new usage ready to upload.");
     }
     return;
   }
@@ -411,15 +444,16 @@ async function runSyncCommand(
     return;
   }
 
+  const validPayloads = validEntries.map((entry) => entry.payload);
   const ingest = await Effect.runPromise(
     uploadBursts({
       apiBaseUrl: scan.config.api_base_url,
       signingKey: token,
-      payloads,
+      payloads: validPayloads,
       sentLogFile: paths.sentLogFile,
       onChunkUploaded: async (startIndex, count) => {
         const delivered = new Set(
-          pendingEntries.slice(startIndex, startIndex + count).map((e) => e.key),
+          validEntries.slice(startIndex, startIndex + count).map((e) => e.key),
         );
         await acknowledgePendingUploads(paths, delivered, options.lock);
       },
@@ -430,7 +464,7 @@ async function runSyncCommand(
     io.stdout(JSON.stringify({ uploaded: true, ...ingest }, null, 2));
   } else {
     io.stdout(
-      `Uploaded ${payloads.length} burst(s): ${ingest.accepted} accepted, ${ingest.diagnostics} diagnostic, ${ingest.excluded} excluded.`,
+      `Uploaded ${validPayloads.length} report(s). Bursts: ${ingest.accepted} accepted, ${ingest.diagnostics} diagnostic, ${ingest.excluded} excluded.`,
     );
   }
 }
@@ -580,20 +614,73 @@ async function configureSources(paths: CliPaths, enabled: CliConfig, detected: r
   return enabled;
 }
 
+function pauseSharingState(state: CliState, nowMs: number): CliState {
+  const { proxy: _proxy, proxy_error: _error, ...rest } = state;
+  return {
+    ...rest,
+    share_since_ms: Math.max(state.share_since_ms ?? 0, nowMs),
+    pending_anchors: [],
+    pending_turns: [],
+    pending_uploads: [],
+    pending_reports: [],
+    v2_streams: [],
+    emitted_bins: [],
+  };
+}
+
+async function disableSharing(paths: CliPaths, io: CliIo) {
+  const changed = await withSyncLock(paths, async lock => {
+    const [{ config, hash }, loaded] = await Promise.all([loadConfig(paths), loadState(paths)]);
+    const nowMs = Date.now();
+    await writeState(paths, pauseSharingState(loaded.state, nowMs), lock, loaded.hash, true);
+    await writeConfig(paths, { ...config, sharing_enabled: false, share_paused: true }, { lock, expected: hash });
+  });
+  if (!changed) {
+    process.exitCode = 1;
+    io.stderr("Sync in progress. Sharing settings unchanged. Retry the command.");
+    return;
+  }
+  io.stdout("Community sharing disabled. Paused activity will not be uploaded on resume. Local `quotanerf stats` continues working offline.");
+}
+
+async function resumeSharing(paths: CliPaths, io: CliIo, config: CliConfig, hadKey: boolean) {
+  const resumingFromPause = !config.sharing_enabled && (config.share_paused || hadKey);
+  const nowMs = Date.now();
+  const { share_paused: _clearedPause, ...baseConfig } = config;
+  let enabled: CliConfig = {
+    ...baseConfig,
+    sharing_enabled: true,
+  };
+  if (resumingFromPause) {
+    if (config.proxy) enabled = { ...enabled, proxy: { ...config.proxy, enabled_at: nowMs } };
+    const updated = await withSyncLock(paths, async lock => {
+      const loaded = await loadState(paths);
+      await writeState(paths, pauseSharingState(loaded.state, nowMs), lock, loaded.hash, true);
+    });
+    if (!updated) {
+      process.exitCode = 1;
+      io.stderr("Sync in progress. Sharing settings unchanged. Retry the command.");
+      return;
+    }
+  }
+  if (!config.sharing_enabled) {
+    io.stdout(resumingFromPause
+      ? "Resuming from now. Activity while sharing was paused will not be uploaded."
+      : "Existing local usage history will be included on the next sync.");
+  }
+  return enabled;
+}
+
 async function runShareCommand(
   paths: CliPaths,
   io: CliIo,
   action: string,
   options: ShareCommandOptions,
 ): Promise<void> {
+  if (action === "disable") return disableSharing(paths, io);
+
   const config = await readConfig(paths);
   const apiBaseUrl = options.apiUrl ?? config.api_base_url;
-
-  if (action === "disable") {
-    await writeConfig(paths, { ...config, sharing_enabled: false });
-    io.stdout("Community sharing disabled. Local `quotanerf stats` continues working offline.");
-    return;
-  }
 
   if (action === "status") {
     const [key, detected] = await Promise.all([readSigningKey(paths), detectInstalledClis(paths)]);
@@ -636,15 +723,17 @@ async function runShareCommand(
     process.exitCode = 2;
     return;
   }
-  if (!(await readSigningKey(paths))) {
+  const priorKey = await readSigningKey(paths);
+  // Legacy collectors only recorded sharing_enabled and retained their signing key.
+  const resumed = await resumeSharing(paths, io, config, priorKey !== null);
+  if (!resumed) return;
+  if (!priorKey) {
     await writeSigningKey(paths, generateKeyPairSync("ed25519").privateKey.export({format: "der", type: "pkcs8"}).toString("hex"));
   }
-
   let enabled: CliConfig = {
-    ...config,
+    ...resumed,
     auto_updates: options.updates === undefined ? config.auto_updates !== false : options.updates === "on",
     api_base_url: apiBaseUrl,
-    sharing_enabled: true,
     plan_tiers: nextTiers,
   };
   const detected = await detectInstalledClis(paths);
@@ -756,6 +845,9 @@ function resumeLocal(paths: CliPaths, state: CliState): CliState {
     claude_watermarks: [], omp_seen: [], omp_floor_ms: 0,
     pending_anchors: state.pending_anchors.filter(q => q.provider === "antigravity"),
     pending_turns: state.pending_turns.filter(t => t.provider === "antigravity"),
+    // Local Codex and Claude data starts again after a gap, so their server chains restart.
+    v2_streams: (state.v2_streams ?? []).filter(p => p === "antigravity"),
+    emitted_bins: (state.emitted_bins ?? []).filter(b => b.provider === "antigravity"),
   };
 }
 
@@ -947,7 +1039,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
 
   const syncCommand = define({
     name: "sync",
-    description: "Read newly appended log bytes and upload settled bursts if sharing is enabled",
+    description: "Read newly appended log bytes and upload usage reports if sharing is enabled",
     args: {
       "dry-run": { type: "boolean", description: "Do not persist cursors or upload" },
       "no-poll-agy": { type: "boolean", description: "Skip running `agy usage --json` during sync" },

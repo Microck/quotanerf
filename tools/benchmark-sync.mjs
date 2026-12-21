@@ -15,7 +15,7 @@ const entry = process.argv[2] ? resolve(process.argv[2]) :
   fileURLToPath(new URL("../packages/cli/dist/bin.mjs", import.meta.url));
 const python = process.platform === "win32" ? "python" : "python3";
 const sampler = fileURLToPath(new URL("./sample-rss.py", import.meta.url));
-const { resolveCliPaths, resolveSchedulerInvocation, buildSchedulerArtifacts, writeSchedulerFiles } =
+const { resolveCliPaths, resolveSchedulerInvocation, buildSchedulerArtifacts, writeSchedulerFiles, previewBursts } =
   await import(pathToFileURL(resolve(entry, "..", "index.mjs")).href);
 
 function event(minute, used) {
@@ -117,8 +117,14 @@ async function trial(native) {
     const state = JSON.parse(await readFile(resolve(data, "state.json"), "utf8"));
     assert.equal(state.cursors.find(row => row.path === file).offset, (await stat(file)).size);
     assert.deepEqual(state.pending_uploads, []);
-    assert.equal(reports.length, 4);
-    assert.deepEqual([...new Set(reports.map(r => r.provider))].sort(), ["antigravity", "claude", "codex"]);
+    assert.deepEqual(state.pending_reports ?? [], []);
+    // Each sync with new data sends one v2 report per provider. The server's burst
+    // rules turn them into the same four bursts the v1 collectors built.
+    assert.equal(reports.length, 7);
+    assert.ok(reports.every(r => r.schema_version === 2));
+    const bursts = previewBursts(reports.map((payload, i) => ({ key: String(i), payload })));
+    assert.equal(bursts.length, 4);
+    assert.deepEqual([...new Set(bursts.map(r => r.provider))].sort(), ["antigravity", "claude", "codex"]);
     return { reports, checks: { first, unchanged, upload, largeUpload } };
   } finally {
     server.close();

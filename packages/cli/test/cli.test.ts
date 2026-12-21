@@ -25,6 +25,7 @@ import {
   parseClaudeStatusLineHook,
   parseOmpUsageOutput,
   pollAgyUsageCli,
+  previewBursts,
   readState,
   readInstalledLauncher,
   readStoredQuotaFile,
@@ -513,7 +514,8 @@ describe("Harness detection", () => {
       await mkdir(paths.codexSessionsDir, { recursive: true });
       const setup = createBufferedIo();
       await runCli(["share", "enable", "--skip-scheduler"], { paths, io: setup.io });
-      expect(setup.out.slice(0, 3)).toEqual([
+      expect(setup.out.slice(0, 4)).toEqual([
+        "Existing local usage history will be included on the next sync.",
         "  Codex         Local data only",
         "  Claude Code   Not detected",
         "  Antigravity   Not detected",
@@ -1222,11 +1224,18 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
       "utf8",
     );
 
-    // Wakeup 1: delta is only +1% (<2% threshold) -> must keep anchor at 10% and turn in carryover state
+    await writeConfig(paths, createDefaultConfig());
+    // Wakeup 1: both readings and the first turn go out as one v2 report. The +1% change is
+    // below the 2% threshold, so the server's chain keeps the 10% anchor and builds nothing.
     const firstWake = await scanLocalProviders({ paths, providers: ["codex"] });
     expect(firstWake.scans[0]?.turns).toHaveLength(1);
-    expect(firstWake.bursts).toHaveLength(0);
-    expect(firstWake.state.pending_anchors.some((a) => a.provider === "codex" && a.used_percent === 10)).toBe(true);
+    expect(firstWake.reports).toHaveLength(1);
+    const firstReport = firstWake.reports[0]?.payload;
+    expect(firstReport).toMatchObject({ schema_version: 2, provider: "codex", restart: true });
+    expect(firstReport?.schema_version === 2 && firstReport.readings.map(r => r.used_pct)).toEqual([10, 11]);
+    expect(previewBursts(firstWake.reports)).toHaveLength(0);
+    expect(firstWake.state.pending_anchors).toEqual([]);
+    expect(firstWake.state.v2_streams).toEqual(["codex"]);
 
     // Wakeup 2: append total_token_usage-only line bringing cumulative input to 150k and quota to 16% (+6% from anchor 10%)
     await appendFile(
@@ -1250,18 +1259,25 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     // Delta from 100k -> 150k total (60k -> 90k cached) = 20k uncached input, 30k cached
     expect(secondWake.scans[0]?.turns[0]?.input_tokens).toBe(20_000);
     expect(secondWake.scans[0]?.turns[0]?.cached_tokens).toBe(30_000);
-    expect(secondWake.bursts).toHaveLength(1);
-    expect(secondWake.bursts[0]?.payload.delta_pct).toBe(6);
-    expect(secondWake.state.pending_uploads).toHaveLength(1);
+    expect(secondWake.reports).toHaveLength(1);
+    expect(secondWake.reports[0]?.payload).not.toHaveProperty("restart");
+    // The server continues the chain across uploads: 10% -> 16% with only the later turn.
+    const serverBursts = previewBursts([...firstWake.reports, ...secondWake.reports]);
+    expect(serverBursts).toHaveLength(1);
+    expect(serverBursts[0]).toMatchObject({ delta_pct: 6, delta_input_tokens: 20_000, start_ts: "2026-12-15T14:00:00Z" });
+    expect(secondWake.state.pending_reports).toHaveLength(2);
 
-    // 3. Durable pending_uploads retry on HTTP 500 + chunking >32 bursts on HTTP 200
+    // 3. Durable pending queues retry on HTTP 500 + chunking >32 entries on HTTP 200
+    let failSecondChunk = false;
     let failIngest = true;
     let incompleteAck = false;
     const receivedBatchSizes: Array<number> = [];
+    const received: Array<number> = [];
     const srv = createServer(async (req, res) => {
       const chunks: Array<Buffer> = [];
       for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)));
-      if (failIngest) {
+      if (failIngest || (failSecondChunk && receivedBatchSizes.length === 1)) {
+        failSecondChunk = false;
         res.statusCode = 500;
         res.end("temporary outage");
         return;
@@ -1274,6 +1290,7 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
         return;
       }
       receivedBatchSizes.push(decoded.bursts.length);
+      received.push(...decoded.bursts.map(b => b.schema_version));
       res.setHeader("content-type", "application/json");
       res.end(
         JSON.stringify({
@@ -1296,54 +1313,62 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     });
     await writeSigningKey(paths, generateKeyPairSync("ed25519").privateKey.export({format:"der",type:"pkcs8"}).toString("hex"));
 
-    // Failed sync must keep pending_uploads intact
+    // Failed sync must keep the queue intact
     await expect(
       runCli(["sync", "--no-poll-agy"], { paths, io: createBufferedIo().io }),
     ).rejects.toThrow();
-    expect((await readState(paths)).pending_uploads).toHaveLength(1);
+    expect((await readState(paths)).pending_reports).toHaveLength(2);
 
     failIngest = false;
     incompleteAck = true;
-    const queued = (await readState(paths)).pending_uploads;
+    const queued = (await readState(paths)).pending_reports;
     await expect(runCli(["sync", "--no-poll-agy"], { paths, io: createBufferedIo().io }))
       .rejects.toThrow(/acknowledge/);
-    expect((await readState(paths)).pending_uploads).toEqual(queued);
+    expect((await readState(paths)).pending_reports).toEqual(queued);
     incompleteAck = false;
 
-    // Add 39 more bursts (total 40 > MAX_INGEST_BATCH_SIZE 32) and verify 2 chunked batches (32 + 8)
-    let usedPct = 16;
-    let resetEpoch = 1797361200;
-    for (let i = 0; i < 39; i++) {
-      usedPct += 6;
-      if (usedPct >= 96) {
-        usedPct = 6;
-        resetEpoch += 18_000;
-      }
-      const totalMin = 10 + i;
-      const hr = String(14 + Math.floor(totalMin / 60)).padStart(2, "0");
-      const min = String(totalMin % 60).padStart(2, "0");
-      await appendFile(
-        mixedRollout,
-        JSON.stringify({
-          timestamp: "2026-12-15T" + hr + ":" + min + ":00Z",
-          type: "event_msg",
-          payload: {
-            type: "token_count",
-            info: {
-              last_token_usage: { input_tokens: 40_000, cached_input_tokens: 20_000, output_tokens: 2_000, reasoning_output_tokens: 500 },
-            },
-            rate_limits: { plan_type: "pro", primary: { used_percent: usedPct, window_minutes: 300, resets_at: resetEpoch } },
-          },
-        }) + "\n",
-        "utf8",
-      );
-    }
+    // v1 bursts queued before the upgrade still go out, first, next to the v2 reports.
+    // 38 v1 + 2 v2 = 40 entries > MAX_INGEST_BATCH_SIZE 32, so two batches (32 + 8).
+    // Fail the second batch with HTTP 500 first to verify partial ack + idempotent retry.
+    const legacy = Array.from({ length: 38 }, (_, i) => ({
+      key: "codex:5h:legacy-" + String(i),
+      payload: {
+        schema_version: 1 as const,
+        provider: "codex" as const,
+        plan_tier: "pro_200" as const,
+        model: "gpt-5.3-codex",
+        reasoning_effort: "high" as const,
+        cli_version: "0.173.0",
+        window_type: "5h" as const,
+        window_resets_at_bucket: "2026-12-15T19:00:00Z",
+        bucket_utc: "2026-12-15T13:00:00Z",
+        start_ts: "2026-12-15T13:05:00Z",
+        end_ts: "2026-12-15T13:15:00Z",
+        machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+        delta_pct: 2 + i,
+        delta_input_tokens: 50_000,
+        delta_cached_tokens: 100_000,
+        delta_output_tokens: 2_000,
+        delta_reasoning_tokens: 1_000,
+        turns: 2,
+      },
+    }));
+    await writeState(paths, { ...(await readState(paths)), pending_uploads: legacy });
+
+    failSecondChunk = true;
+    await expect(
+      runCli(["sync", "--no-poll-agy", "--json"], { paths, io: createBufferedIo().io }),
+    ).rejects.toThrow();
+    expect(receivedBatchSizes).toEqual([32]);
+    expect((await readState(paths)).pending_uploads).toHaveLength(6);
+    expect((await readState(paths)).pending_reports).toHaveLength(2);
 
     const syncBuf = createBufferedIo();
     await runCli(["sync", "--no-poll-agy", "--json"], { paths, io: syncBuf.io });
-    expect(receivedBatchSizes.length).toBeGreaterThanOrEqual(2);
-    expect(receivedBatchSizes[0]).toBe(32);
+    expect(receivedBatchSizes).toEqual([32, 8]);
+    expect(received).toEqual([...Array(38).fill(1), 2, 2]);
     expect((await readState(paths)).pending_uploads).toHaveLength(0);
+    expect((await readState(paths)).pending_reports).toHaveLength(0);
   });
 
   it("preserves large pending queues without truncation, retains identical-timestamp turns across sessions, and skips ephemeral npx executables in scheduler resolution", async () => {
@@ -1459,10 +1484,11 @@ describe("Antigravity parser, CLI commands, and scheduler", () => {
     );
 
     const multiScan = await scanLocalProviders({ paths: multiPaths, providers: ["claude"] });
-    expect(multiScan.bursts).toHaveLength(1);
-    expect(multiScan.bursts[0]?.payload.delta_input_tokens).toBe(20_000);
-    expect(multiScan.bursts[0]?.payload.delta_output_tokens).toBe(5_000);
-    expect(multiScan.bursts[0]?.payload.turns).toBe(2);
+    const multiBursts = previewBursts(multiScan.reports);
+    expect(multiBursts).toHaveLength(1);
+    expect(multiBursts[0]?.delta_input_tokens).toBe(20_000);
+    expect(multiBursts[0]?.delta_output_tokens).toBe(5_000);
+    expect(multiBursts[0]?.turns).toBe(2);
 
     // 3. Scheduler invocation skips ephemeral _npx binaries on PATH and runs the local copy directly
     const npxCacheBinDir = path.join(root, ".npm", "_npx", "deadbeef", "node_modules", ".bin");

@@ -32,7 +32,8 @@ import {
   runNightlySnapshotExport,
   seedLocalDatabase,
 } from "../src/index.ts";
-import { bootstrapPrices } from "../src/services/catalog.ts";
+import { BurstStore } from "../src/services/storage.ts";
+import { bootstrapPrices, loadCatalog } from "../src/services/catalog.ts";
 import { buildProviderTierSummary, withinSliceBounds } from "../src/services/aggregator.ts";
 import { runMaintenance } from "../src/services/maintenance.ts";
 
@@ -127,11 +128,98 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     expect(eligibleReports(rows,"2026-12-13T00:00:00Z").map(row => row.id)).toEqual(["c10","c12","new12"]);
   });
 
+  it("can retry every write after a transient v2 storage failure", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    try {
+      const key = generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" }).toString("hex");
+      const layer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+      const legacy = makeBurstPayload();
+      const reading = { ts: "2026-12-15T16:05:00Z", window_type: "5h", used_pct: 10,
+        resets_at: legacy.window_resets_at_bucket, plan_tier: legacy.plan_tier };
+      const bin = { minute_utc: "2026-12-15T16:10:00Z", model: "gpt-5.3-codex", reasoning_effort: "high",
+        cli_version: "0.173.0", input_tokens: 10000, cached_tokens: 0, cache_write_tokens: 0,
+        output_tokens: 1000, reasoning_tokens: 0, turns: 1 };
+      const base = { schema_version: 2, provider: legacy.provider, machine_id: legacy.machine_id };
+      const first = { ...base, restart: true, readings: [reading], bins: [bin] };
+      const second = { ...base, readings: [{ ...reading, ts: "2026-12-15T16:15:00Z", used_pct: 15 }],
+        bins: [{ ...bin, model: "gpt-5.4-mini" }] };
+      const send = (payload: typeof first | typeof second) => {
+        const body = JSON.stringify({ bursts: [payload] });
+        const req = new Request("http://local/api/v1/ingest", {
+          method: "POST", headers: { authorization: signReport(key, body) }, body,
+        });
+        return Effect.runPromise(handleApiRequest(req, { writeLimiter: new InMemoryRateLimiter(100, 1000), authLimiter: new InMemoryRateLimiter(100, 1000) }).pipe(Effect.provide(layer)));
+      };
+      for (const [table, report] of [["quota_readings", first], ["raw_bursts", second]] as const) {
+        sqlite.db.exec(`CREATE TRIGGER fail_once BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'busy'); END;`);
+        expect((await send(report)).status).toBeGreaterThanOrEqual(500);
+        sqlite.db.exec("DROP TRIGGER fail_once");
+        expect((await send(report)).status).toBe(200);
+        expect((await send(report)).status).toBe(200);
+      }
+      expect(sqlite.db.prepare("SELECT delta_input_tokens FROM raw_bursts").all()).toEqual([{ delta_input_tokens: 20000 }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("continues v2 across signed batches, prices each model and exports only bursts alongside v1", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    try {
+      const layer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+      const call = (req: Request) => Effect.runPromise(handleApiRequest(req).pipe(Effect.provide(layer)));
+      const key = generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" }).toString("hex");
+      const send = async (bursts: readonly unknown[]) => {
+        const body = JSON.stringify({ bursts });
+        return call(new Request("http://local/api/v1/ingest", {
+          method: "POST", headers: { authorization: signReport(key, body) }, body,
+        }));
+      };
+      const legacy = makeBurstPayload({ model: "mixed" });
+      const reading = { ts: "2026-12-15T16:05:00Z", window_type: "5h", used_pct: 10,
+        resets_at: legacy.window_resets_at_bucket, plan_tier: legacy.plan_tier };
+      const bin = { minute_utc: "2026-12-15T16:10:00Z", model: "gpt-5.3-codex", reasoning_effort: "high",
+        cli_version: "0.173.0", input_tokens: 10000, cached_tokens: 0, cache_write_tokens: 0,
+        output_tokens: 1000, reasoning_tokens: 0, turns: 1 };
+      const base = { schema_version: 2, provider: legacy.provider, machine_id: legacy.machine_id };
+      const first = { ...base, restart: true, readings: [reading], bins: [bin] };
+      const second = { ...base, readings: [{ ...reading, ts: "2026-12-15T16:15:00Z", used_pct: 15 }],
+        bins: [{ ...bin, model: "gpt-5.4-mini" }] };
+      expect((await send([{ ...first, bins: [{ ...bin, prompt: "forbidden" }] }])).status).toBe(400);
+      expect((await decodeResponse(await send([legacy, first]), IngestResponse)).outcomes).toHaveLength(2);
+      expect(await decodeResponse(await send([second]), IngestResponse)).toMatchObject({ accepted: 1 });
+      expect((await send([second])).status).toBe(200);
+      expect((await send([first])).status).toBe(200);
+      expect(sqlite.db.prepare("SELECT anchor_used_pct FROM burst_chains").get()).toEqual({ anchor_used_pct: 15 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM token_bins").get()).toEqual({ n: 2 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM quota_readings").get()).toEqual({ n: 2 });
+      const priced = await Effect.runPromise(Effect.gen(function* () {
+        const store = yield* BurstStore;
+        const rows = yield* store.queryBursts({});
+        expect(rows).toHaveLength(2);
+        return (yield* loadCatalog()).priced(rows);
+      }).pipe(Effect.provide(layer)));
+      expect(priced).toHaveLength(1);
+      expect(priced[0]).toMatchObject({ schema_version: 2, delta_pct: 5, delta_input_tokens: 20000,
+        rates: { inputPer1M: 1.625, outputPer1M: 9.75 } });
+      await Effect.runPromise(runNightlySnapshotExport("2026-12-15").pipe(Effect.provide(layer)));
+      for (const ext of ["json", "csv"]) {
+        const res = await call(new Request("http://local/api/v1/snapshots/2026-12-15." + ext));
+        expect(res.status).toBe(200);
+        const snapshot = await res.text();
+        expect(snapshot).toContain("20000");
+        expect(snapshot).not.toMatch(/minute_utc|used_pct|machine_id|gpt-5.4-mini|16:10:00/);
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("enforces signed reports, Sybil 1-vote/hr cap, overlap filtering, strict allowlist, and immediate 1-person summaries", async () => {
     const sqlite = createSqliteBurstStore(":memory:");
 
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-12-15T18:00:00Z"));
+    // Keep these synthetic intervals inside the 48-hour overlap lookback.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-15T18:00:00Z") });
     try {
       const appLayer = Layer.mergeAll(
         sqlite.layer,
@@ -860,6 +948,160 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       sqlite.db.exec("UPDATE raw_bursts SET received_at = end_ts");
       const onTime = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
       expect(onTime.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")?.delta_vs_7d_pct).toBeCloseTo(-30, 0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("guards v2 body size, future timestamps, concurrent/retried restarts, non-regressing bins, and derived totals", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-15T17:00:00Z") });
+    try {
+      const layer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+      const limits = { writeLimiter: new InMemoryRateLimiter(100, 1000), authLimiter: new InMemoryRateLimiter(100, 1000) };
+      const call = (req: Request) => Effect.runPromise(handleApiRequest(req, limits).pipe(Effect.provide(layer)));
+      const key = generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" }).toString("hex");
+      const sendRaw = (body: string) => call(new Request("http://local/api/v1/ingest", {
+        method: "POST",
+        headers: { authorization: signReport(key, body) },
+        body,
+      }));
+      const send = (bursts: readonly unknown[]) => sendRaw(JSON.stringify({ bursts }));
+
+      // 512 KiB request bound.
+      const huge = "x".repeat(512 * 1024 + 1);
+      expect((await sendRaw(huge)).status).toBe(413);
+
+      const base = { schema_version: 2, provider: "codex", machine_id: "11111111-1111-4111-8111-111111111111" };
+      const r0 = { ts: "2026-12-15T16:00:00Z", window_type: "5h", used_pct: 10, resets_at: "2026-12-15T21:00:00Z", plan_tier: "pro_200" };
+      const r1 = { ...r0, ts: "2026-12-15T16:10:00Z", used_pct: 15 };
+      const binHigh = {
+        minute_utc: "2026-12-15T16:05:00Z", model: "gpt-5.3-codex", reasoning_effort: "high", cli_version: "0.173.0",
+        input_tokens: 50_000, cached_tokens: 10_000, cache_write_tokens: 0, output_tokens: 5_000, reasoning_tokens: 1_000, turns: 4,
+      };
+      const binLow = { ...binHigh, input_tokens: 10_000, cached_tokens: 2_000, output_tokens: 1_000, reasoning_tokens: 100, turns: 1 };
+
+      // Future reading rejected via reportV2Problem(report, receivedAt).
+      const future = await decodeResponse(
+        await send([{ ...base, readings: [{ ...r0, ts: "2026-12-15T18:00:00Z" }], bins: [] }]),
+        IngestResponse,
+      );
+      expect(future.excluded).toBe(1);
+      expect(future.outcomes[0]).toMatchObject({ status: "monotonicity_rejected", reason: "reading is in the future" });
+
+      // Concurrent duplicate restarts + follow-up never regress chains or bin totals.
+      const restartReport = { ...base, restart: true, readings: [r0], bins: [binHigh] };
+      const [firstA, firstB] = await Promise.all([send([restartReport]), send([restartReport])]);
+      expect([firstA.status, firstB.status]).toContain(200);
+      for (const response of [firstA, firstB]) {
+        if (response.status !== 200) {
+          expect(response.status).toBe(500);
+          expect((await send([restartReport])).status).toBe(200);
+        }
+      }
+
+      // Sending a lower cumulative bin for the same minute must not regress stored totals.
+      expect((await send([{ ...base, readings: [r1], bins: [binLow] }])).status).toBe(200);
+      expect(sqlite.db.prepare("SELECT input_tokens, turns FROM token_bins").get()).toEqual({ input_tokens: 50_000, turns: 4 });
+      expect(sqlite.db.prepare("SELECT anchor_used_pct FROM burst_chains").get()).toEqual({ anchor_used_pct: 15 });
+
+      // Replaying the restart report must not reset the chain.
+      expect((await send([restartReport])).status).toBe(200);
+      expect(sqlite.db.prepare("SELECT anchor_used_pct FROM burst_chains").get()).toEqual({ anchor_used_pct: 15 });
+
+      // Derived burst exceeding 500M tokens is rejected before insertion into raw_bursts.
+      const r2 = { ...r0, ts: "2026-12-15T16:20:00Z", used_pct: 20 };
+      const hugeBins = [
+        { ...binHigh, minute_utc: "2026-12-15T16:12:00Z", input_tokens: 300_000_000 },
+        { ...binHigh, minute_utc: "2026-12-15T16:13:00Z", input_tokens: 300_000_000 },
+      ];
+      const overflowRes = await decodeResponse(await send([{ ...base, readings: [r2], bins: hugeBins }]), IngestResponse);
+      expect(overflowRes.excluded).toBe(1);
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get()).toEqual({ n: 1 });
+
+      // Same-minute pause/resume or earlier carryover bin must not defeat resetChains.
+      const beforeSameMin = { ...r0, ts: "2026-12-15T16:25:10Z", used_pct: 22 };
+      expect((await send([{ ...base, readings: [beforeSameMin], bins: [] }])).status).toBe(200);
+      expect(sqlite.db.prepare("SELECT anchor_used_pct FROM burst_chains").get()).toEqual({ anchor_used_pct: 22 });
+
+      const countBeforeRestart = sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get();
+      const resumedSameMin = { ...r0, ts: "2026-12-15T16:25:45Z", used_pct: 30 };
+      const carryoverBin = { ...binHigh, minute_utc: "2026-12-15T16:25:00Z", input_tokens: 10_000, turns: 1 };
+      const restartSameMin = await decodeResponse(
+        await send([{ ...base, restart: true, readings: [resumedSameMin], bins: [carryoverBin] }]),
+        IngestResponse,
+      );
+      expect(restartSameMin).toMatchObject({ accepted: 0, diagnostics: 0, excluded: 0 });
+      expect(sqlite.db.prepare("SELECT anchor_used_pct FROM burst_chains").get()).toEqual({ anchor_used_pct: 30 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get()).toEqual(countBeforeRestart);
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
+
+  it("purges raw v2 tables older than 30 days, counts web_bleed before pricing, and excludes web_bleed from unknown-model alarms", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    try {
+      const nowMs = Date.parse("2026-12-20T02:30:00Z");
+      const oldIso = "2026-11-10T00:00:00Z";
+      const freshIso = "2026-12-19T12:00:00Z";
+
+      // Seed old (>30d) and fresh (<30d) rows in raw v2 tables.
+      sqlite.db.prepare(`INSERT INTO quota_readings VALUES ('c', 'm', 'codex', '5h', ?, 1, 10, ?, 'pro_200', ?)`).run(oldIso, oldIso, oldIso);
+      sqlite.db.prepare(`INSERT INTO quota_readings VALUES ('c', 'm', 'codex', '5h', ?, 2, 12, ?, 'pro_200', ?)`).run(freshIso, freshIso, freshIso);
+      sqlite.db.prepare(`INSERT INTO token_bins VALUES ('c', 'm', 'codex', 1, '2026-11-10T00:00:00Z', 'gpt-5.3-codex', 'high', '0.173.0', 100, 0, 0, 10, 0, 1, ?)`).run(oldIso);
+      sqlite.db.prepare(`INSERT INTO token_bins VALUES ('c', 'm', 'codex', 2, '2026-12-19T12:00:00Z', 'gpt-5.3-codex', 'high', '0.173.0', 100, 0, 0, 10, 0, 1, ?)`).run(freshIso);
+      sqlite.db.prepare(`INSERT INTO stream_restarts VALUES ('old-receipt', ?)`).run(oldIso);
+      sqlite.db.prepare(`INSERT INTO stream_restarts VALUES ('fresh-receipt', ?)`).run(freshIso);
+
+      // Seed accepted bursts + 12 zero-token web_bleed_diagnostic bursts (model = 'unknown') for yesterday.
+      const insertBurst = sqlite.db.prepare(`INSERT INTO raw_bursts
+        (id, contributor_hash, machine_id, status, provider, plan_tier, model, reasoning_effort,
+         cli_version, window_type, window_resets_at_bucket, bucket_utc, start_ts, end_ts, delta_pct,
+         delta_input_tokens, delta_cached_tokens, delta_output_tokens, delta_reasoning_tokens, turns, received_at)
+        VALUES (?, ?, ?, ?, 'codex', 'plus_20', ?, 'medium', '0.173.0', '5h', '2026-12-19T17:00:00Z',
+                '2026-12-19T12:00:00Z', ?, ?, 5, ?, 0, 0, 0, ?, ?)`);
+      for (let i = 0; i < 10; i++) {
+        const mm = String(i).padStart(2, "0");
+        insertBurst.run(`acc-${i}`, `c-${i}`, `m-${i}`, "accepted", "gpt-5.3-codex",
+          `2026-12-19T12:${mm}:00Z`, `2026-12-19T12:${mm}:30Z`, 200_000 + i * 1_000, 3, freshIso);
+      }
+      for (let i = 0; i < 12; i++) {
+        const mm = String(20 + i).padStart(2, "0");
+        insertBurst.run(`bleed-${i}`, `b-${i}`, `mb-${i}`, "web_bleed_diagnostic", "unknown",
+          `2026-12-19T12:${mm}:00Z`, `2026-12-19T12:${mm}:30Z`, 0, 0, freshIso);
+      }
+
+      // Aggregation counts web_bleed_diagnostic even though model='unknown' is dropped by pricing.
+      const agg = await Effect.runPromise(runHourlyAggregation("2026-12-19T13:00:00Z").pipe(Effect.provide(appLayer)));
+      const codexPlus = agg.summaryPayload.summaries.find(s => s.provider === "codex" && s.plan_tier === "plus_20" && s.window_type === "5h");
+      expect(codexPlus?.web_bleed_diagnostics_7d).toBe(12);
+
+      // Maintenance purges >30d raw v2 rows and does NOT fire unknown-model parser alarm for web_bleed_diagnostic.
+      const sent: Array<{ issues: Array<string> }> = [];
+      const hook = createServer((req, res) => {
+        if (req.url !== "/hook") {
+          res.statusCode = 404;
+          res.end("not found");
+          return;
+        }
+        let body = "";
+        req.on("data", chunk => { body += chunk; });
+        req.on("end", () => { sent.push(JSON.parse(body)); res.end("ok"); });
+      });
+      await new Promise<void>(resolve => hook.listen(0, "127.0.0.1", resolve));
+      activeServers.push(hook);
+      const baseUrl = `http://127.0.0.1:${extractPort(hook)}`;
+      const dummySources = { codex: `${baseUrl}/skip`, claude: `${baseUrl}/skip`, antigravity: `${baseUrl}/skip`, index: `${baseUrl}/skip` };
+
+      await Effect.runPromise(runMaintenance(nowMs, `${baseUrl}/hook`, dummySources).pipe(Effect.provide(appLayer)));
+
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM quota_readings").get()).toEqual({ n: 1 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM token_bins").get()).toEqual({ n: 1 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM stream_restarts").get()).toEqual({ n: 1 });
+      expect(sent.flatMap(m => m.issues).some(msg => msg.includes("lack model IDs"))).toBe(false);
     } finally {
       sqlite.close();
     }

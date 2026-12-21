@@ -7,11 +7,17 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "@effect/vitest";
+import { vi } from "vitest";
 import { runCli } from "../src/commands.ts";
 import { createDefaultConfig, createEmptyState, writeState, writeSigningKey, readConfig, readState, writeConfig, type CliConfig } from "../src/config.ts";
 import { resolveCliPaths } from "../src/paths.ts";
 import { checkProxyKeyFile, pollProxy, proxyUrl, settleProxy } from "../src/proxy.ts";
 import fixture from "./proxy.json" with { type: "json" };
+
+// Keep both the CLI and the spawned runner inside the disposable test home.
+for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGY_HOME", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_DATA_HOME"]) {
+  vi.stubEnv(name, undefined);
+}
 
 const config: CliConfig = {
   ...createDefaultConfig(), plan_tiers: { claude: "claude_max_100", codex: "pro_500" },
@@ -268,11 +274,20 @@ it("checkpoints and delivers despite proxy 401", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "access-"));
   const paths = resolveCliPaths({ homeDir: dir, configDir: dir, dataDir: dir });
   const requests: string[] = [];
-  const server = createServer((req, res) => {
+  const uploaded: Array<{ schema_version: number; provider: string }> = [];
+  const server = createServer(async (req, res) => {
     requests.push(req.url ?? "");
-    if (req.url === "/api/v1/ingest") return res.end(JSON.stringify({
-      accepted: 1, diagnostics: 0, excluded: 0, outcomes: [{ index: 0, status: "accepted" }],
-    }));
+    if (req.url === "/api/v1/ingest") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      // SAFETY: this test server receives only the CLI-generated batch under test.
+      const { bursts } = JSON.parse(body) as { bursts: Array<{ schema_version: number; provider: string }> };
+      uploaded.push(...bursts);
+      return res.end(JSON.stringify({
+        accepted: bursts.length, diagnostics: 0, excluded: 0,
+        outcomes: bursts.map((_, index) => ({ index, status: "accepted" })),
+      }));
+    }
     res.writeHead(req.url?.endsWith("/credentials") ? 404 : 401).end();
   });
   try {
@@ -292,7 +307,12 @@ it("checkpoints and delivers despite proxy 401", async () => {
     await runCli(["sync", "--no-poll-agy"], { paths, io });
     await runCli(["proxy", "status"], { paths, io });
     expect(requests).toEqual(["/v8/management/credentials", "/v0/management/auth-files", "/api/v1/ingest"]);
-    expect(await readState(paths)).toMatchObject({ proxy: first, pending_uploads: [], cursors: [{ path: paths.antigravityQuotaFile }] });
+    expect(await readState(paths)).toMatchObject({
+      proxy: first, pending_uploads: [], pending_reports: [], cursors: [{ path: paths.antigravityQuotaFile }],
+    });
+    // The queued proxy burst stays v1. The local Antigravity reading has no recognized
+    // plan, so like v1 it stays local.
+    expect(uploaded.map(r => [r.schema_version, r.provider])).toEqual([[1, "codex"]]);
     expect(output.at(-1)).toContain("CLIProxyAPI collection failed");
   } finally {
     server.close();
