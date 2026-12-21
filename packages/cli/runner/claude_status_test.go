@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -78,7 +79,9 @@ func TestClaudeStatusHookChainsAndRecords(t *testing.T) {
 	chain, static := "/bin/cat; echo ' done'", "echo static"
 	forwarded := func(s string) bool { return s == input+" done\n" }
 	if runtime.GOOS == "windows" {
-		chain = `findstr "^" & echo done`
+		// PATH is cleared above so LookPath("claude") stays empty; invoke findstr by full path like /bin/cat on Unix.
+		findstr := filepath.Join(cmp.Or(os.Getenv("SystemRoot"), `C:\Windows`), "System32", "findstr.exe")
+		chain = `"` + findstr + `" "^" & echo done`
 		forwarded = func(s string) bool { return strings.Contains(s, input) && strings.Contains(s, "done") }
 	}
 	var out bytes.Buffer
