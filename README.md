@@ -109,13 +109,14 @@ check that the npm package came from that workflow and that its collectors match
 ```sh
 VERSION=0.1.24 # the version you want to check
 npm pack "quotanerf@$VERSION"
-gh attestation verify "quotanerf-$VERSION.tgz" --repo Microck/quotanerf
+gh attestation verify "quotanerf-$VERSION.tgz" --repo Microck/quotanerf \
+  --signer-workflow Microck/quotanerf/.github/workflows/release.yml --source-ref "refs/tags/v$VERSION"
 gh release download "v$VERSION" --repo Microck/quotanerf --pattern SHA256SUMS
 tar -xzf "quotanerf-$VERSION.tgz"
 (cd package/dist && sha256sum -c ../../SHA256SUMS)
 ```
 
-on macos, use `shasum -a 256 -c` instead of `sha256sum -c`. you can check a single collector downloaded from the release the same way, for example `gh attestation verify sync-linux-x64 --repo Microck/quotanerf`.
+on macos, use `shasum -a 256 -c` instead of `sha256sum -c`. you can check a single collector downloaded from the release the same way, for example `gh attestation verify sync-linux-x64 --repo Microck/quotanerf --signer-workflow Microck/quotanerf/.github/workflows/release.yml --source-ref "refs/tags/v$VERSION"`.
 
 to check the build itself, [rebuild the collectors](docs/collector-releases.md#rebuilding-a-release) from the tag and compare the checksums. automatic updates install collectors with these checksums, signed with the release key.
 
