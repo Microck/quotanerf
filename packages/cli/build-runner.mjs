@@ -17,7 +17,7 @@ mkdirSync(new URL("./dist/", import.meta.url), { recursive: true });
 const toolchain = readFileSync(new URL("./runner/go.mod", import.meta.url), "utf8").match(/^toolchain\s+(go\S+)\s*$/m)?.[1];
 if (all && !toolchain) throw new Error("runner/go.mod needs a toolchain directive for release builds");
 const release = all
-  ? { GOTOOLCHAIN: toolchain, GOENV: "off", GOFLAGS: "", GOEXPERIMENT: "", GOAMD64: "", GOARM64: "" }
+  ? { GOTOOLCHAIN: toolchain, GOENV: "off", GOFLAGS: "", GOEXPERIMENT: "", GOAMD64: "", GOARM64: "", GOFIPS140: "", GODEBUG: "" }
   : {};
 if (all) {
   const used = execFileSync("go", ["env", "GOVERSION"], { cwd, env: { ...process.env, ...release } }).toString().trim();
