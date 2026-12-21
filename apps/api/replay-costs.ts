@@ -8,6 +8,7 @@ import {
   resolveTokenPrices,
   StoredBurst,
 } from "@quotanerf/shared";
+import { accountOwners, countAccountsOnce } from "./src/services/account-tags.ts";
 import { eligibleReports, votingReports } from "./src/services/aggregator.ts";
 import { COST_CLOSE_GRACE_HOURS, costCloseDay, costSeries, group } from "./src/services/model-costs.ts";
 import { end, history } from "./test/cost-fixture.ts";
@@ -15,12 +16,18 @@ import { end, history } from "./test/cost-fixture.ts";
 function compare(input: readonly StoredBurst[], now: string) {
   const cutoff = Date.parse(now);
   const since = (hours: number) => cutoff - hours * 3600000;
-  const known = input.filter(
+  const visible = input.filter(
     (b) =>
       Date.parse(b.received_at) <= cutoff &&
       Date.parse(b.bucket_utc) >= since(720) &&
       Date.parse(b.bucket_utc) < cutoff,
   );
+  const owners = accountOwners(
+    visible
+      .filter((b): b is StoredBurst & { readonly account_tag: string } => b.account_tag !== undefined)
+      .map((b) => ({ account_tag: b.account_tag, contributor_hash: b.contributor_hash, first_seen: b.received_at })),
+  );
+  const known = countAccountsOnce(visible, owners);
   const groups = group(known, (b) => b.provider + "|" + b.window_type);
   for (const rows of groups.values()) {
     const slices = group(rows, (b) => b.plan_tier);

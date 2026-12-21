@@ -34,11 +34,15 @@ import {
   writeSigningKey,
 } from "./config.ts";
 import {
-  detectClaudePlan,
+  claudeIdentifierFromStatus,
+  claudePlanFromStatus,
   detectClaudeTeam,
   installClaudeStatusLineHook,
+  readClaudeStatus,
+  readClaudeStatusLineHook,
   recordClaudeStatusLineSnapshot,
   removeClaudeStatusLineHook,
+  canInstallClaudeHook,
 } from "./parsers/claude.ts";
 import { proxyUrl, checkProxyKeyFile } from "./proxy.ts";
 import { resolveCliPaths, type CliPaths } from "./paths.ts";
@@ -52,9 +56,20 @@ import {
   summarizeLocalStats,
   type UploadEntry,
 } from "./scanner.ts";
-import { configureAgyStatus } from "./parsers/antigravity.ts";
+import { configureAgyStatus, readAgyStatusRunner } from "./parsers/antigravity.ts";
 import { installPiExtension, removePiExtension } from "./parsers/omp.ts";
-import { refreshScheduledRunner, installScheduledRunner, resolveSchedulerInvocation, uninstallScheduledRunner } from "./scheduler.ts";
+import {
+  hookInvocation,
+  installScheduledRunner,
+  launcherPath,
+  readActiveRelease,
+  readInstalledLauncher,
+  refreshScheduledRunner,
+  resolveSchedulerInvocation,
+  sha256File,
+  uninstallScheduledRunner,
+} from "./scheduler.ts";
+import { CLI_VERSION } from "./version.ts";
 
 export interface CliIo {
   readonly stdout: (line: string) => void;
@@ -198,29 +213,75 @@ function hasClaude(detected: readonly DetectedProviderCli[]) {
     provider === "claude" && (source === "cli" || source === "data_only" || hasLocalData));
 }
 
-async function configureClaude(paths: CliPaths, existing: CliConfig, io: CliIo) {
+/**
+ * The Claude Code status line runs the installed runner. Setup installs this CLI's
+ * runner when none with the status line mode is installed. It never replaces a
+ * runner that already supports it just for the hook.
+ */
+async function claudeHookRunner(paths: CliPaths): Promise<ReadonlyArray<string> | undefined> {
+  const invocation = resolveSchedulerInvocation(paths);
+  if ((await readInstalledLauncher(paths)).version === undefined) {
+    try {
+      await refreshScheduledRunner(paths, invocation);
+    } catch {
+      return undefined;
+    }
+  }
+  return hookInvocation(paths);
+}
+
+async function installClaudeHook(paths: CliPaths, existing: CliConfig, runner: ReadonlyArray<string>) {
   const config = { ...existing };
+  const result = await installClaudeStatusLineHook(paths.claudeSettingsFile, runner, async (command) => {
+    // Save the original command before changing Claude settings so an interrupted setup is reversible.
+    if (command === undefined) delete config.claude_original_statusline;
+    else config.claude_original_statusline = command;
+    await writeConfig(paths, config);
+  });
+  return { config, result };
+}
+
+async function configureClaude(paths: CliPaths, existing: CliConfig, io: CliIo) {
   try {
-    await installClaudeStatusLineHook(paths.claudeSettingsFile, async (command) => {
-      // Save the original command before changing Claude settings so an interrupted setup is reversible.
-      if (command === undefined) delete config.claude_original_statusline;
-      else config.claude_original_statusline = command;
-      await writeConfig(paths, config);
-    });
+    if (!(await canInstallClaudeHook(paths.claudeSettingsFile))) {
+      io.stderr("Kept your customized QuotaNerf Claude status line. Remove it and rerun setup to use the installed runner.");
+      return existing;
+    }
   } catch {
     io.stderr("Claude Code tracking was skipped. Check that Claude’s settings.json is valid and writable, then rerun setup.");
+    return existing;
   }
-  return config;
+  const runner = await claudeHookRunner(paths);
+  if (!runner) {
+    io.stderr(`Claude Code tracking was skipped. QuotaNerf has no native runner for ${process.platform}/${process.arch}.`);
+    return existing;
+  }
+  try {
+    const { config, result } = await installClaudeHook(paths, existing, runner);
+    if (!result.installed) {
+      io.stderr("Kept your customized QuotaNerf Claude status line. Remove it and rerun setup to use the installed runner.");
+    }
+    return config;
+  } catch {
+    io.stderr("Claude Code tracking was skipped. Check that Claude’s settings.json is valid and writable, then rerun setup.");
+    return existing;
+  }
 }
 
 // launchd can start the native runner as soon as the job is loaded.
 async function configureChecks(
-  paths: CliPaths, config: CliConfig, install: boolean, detected: readonly DetectedProviderCli[], io: CliIo,
+  paths: CliPaths,
+  config: CliConfig,
+  install: boolean,
+  detected: readonly DetectedProviderCli[],
+  io: CliIo,
+  options?: { readonly keepRunner?: boolean },
 ) {
   await writeConfig(paths, config);
   if (!install) return config.scheduler_installed;
   const invocation = resolveSchedulerInvocation(paths);
-  const { activated } = await installScheduledRunner(paths, { invocation });
+  const keepRunner = options?.keepRunner === true;
+  const { activated } = await installScheduledRunner(paths, { invocation, keepRunner });
   if (detected.some(d => d.provider === "antigravity" && d.source === "cli")) {
     try {
       if (!await configureAgyStatus(paths.antigravitySettingsFile, invocation.argv[0]!, true)) {
@@ -232,6 +293,9 @@ async function configureChecks(
   }
   if (activated !== config.scheduler_installed) {
     await writeConfig(paths, { ...config, scheduler_installed: activated });
+  }
+  if (activated && config.auto_updates === false && !keepRunner) {
+    io.stdout(`Installed QuotaNerf ${CLI_VERSION} as the scheduled runner. Automatic updates are off, so it stays on this version.`);
   }
   return activated;
 }
@@ -261,21 +325,74 @@ async function runInitCommand(
   io.stdout("  quotanerf share enable Opt in to anonymous community sharing");
 }
 
-async function upgradeProxyRunner(paths: CliPaths, lock: SyncLock | undefined) {
+/**
+ * Install the runner bundled in this CLI over the scheduled launcher. With automatic
+ * updates off, only explicit setup may change the launcher: other commands refuse
+ * unless the user passes --replace-runner or the installed runner is already identical.
+ */
+async function replaceScheduledRunner(paths: CliPaths, config: CliConfig, source: string, allowed: boolean, command: string) {
+  if (config.auto_updates === false && !allowed) {
+    const installed = await readInstalledLauncher(paths);
+    if (installed.installed && installed.sha256 !== await sha256File(source)) {
+      const keep = installed.version === undefined
+        ? ""
+        : ` To keep ${installed.version}, run npx -y quotanerf@${installed.version} ${command} instead.`;
+      throw new Error(
+        `Automatic updates are off, so ${command} won’t replace the installed QuotaNerf runner ` +
+        `(${installed.version ?? "unknown version"}) with ${CLI_VERSION}. ` +
+        `Rerun with --replace-runner to install ${CLI_VERSION}.${keep}`,
+      );
+    }
+  }
+  await refreshScheduledRunner(paths, resolveSchedulerInvocation(paths, { source }));
+}
+
+async function upgradeProxyRunner(paths: CliPaths, lock: SyncLock | undefined, replace: boolean) {
   if (!lock) return;
   const { config, hash } = await loadConfig(paths);
   if (!config.proxy || config.proxy.lock_protocol !== undefined) return;
   if (!await lock.held()) throw new Error("Sync lock lost. Retry the command.");
-  await refreshScheduledRunner(paths, resolveSchedulerInvocation(paths, { source: lock.source }));
+  await replaceScheduledRunner(paths, config, lock.source, replace, "sync");
   await writeConfig(paths, { ...config, proxy: { ...config.proxy, lock_protocol: 1 } }, { lock, expected: hash });
+}
+
+async function dropInvalidQueuedEntries(
+  paths: CliPaths,
+  pendingEntries: ReadonlyArray<UploadEntry>,
+  lock: SyncLock | undefined,
+): Promise<Array<UploadEntry>> {
+  // Drop permanently invalid queued entries consistently with the Go runner
+  // so one corrupt or retired entry cannot wedge later uploads.
+  const invalidKeys = new Set<string>();
+  const droppedV2Providers = new Set<ProviderType>();
+  let validEntries: Array<UploadEntry> = [];
+  for (const entry of pendingEntries) {
+    if (validateTelemetryReport(entry.payload) === undefined) {
+      validEntries.push(entry);
+    } else {
+      invalidKeys.add(entry.key);
+      if (isReportV2(entry.payload) && !entry.payload.account_tag) droppedV2Providers.add(entry.payload.provider);
+    }
+  }
+  if (invalidKeys.size > 0) {
+    const updatedReports = await acknowledgePendingUploads(paths, invalidKeys, lock, droppedV2Providers);
+    if (droppedV2Providers.size > 0) {
+      const v1Valid = validEntries.filter(entry => !isReportV2(entry.payload));
+      validEntries = [...v1Valid, ...updatedReports];
+    }
+  }
+  return validEntries;
 }
 
 async function runSyncCommand(
   paths: CliPaths,
   io: CliIo,
-  options: { readonly lock: SyncLock | undefined; readonly dryRun: boolean; readonly pollAgy: boolean; readonly pollOmp: boolean; readonly json: boolean },
+  options: {
+    readonly lock: SyncLock | undefined; readonly dryRun: boolean; readonly pollAgy: boolean; readonly pollOmp: boolean;
+    readonly json: boolean; readonly replaceRunner: boolean;
+  },
 ): Promise<void> {
-  if (!options.dryRun) await upgradeProxyRunner(paths, options.lock);
+  if (!options.dryRun) await upgradeProxyRunner(paths, options.lock, options.replaceRunner);
   const scan = await scanLocalProviders({
     paths,
     lock: options.lock,
@@ -321,26 +438,7 @@ async function runSyncCommand(
     return;
   }
 
-  // Drop permanently invalid queued entries consistently with the Go runner
-  // so one corrupt or retired entry cannot wedge later uploads.
-  const invalidKeys = new Set<string>();
-  const droppedV2Providers = new Set<ProviderType>();
-  let validEntries: Array<UploadEntry> = [];
-  for (const entry of pendingEntries) {
-    if (validateTelemetryReport(entry.payload) === undefined) {
-      validEntries.push(entry);
-    } else {
-      invalidKeys.add(entry.key);
-      if (isReportV2(entry.payload)) droppedV2Providers.add(entry.payload.provider);
-    }
-  }
-  if (invalidKeys.size > 0) {
-    const updatedReports = await acknowledgePendingUploads(paths, invalidKeys, options.lock, droppedV2Providers);
-    if (droppedV2Providers.size > 0) {
-      const v1Valid = validEntries.filter(entry => !isReportV2(entry.payload));
-      validEntries = [...v1Valid, ...updatedReports];
-    }
-  }
+  const validEntries = await dropInvalidQueuedEntries(paths, pendingEntries, options.lock);
   if (validEntries.length === 0) {
     if (options.json) {
       io.stdout(JSON.stringify({ uploaded: false, payload_count: 0 }));
@@ -441,7 +539,7 @@ async function maybeResolveAntigravityPlan(
   if (!io.isTty) {
     if (storedTier === "google_ai_ultra_ambiguous") {
       io.stdout("Antigravity reports \"Google AI Ultra\" without the price tier. Set yours with:");
-      io.stdout("  npx -y quotanerf share enable --provider antigravity --tier google_ai_ultra_100  (or google_ai_ultra_200)");
+      io.stdout(`  npx -y quotanerf@${CLI_VERSION} share enable --provider antigravity --tier google_ai_ultra_100  (or google_ai_ultra_200)`);
     }
     return config;
   }
@@ -476,7 +574,7 @@ async function maybeResolveClaudeTeamPlan(config: CliConfig, io: CliIo): Promise
   if (config.plan_tiers.claude !== undefined || !await detectClaudeTeam()) return config;
   if (!io.isTty) {
     io.stdout("Claude reports a Team seat without its size. Set yours with:");
-    io.stdout("  npx -y quotanerf share enable --provider claude --tier claude_team_standard  (or claude_team_premium)");
+    io.stdout(`  npx -y quotanerf@${CLI_VERSION} share enable --provider claude --tier claude_team_standard  (or claude_team_premium)`);
     return config;
   }
   const picked = await prompts.select<PlanTierType | "skip">({
@@ -528,7 +626,7 @@ async function configureSources(paths: CliPaths, enabled: CliConfig, detected: r
 }
 
 function pauseSharingState(state: CliState, nowMs: number): CliState {
-  const { proxy: _proxy, proxy_error: _error, ...rest } = state;
+  const { proxy: _proxy, proxy_error: _error, active_account_tags: _tags, ...rest } = state;
   return {
     ...rest,
     share_since_ms: Math.max(state.share_since_ms ?? 0, nowMs),
@@ -604,6 +702,7 @@ async function runShareCommand(
           auto_updates: config.auto_updates !== false,
           api_base_url: config.api_base_url,
           has_signing_key: key !== null,
+          installation: await describeInstallation(paths, config),
           proxy: proxyStatus(config, (await readState(paths)).proxy_error),
           collection: await collectionHealth(paths, config, detected),
           harnesses: Object.fromEntries(detected.map(({ provider, source }) => [provider, source])),
@@ -651,24 +750,40 @@ async function runShareCommand(
   const detected = await detectInstalledClis(paths);
   showHarnesses(io, detected);
   enabled = await configureSources(paths, enabled, detected, io, options);
-  const schedulerInstalled = await configureChecks(paths, enabled, !options.skipScheduler, detected, io);
+  const launcher = await readInstalledLauncher(paths);
+  const keepFrozenRunner =
+    config.auto_updates === false &&
+    options.updates === undefined &&
+    launcher.installed &&
+    launcher.version !== undefined;
+  const schedulerInstalled = await configureChecks(
+    paths,
+    enabled,
+    !options.skipScheduler,
+    detected,
+    io,
+    { keepRunner: keepFrozenRunner },
+  );
 
   io.stdout("Community sharing enabled.");
   if (!options.skipScheduler && !schedulerInstalled) reportScheduleFailure(io);
   if (schedulerInstalled) {
     io.stdout("Automatic checks run every 15 minutes.");
-    if (enabled.auto_updates !== false) io.stdout("Signed collector updates run daily. Turn them off with `npx -y quotanerf updates off`.");
+    if (enabled.auto_updates !== false) io.stdout(`Signed collector updates run daily. Turn them off with \`npx -y quotanerf@${CLI_VERSION} updates off\`.`);
   }
   io.stdout("Inspect uploads with `npx -y quotanerf log` or pause with `npx -y quotanerf share disable`.");
 }
 
 async function runClaudeHookCommand(paths: CliPaths, io: CliIo, chainCmd?: string): Promise<void> {
   const stdinText = await io.readStdin();
+  // One status call serves both the plan and the account tag. Its output stays in memory.
+  let status: Promise<string | undefined> | undefined;
+  const readStatus = () => (status ??= readClaudeStatus());
   const snapshot = recordClaudeStatusLineSnapshot(stdinText, paths.claudeQuotaFile, undefined, async () => {
     const config = await readConfig(paths);
-    if (!config.plan_tiers.claude) return detectClaudePlan();
+    if (!config.plan_tiers.claude) return claudePlanFromStatus(await readStatus() ?? "");
     return undefined;
-  }).catch(() => 0);
+  }, async () => claudeIdentifierFromStatus(await readStatus())).catch(() => 0);
 
   if (chainCmd !== undefined && chainCmd.trim().length > 0) {
     await new Promise<void>((resolve) => {
@@ -747,7 +862,124 @@ function resumeLocal(paths: CliPaths, state: CliState): CliState {
     // Local Codex and Claude data starts again after a gap, so their server chains restart.
     v2_streams: (state.v2_streams ?? []).filter(p => p === "antigravity"),
     emitted_bins: (state.emitted_bins ?? []).filter(b => b.provider === "antigravity"),
+    ...(state.active_account_tags?.["antigravity"]
+      ? { active_account_tags: { antigravity: state.active_account_tags["antigravity"] } }
+      : { active_account_tags: {} }),
   };
+}
+
+function newerVersion(a: string, b: string) {
+  const parse = (v: string) => /^\d+\.\d+\.\d+$/.test(v) ? v.split(".").map(Number) : undefined;
+  const x = parse(a);
+  const y = parse(b);
+  if (!x || !y) return false;
+  for (let i = 0; i < 3; i++) {
+    if (x[i] !== y[i]) return x[i]! > y[i]!;
+  }
+  return false;
+}
+
+type HookTarget = "installed_runner" | "npx" | "custom" | null;
+
+/**
+ * Which QuotaNerf code runs on this machine, so users can verify an update freeze.
+ * Hook targets are kinds, not paths, so status output stays free of local paths.
+ */
+async function describeInstallation(paths: CliPaths, config: CliConfig) {
+  const [launcher, release, claude, agy] = await Promise.all([
+    readInstalledLauncher(paths),
+    readActiveRelease(paths),
+    readClaudeStatusLineHook(paths.claudeSettingsFile),
+    readAgyStatusRunner(paths.antigravitySettingsFile),
+  ]);
+  const updates = config.auto_updates !== false;
+  // Mirrors runner/update.go: with updates on, a newer activated signed release runs instead.
+  // Older unversioned launchers (0.1.23 and earlier) lack the updates-off freeze and may still launch an active release.
+  const runsRelease = updates && release !== undefined && (launcher.version === undefined || newerVersion(release, launcher.version));
+  const unversionedWithRelease = !updates && release !== undefined && launcher.version === undefined;
+  const samePath = (a: string, b: string) => {
+    const left = path.resolve(a);
+    const right = path.resolve(b);
+    return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+  };
+  const runner = (target: string | undefined): HookTarget =>
+    target !== undefined && samePath(target, launcher.path) ? "installed_runner" : "custom";
+  const claudeHook: HookTarget = claude === undefined ? null
+    : claude.kind === "local" ? runner(claude.runner)
+    : claude.kind === "npx" ? "npx"
+    : "custom";
+  const agyHook: HookTarget = agy === undefined ? null
+    : agy.kind === "local" ? runner(agy.runner)
+    : "custom";
+  return {
+    cli_version: CLI_VERSION,
+    auto_updates: updates,
+    launcher: { installed: launcher.installed, version: launcher.version ?? null },
+    downloaded_release: release ?? null,
+    scheduled_collector: !config.scheduler_installed || !launcher.installed ? null
+      : runsRelease ? { source: "signed_release", version: release }
+      : unversionedWithRelease ? { source: "unknown", version: null }
+      : { source: "launcher", version: launcher.version ?? null },
+    hooks: { claude: claudeHook, antigravity: agyHook },
+  };
+}
+
+type Installation = Awaited<ReturnType<typeof describeInstallation>>;
+
+const hookLabels = {
+  installed_runner: "installed runner",
+  npx: "npx quotanerf (resolved from npm on every refresh)",
+  custom: "custom QuotaNerf command",
+};
+
+function printInstallation(paths: CliPaths, io: CliIo, info: Installation) {
+  const launcher = !info.launcher.installed ? "not installed"
+    : `${info.launcher.version ?? "unknown version (installed by QuotaNerf 0.1.23 or earlier)"} at ${launcherPath(paths)}`;
+  const collector = info.scheduled_collector === null ? "none"
+    : info.scheduled_collector.source === "signed_release" ? `signed release ${info.scheduled_collector.version}`
+    : info.scheduled_collector.source === "unknown"
+      ? `unknown (older runner may still run downloaded release ${info.downloaded_release} while updates are off)`
+    : "installed runner" + (info.downloaded_release && !info.auto_updates
+      ? ` (downloaded release ${info.downloaded_release} stays unused while updates are off)` : "");
+  const hook = (target: HookTarget) => target === null ? "not installed" : hookLabels[target];
+  io.stdout(`This CLI:              QuotaNerf ${info.cli_version}`);
+  io.stdout(`Automatic updates:     ${info.auto_updates ? "on" : "off"}`);
+  io.stdout(`Installed runner:      ${launcher}`);
+  io.stdout(`Scheduled collector:   ${collector}`);
+  io.stdout(`Claude Code hook:      ${hook(info.hooks.claude)}`);
+  io.stdout(`Antigravity hook:      ${hook(info.hooks.antigravity)}`);
+}
+
+function pinnedSetup(config: CliConfig, claudeHook: boolean) {
+  const base = `npx -y quotanerf@${CLI_VERSION}`;
+  if (config.sharing_enabled) return `${base} share enable --updates off`;
+  return `${base} init --no-input` + (config.scheduler_installed ? " --scheduler" : "") + (claudeHook ? " --claude-hook" : "");
+}
+
+/**
+ * Freeze what runs after `updates off`: point an older npx status line at the installed
+ * runner, and say when the runner itself predates the freeze.
+ */
+async function freezeInstallation(paths: CliPaths, config: CliConfig, io: CliIo) {
+  const launcher = await readInstalledLauncher(paths);
+  const hook = await readClaudeStatusLineHook(paths.claudeSettingsFile);
+  const outdated = launcher.installed && launcher.version === undefined;
+  if (hook?.kind === "npx" && launcher.version !== undefined) {
+    try {
+      const { result } = await installClaudeHook(paths, config, hookInvocation(paths));
+      if (result.migrated) io.stdout("Claude Code’s status line now runs the installed runner instead of npx.");
+      return;
+    } catch {
+      io.stderr("Couldn’t update Claude’s settings.json. Check that it is valid and writable.");
+    }
+  }
+  if (hook?.kind === "npx" || outdated) {
+    io.stderr(
+      (hook?.kind === "npx" ? "Claude Code’s status line still runs npx quotanerf, which npm resolves on every refresh. " : "") +
+      (outdated ? "The installed runner predates this setting and can keep running a downloaded release. " : "") +
+      `Install a pinned version with: ${pinnedSetup(config, hook?.kind === "npx")}`,
+    );
+  }
 }
 
 function proxyStatus(config: CliConfig, last_error?: string) {
@@ -830,10 +1062,12 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
       "no-poll-agy": { type: "boolean", description: "Skip running `agy usage --json` during sync" },
       "no-poll-omp": { type: "boolean", description: "Skip running `omp usage --json` during sync" },
       json: { type: "boolean", description: "Output machine-readable JSON" },
+      "replace-runner": { type: "boolean", description: "Allow replacing the installed runner while updates are off" },
     },
     run: async (ctx) => {
       const dryRun = ctx.values["dry-run"] === true;
       const sync = (lock?: SyncLock) => runSyncCommand(paths, io, {
+        replaceRunner: ctx.values["replace-runner"] === true,
         lock,
         dryRun,
         // Real scheduled syncs automatically collect Antigravity usage snapshots; dry-run stays non-polling.
@@ -851,17 +1085,23 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
 
   const updatesCommand = define({
     name: "updates",
-    description: "Turn daily signed collector updates on or off",
+    description: "Show which QuotaNerf versions run, or turn daily signed collector updates on or off",
     run: async (ctx) => {
       const mode = ctx.positionals[0] === "updates" ? ctx.positionals[1] : ctx.positionals[0];
+      if (mode === undefined || mode === "status") {
+        printInstallation(paths, io, await describeInstallation(paths, await readConfig(paths)));
+        return;
+      }
       if (mode !== "on" && mode !== "off") {
-        io.stderr("Run npx -y quotanerf updates on or npx -y quotanerf updates off.");
+        io.stderr("Run npx -y quotanerf updates on, updates off or updates status.");
         process.exitCode = 2;
         return;
       }
-      const config = await readConfig(paths);
-      await writeConfig(paths, { ...config, auto_updates: mode === "on" });
+      const config = { ...await readConfig(paths), auto_updates: mode === "on" };
+      await writeConfig(paths, config);
       io.stdout(`Automatic collector updates are ${mode}.`);
+      if (mode === "off") await freezeInstallation(paths, config, io);
+      printInstallation(paths, io, await describeInstallation(paths, await readConfig(paths)));
     },
   });
 
@@ -872,15 +1112,17 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
       url: { type: "string", description: "Management API base URL" },
       "key-file": { type: "string", description: "File containing the management key" },
       "retention-seconds": { type: "string", description: "Maximum poll gap in seconds (900–3600, default 3600)" },
+      "replace-runner": { type: "boolean", description: "Allow replacing the installed runner while updates are off" },
     },
     run: async ctx => {
       const action = ctx.positionals[0] === "proxy" ? ctx.positionals[1] : ctx.positionals[0];
       if (!action || action === "status") {
-        const { proxy } = await readConfig(paths);
-        if (proxy && proxy.lock_protocol === undefined) {
-          await withSyncLock(paths, lock => upgradeProxyRunner(paths, lock));
+        // Status is read-only. It never replaces the runner or rewrites settings.
+        const config = await readConfig(paths);
+        io.stdout(JSON.stringify(proxyStatus(config, (await readState(paths)).proxy_error), null, 2));
+        if (config.proxy && config.proxy.lock_protocol === undefined) {
+          io.stderr("This proxy configuration predates the shared lock. Run quotanerf sync to finish the upgrade.");
         }
-        io.stdout(JSON.stringify(proxyStatus(await readConfig(paths), (await readState(paths)).proxy_error), null, 2));
         return;
       }
       const changed = await withSyncLock(paths, async lock => {
@@ -901,7 +1143,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
             throw new Error("Specify --key-file, an HTTPS or loopback management URL and retention of 900–3600 seconds.");
           }
           if (!await lock.held()) throw new Error("Sync lock lost. Retry proxy enable.");
-          await refreshScheduledRunner(paths, resolveSchedulerInvocation(paths, { source: lock.source }));
+          await replaceScheduledRunner(paths, config, lock.source, ctx.values["replace-runner"] === true, "proxy enable");
         } else if (action !== "disable") {
           throw new Error("Use quotanerf proxy enable | disable | status");
         }
@@ -965,9 +1207,11 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
     },
   });
 
+  // New installs run the installed runner's --claude-status mode. Keep this for
+  // status lines written by QuotaNerf 0.1.23 and earlier until setup migrates them.
   const hookCommand = define({
     name: "hook",
-    description: "Internal statusLine stdin hook for Claude Code",
+    description: "Legacy statusLine stdin hook for Claude Code",
     args: {
       chain: { type: "string", description: "Existing statusLine command to forward stdin to" },
     },
@@ -1000,7 +1244,7 @@ export async function runCli(argv: ReadonlyArray<string>, options?: RunCliOption
 
   await cli([...argv], entryCommand, {
     name: "quotanerf",
-    version: "0.1.1",
+    version: CLI_VERSION,
     description: "Privacy-first AI subscription quota and silent-nerf tracker",
     renderHeader: null,
     subCommands: {

@@ -186,6 +186,8 @@ function estimates(list: Row[], byId: Map<string, Row[]>, scale: number, beta: M
       pct_per_1m: center,
       low: Math.max(0, center - width),
       high: center + width,
+      // API dollars of this model and token category that fit in 100% of one quota window.
+      implied_window_usd: center > 0 && c.term.price > 0 ? (100 * c.term.price) / center : null,
       weak,
       contributors: c.ids.size,
     });

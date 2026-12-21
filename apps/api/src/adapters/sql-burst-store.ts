@@ -10,6 +10,9 @@ import {
   SnapshotMetadata,
   StoredBurst,
   WindowType,
+  TelemetryPayloadV2,
+  floorToUtcHourIso,
+  formatUtcIso,
   type StreamChains,
   type WindowChainState,
 } from "@quotanerf/shared";
@@ -40,6 +43,9 @@ export interface SqlExecutor {
   ) => Effect.Effect<T | null, StorageError>;
   readonly exists: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<boolean, StorageError>;
   readonly run: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<number, StorageError>;
+  readonly batch: (
+    statements: ReadonlyArray<{ readonly sql: string; readonly binds: ReadonlyArray<SqlPrimitive> }>,
+  ) => Effect.Effect<void, StorageError>;
 }
 
 export function decodeSqlRows<T>(
@@ -87,6 +93,7 @@ const RawBurstRowSchema = Schema.Struct({
   delta_reasoning_tokens: Schema.Int,
   turns: Schema.Int,
   received_at: Schema.String,
+  account_tag: Schema.NullOr(Schema.String),
   models_json: Schema.NullOr(Schema.String),
 });
 
@@ -121,6 +128,27 @@ function streamBinds(stream: ReportStream): ReadonlyArray<SqlPrimitive> {
   return [stream.contributorHash, stream.machineId, stream.provider];
 }
 
+const AccountBurstRowSchema = Schema.Struct({
+  id: Schema.String,
+  contributor_hash: Schema.String,
+  start_ts: Schema.String,
+  end_ts: Schema.String,
+  local_tokens: Schema.Int,
+});
+
+const AccountTagMemberSchema = Schema.Struct({
+  account_tag: Schema.String,
+  contributor_hash: Schema.String,
+  first_seen: Schema.String,
+});
+
+const AccountTagWindowSchema = Schema.Struct({
+  account_tag: Schema.String,
+  first_start_ts: Schema.String,
+  weekly_reset: Schema.NullOr(Schema.String),
+});
+
+
 const HourlyAggregateRowSchema = Schema.Struct({
   provider: Provider,
   plan_tier: PlanTier,
@@ -144,6 +172,36 @@ const HourlyAggregateRowSchema = Schema.Struct({
 
 export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
   return {
+    appendAccountInput: (hash, report, receipt, receivedAt, maxInputs) => Effect.gen(function* () {
+      const first = [...report.readings.map(r => r.ts), ...report.bins.map(b => b.minute_utc)].sort()[0]!;
+      const reset = report.readings.filter(r => r.window_type === "7d").map(r => r.resets_at).sort()[0];
+      const changes = yield* sql.run(
+        `INSERT OR IGNORE INTO account_inputs
+         (account_tag, provider, contributor_hash, machine_id, received_at, first_ts, weekly_reset, receipt, report)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE (SELECT COUNT(*) FROM account_inputs WHERE account_tag = ? AND provider = ?) < ?`,
+        [report.account_tag!, report.provider, hash, report.machine_id, receivedAt, first,
+          reset ? floorToUtcHourIso(new Date(reset)) : null, receipt, JSON.stringify(report),
+          report.account_tag!, report.provider, maxInputs],
+      );
+      if (changes > 0) return "inserted" as const;
+      const exists = yield* sql.exists("SELECT 1 FROM account_inputs WHERE receipt = ? LIMIT 1", [receipt]);
+      return exists ? ("replayed" as const) : ("limit_exceeded" as const);
+    }),
+    accountInputs: (tag, provider, limit) => sql.all(
+      `SELECT revision, contributor_hash, received_at, report FROM account_inputs
+       WHERE account_tag = ? AND provider = ? ORDER BY contributor_hash, machine_id, receipt LIMIT ?`,
+      [tag, provider, limit],
+      Schema.Struct({ revision: Schema.Int, contributor_hash: Schema.String, received_at: Schema.String,
+        report: Schema.fromJsonString(TelemetryPayloadV2) }),
+    ),
+    publishAccount: (tag, provider, revision, count, rows, changed) => sql.run(
+      `INSERT INTO account_replays SELECT ?1, ?2, ?3, ?4, ?5, ?6
+       WHERE ?3 = (SELECT MAX(revision) FROM account_inputs WHERE account_tag = ?1 AND provider = ?2)
+       AND ?4 = (SELECT COUNT(*) FROM raw_bursts WHERE account_tag = ?1 AND provider = ?2 AND schema_version = 1)`,
+      [tag, provider, revision, count, JSON.stringify(rows), JSON.stringify(changed)],
+    ).pipe(Effect.map(changes => changes > 0)),
+
     priceRevisions: () => sql.all(
       "SELECT day, rates FROM price_revisions ORDER BY day", [],
       Schema.Struct({ day: Schema.String, rates: Schema.String }),
@@ -175,8 +233,9 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
     hasReporter: hash => sql.exists(
       `SELECT 1 FROM raw_bursts WHERE contributor_hash = ?
        UNION ALL SELECT 1 FROM quota_readings WHERE contributor_hash = ?
-       UNION ALL SELECT 1 FROM token_bins WHERE contributor_hash = ? LIMIT 1`,
-      [hash, hash, hash],
+       UNION ALL SELECT 1 FROM token_bins WHERE contributor_hash = ?
+       UNION ALL SELECT 1 FROM account_inputs WHERE contributor_hash = ? LIMIT 1`,
+      [hash, hash, hash, hash],
     ),
     hasAcceptedVoteInHour: (params) =>
       sql.exists(
@@ -205,9 +264,9 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
          WHERE contributor_hash = ?
            AND provider = ?
            AND window_type = ?
-           AND end_ts >= ?
+           AND end_ts >= ? AND account_tag IS ?
          ORDER BY start_ts ASC`,
-        [params.contributorHash, params.provider, params.windowType, params.sinceIso],
+        [params.contributorHash, params.provider, params.windowType, params.sinceIso, params.accountTag ?? null],
         ExistingIntervalRowSchema,
       ),
 
@@ -218,8 +277,8 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
            provider, plan_tier, model, reasoning_effort, cli_version, window_type,
            window_resets_at_bucket, bucket_utc, start_ts, end_ts,
            delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
-           delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json
-         ) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+           delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json, account_tag
+         ) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
         const makeBinds = (status: StoredBurst["status"]): ReadonlyArray<SqlPrimitive> => [
           burst.id,
           burst.contributor_hash,
@@ -245,6 +304,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
           burst.turns,
           burst.received_at,
           burst.models === undefined ? null : JSON.stringify(burst.models),
+          burst.account_tag ?? null,
         ];
 
         const changes = yield* sql.run(insertSql, makeBinds(burst.status));
@@ -260,9 +320,96 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
         return { kind: "inserted" } as const;
       }),
 
+    findAccountBursts: (params) =>
+      sql.all(
+        `SELECT id, contributor_hash, start_ts, end_ts,
+                delta_input_tokens + delta_cached_tokens + delta_cache_write_tokens
+                  + delta_output_tokens + delta_reasoning_tokens AS local_tokens
+         FROM raw_bursts
+         WHERE account_tag = ?
+           AND provider = ?
+           AND status != 'monotonicity_rejected'
+           AND start_ts <= ?
+           AND end_ts >= ?
+           AND contributor_hash != ?
+           AND is_canary = 0`,
+        [params.accountTag, params.provider, params.untilIso, params.sinceIso, params.excludeContributor],
+        AccountBurstRowSchema,
+      ),
+
+    excludeAccountOverlaps: (ids, relabel) => {
+      const encodedIds = JSON.stringify(ids);
+      return sql.batch([
+        {
+          sql: `UPDATE raw_bursts SET status = 'overlap_excluded'
+                WHERE id IN (SELECT value FROM json_each(?))
+                  AND (status = 'accepted' OR (id = ? AND status = 'outlier_excluded'))`,
+          binds: [encodedIds, relabel],
+        },
+        {
+          sql: `DELETE FROM hourly_aggregates
+                WHERE EXISTS (
+                  SELECT 1 FROM raw_bursts rb
+                  WHERE rb.id IN (SELECT value FROM json_each(?))
+                    AND rb.provider = hourly_aggregates.provider
+                    AND rb.plan_tier = hourly_aggregates.plan_tier
+                    AND rb.window_type = hourly_aggregates.window_type
+                    AND hourly_aggregates.bucket_utc >= rb.bucket_utc
+                    AND hourly_aggregates.bucket_utc <= strftime('%Y-%m-%dT%H:%M:%SZ', datetime(rb.bucket_utc, '+24 hours'))
+                )`,
+          binds: [encodedIds],
+        },
+      ]);
+    },
+
+    accountTagMembers: (tag, provider) => {
+      const clauses = ["account_tag IS NOT NULL"];
+      const binds: Array<SqlPrimitive> = [];
+      if (tag !== undefined) {
+        clauses.push("account_tag = ?");
+        binds.push(tag);
+      }
+      if (provider !== undefined) {
+        clauses.push("provider = ?");
+        binds.push(provider);
+      }
+      return sql.all(
+        `SELECT m.account_tag, m.contributor_hash,
+                (SELECT MIN(f.received_at) FROM account_sources f WHERE f.contributor_hash = m.contributor_hash) AS first_seen
+         FROM (SELECT DISTINCT account_tag, contributor_hash FROM account_sources
+               WHERE ${clauses.join(" AND ")}) m`,
+        binds,
+        AccountTagMemberSchema,
+      );
+    },
+
+    accountTagWindows: tag =>
+      sql.all(
+        `SELECT account_tag, MIN(first_ts) AS first_start_ts, MIN(weekly_reset) AS weekly_reset
+         FROM account_sources WHERE account_tag IS NOT NULL ${tag ? "AND account_tag = ?" : ""} GROUP BY account_tag`,
+        tag ? [tag] : [],
+        AccountTagWindowSchema,
+      ),
+
+    isRetiredAccountTag: tag =>
+      sql.exists("SELECT 1 FROM retired_account_tags WHERE account_tag = ? LIMIT 1", [tag]),
+
+    retireAccountTag: (accountTag, owner, retiredAt = formatUtcIso()) => sql.run(
+      `INSERT INTO account_retirements SELECT ?1, ?2, (
+        SELECT machine_id FROM (
+          SELECT machine_id, received_at FROM raw_bursts WHERE contributor_hash = ?2
+          UNION ALL SELECT machine_id, received_at FROM account_inputs WHERE contributor_hash = ?2
+        ) ORDER BY received_at, machine_id LIMIT 1
+      ), ?3`, [accountTag, owner, retiredAt],
+    ).pipe(Effect.asVoid),
+
     queryBursts: (slice: BurstQuerySlice) => {
       const clauses: Array<string> = ["is_canary = 0"];
       const binds: Array<SqlPrimitive> = [];
+      if (slice.accountTag !== undefined) {
+        clauses.push("account_tag = ?");
+        binds.push(slice.accountTag);
+      }
       if (slice.provider !== undefined) {
         clauses.push("provider = ?");
         binds.push(slice.provider);
@@ -289,11 +436,12 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
                 provider, plan_tier, model, reasoning_effort, cli_version, window_type,
                 window_resets_at_bucket, bucket_utc, start_ts, end_ts,
                 delta_pct, delta_input_tokens, delta_cached_tokens, delta_cache_write_tokens,
-                delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json
+                delta_output_tokens, delta_reasoning_tokens, turns, received_at, models_json, account_tag
          FROM raw_bursts ${where} ORDER BY bucket_utc ASC, start_ts ASC`,
         binds,
         RawBurstRowSchema,
-      ).pipe(Effect.map(rows => rows.map(({ models_json, ...row }): StoredBurst => {
+      ).pipe(Effect.map(rows => rows.map(({ models_json, account_tag, ...fields }): StoredBurst => {
+        const row = account_tag === null ? fields : { ...fields, account_tag };
         const models = models_json === null ? Option.none() : Schema.decodeUnknownOption(ModelsJson)(models_json);
         return Option.isSome(models) ? { ...row, models: models.value } : row;
       })));
@@ -421,7 +569,8 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
       const readings = yield* sql.run("DELETE FROM quota_readings WHERE received_at < ?", [cutoffIso]);
       const bins = yield* sql.run("DELETE FROM token_bins WHERE received_at < ?", [cutoffIso]);
       const restarts = yield* sql.run("DELETE FROM stream_restarts WHERE received_at < ?", [cutoffIso]);
-      return readings + bins + restarts;
+      const retired = yield* sql.run("DELETE FROM retired_account_tags WHERE retired_at < ?", [cutoffIso]);
+      return readings + bins + restarts + retired;
     }),
 
     upsertHourlyAggregates: (rows, pricingVersion) =>

@@ -51,8 +51,9 @@ func privateUsageDir(dir string) bool {
 	return err == nil && sd.String() != "" && strings.Replace(sd.String(), "D:PAI(", "D:P(", 1) == expected.String()
 }
 
+const createNoWindow = 0x08000000
+
 func backgroundCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
-	const createNoWindow = 0x08000000
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
 	return cmd
@@ -78,4 +79,60 @@ func runnerDirectories() (string, string, error) {
 		return "", "", err
 	}
 	return settings.ConfigDir, data, nil
+}
+
+func isWindowsSystemBash(candidate string) bool {
+	norm := strings.ToLower(filepath.Clean(candidate))
+	return strings.HasSuffix(norm, `\system32\bash.exe`)
+}
+
+// findGitBash resolves Git Bash for POSIX statusLine hooks on Windows:
+// first an explicit CLAUDE_CODE_GIT_BASH_PATH, and otherwise Git Bash when the
+// hook itself was launched from a POSIX shell (Claude Code's Git Bash sets
+// SHLVL, MSYSTEM, or SHELL) so chained POSIX commands do not fall back to cmd.exe.
+func findGitBash() string {
+	if bash := os.Getenv("CLAUDE_CODE_GIT_BASH_PATH"); filepath.IsAbs(bash) {
+		return bash
+	}
+	inPosixShell := os.Getenv("MSYSTEM") != "" || os.Getenv("SHLVL") != "" ||
+		strings.Contains(strings.ToLower(os.Getenv("SHELL")), "bash")
+	if !inPosixShell {
+		return ""
+	}
+	if sh := os.Getenv("SHELL"); filepath.IsAbs(sh) {
+		if info, err := os.Stat(sh); err == nil && !info.IsDir() {
+			return sh
+		}
+	}
+	if bash, err := exec.LookPath("bash.exe"); err == nil && !isWindowsSystemBash(bash) {
+		return bash
+	}
+	if git, err := exec.LookPath("git.exe"); err == nil {
+		root := filepath.Dir(filepath.Dir(git))
+		for _, candidate := range []string{
+			filepath.Join(root, "bin", "bash.exe"),
+			filepath.Join(root, "usr", "bin", "bash.exe"),
+		} {
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
+// shellCommand matches Node's spawn(command, { shell: true, windowsHide: true }).
+func shellCommand(command string) *exec.Cmd {
+	if bash := findGitBash(); bash != "" {
+		cmd := exec.Command(bash, "-c", command)
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+		return cmd
+	}
+	shell := strings.Trim(os.Getenv("ComSpec"), `"`)
+	if shell == "" {
+		shell = "cmd.exe"
+	}
+	cmd := exec.Command(shell)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + shell + `" /d /s /c "` + command + `"`, CreationFlags: createNoWindow}
+	return cmd
 }

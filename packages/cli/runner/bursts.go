@@ -23,7 +23,8 @@ func makeReport(c Config, tier string, a, b Quota, delta float64, turns []Turn) 
 		StartTs:  a.TimestampIso, EndTs: b.TimestampIso, DeltaPct: delta,
 		WindowResetsAtBucket: reset.UTC().Truncate(time.Hour).Format(time.RFC3339),
 		BucketUtc:            time.UnixMilli(b.TimestampMs).UTC().Truncate(time.Hour).Format(time.RFC3339),
-		Model:                cmp.Or(b.Model, a.Model, "unknown"), CliVersion: cmp.Or(b.CliVersion, a.CliVersion, "unknown"), ReasoningEffort: "unknown"}
+		Model:                cmp.Or(b.Model, a.Model, "unknown"), CliVersion: cmp.Or(b.CliVersion, a.CliVersion, "unknown"), ReasoningEffort: "unknown",
+		AccountTag: intervalAccountTag(a, b)}
 	weights := map[string]int64{}
 	best := int64(-1)
 	for _, t := range turns {
@@ -163,7 +164,9 @@ func (s *State) boundPendingQueues() {
 	}
 	droppedProviders := map[string]bool{}
 	for _, entry := range s.PendingReports[:dropReports] {
-		droppedProviders[entry.Payload.Provider] = true
+		if entry.Payload.AccountTag == "" {
+			droppedProviders[entry.Payload.Provider] = true
+		}
 	}
 	s.PendingReports = append([]EntryV2(nil), s.PendingReports[dropReports:]...)
 	s.markDroppedReportRestarts(droppedProviders)
@@ -176,7 +179,7 @@ func (s *State) markDroppedReportRestarts(droppedProviders map[string]bool) {
 	restarted := map[string]bool{}
 	for i := range s.PendingReports {
 		provider := s.PendingReports[i].Payload.Provider
-		if !droppedProviders[provider] || restarted[provider] || len(s.PendingReports[i].Payload.Readings) == 0 {
+		if s.PendingReports[i].Payload.AccountTag != "" || !droppedProviders[provider] || restarted[provider] || len(s.PendingReports[i].Payload.Readings) == 0 {
 			continue
 		}
 		restarted[provider] = true

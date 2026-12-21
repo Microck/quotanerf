@@ -28,7 +28,7 @@ import {
   type TelemetryReport,
   type WindowType,
 } from "@quotanerf/shared";
-import { buildReports } from "./report-builder.ts";
+import { buildReports, MAX_EMITTED_BINS } from "./report-builder.ts";
 import {
   applyDroppedReportRestarts,
   boundPendingQueues,
@@ -38,6 +38,7 @@ import {
   readConfig,
   readState,
   writeState,
+  type ActiveAccountTag,
   type ClaudeMessageWatermark,
   type CliConfig,
   type CliState,
@@ -47,7 +48,7 @@ import {
   type StoredQuotaAnchor,
   type StoredTurnEvent,
 } from "./config.ts";
-import { agyEnvironment, pollAgyUsageCli, scanAntigravityLogs } from "./parsers/antigravity.ts";
+import { managedBrain, pollAgyUsageCli, resolveAgyCommand, scanAntigravityLogs } from "./parsers/antigravity.ts";
 import { queryClaude, scanClaudeLogs } from "./parsers/claude.ts";
 import { scanCodexLogs } from "./parsers/codex.ts";
 import { OmpSeenStore, pollOmpUsageCli, scanOmpLogs } from "./parsers/omp.ts";
@@ -81,12 +82,24 @@ async function dirExists(dirPath: string): Promise<boolean> {
 
 async function commandMissing(code: string | undefined, binary: string, env: NodeJS.ProcessEnv) {
   if (code !== "EACCES") return code === "ENOENT";
+  if (path.isAbsolute(binary)) {
+    const entry = await stat(binary).catch(() => undefined);
+    return !entry?.isFile();
+  }
   // A directory named like the command on PATH also causes EACCES on Unix.
   for (const dir of (env["PATH"] ?? "").split(path.delimiter)) {
     const entry = await stat(path.join(dir, binary)).catch(() => undefined);
     if (entry?.isFile()) return false;
   }
   return true;
+}
+
+async function hasProviderLogs(provider: Provider, logDir: string | undefined, homeDir: string | undefined): Promise<boolean> {
+  if (logDir !== undefined && await dirExists(logDir)) return true;
+  if (provider === "antigravity" && homeDir !== undefined) {
+    return (await managedBrain(homeDir)) !== undefined;
+  }
+  return false;
 }
 
 export async function detectInstalledClis(
@@ -104,31 +117,36 @@ export async function detectInstalledClis(
 
   return Promise.all(
     candidates.map(async (item): Promise<DetectedProviderCli> => {
-      const env = item.provider === "antigravity" ? await agyEnvironment(paths?.homeDir) : process.env;
+      const agy = item.provider === "antigravity" ? await resolveAgyCommand(paths?.homeDir) : undefined;
+      const execBinary = agy?.binary ?? item.binary;
+      const displayBinary = agy ? path.basename(agy.binary) : item.binary;
       try {
         const out = item.provider === "claude"
           ? await queryClaude(["--version"], 2500)
-          : await execFileAsync(item.binary, ["--version"], { env, timeout: 2500, windowsHide: true });
+          : await execFileAsync(execBinary, ["--version"], { env: process.env, timeout: 2500, windowsHide: true });
         const firstLine = (out.stdout.trim() || out.stderr.trim()).split("\n")[0] ?? "";
         return {
           provider: item.provider,
-          binary: item.binary,
+          binary: displayBinary,
           source: "cli",
           notice: "npmLauncher" in out ? "Using Claude’s npm launcher. Check your installation with claude --version." : undefined,
           version: firstLine.length > 0 ? firstLine : null,
         };
       } catch (error) {
-        const logsFound = item.logDir !== undefined && await dirExists(item.logDir);
+        const logsFound = await hasProviderLogs(item.provider, item.logDir, paths?.homeDir);
         const code = error instanceof Error && "code" in error && Schema.is(Schema.String)(error.code) ? error.code : undefined;
-        if (!await commandMissing(code, item.binary, env)) {
+        if (!await commandMissing(code, execBinary, process.env)) {
+          const notice = agy?.managed
+            ? `Managed Antigravity binary at ${execBinary} failed --version. Repair T3 Code’s Antigravity tool installation.`
+            : `Run ${displayBinary} --version to see the error, then repair the installation.`;
           return {
-            provider: item.provider, binary: item.binary, source: "broken", version: null, hasLocalData: logsFound,
-            notice: `Run ${item.binary} --version to see the error, then repair the installation.`,
+            provider: item.provider, binary: displayBinary, source: "broken", version: null, hasLocalData: logsFound,
+            notice,
           };
         }
         return {
           provider: item.provider,
-          binary: item.binary,
+          binary: displayBinary,
           source: logsFound ? "data_only" : "not_detected",
           version: null,
         };
@@ -341,7 +359,7 @@ function dedupeQuotas(
   const seen = new Set<string>();
   const out: Array<QuotaSnapshotEvent> = [];
   for (const q of [...prior, ...fresh]) {
-    const k = `${q.window_type}|${q.timestamp_ms}|${q.used_percent}|${q.resets_at_iso}|${q.detected_plan_tier ?? ""}`;
+    const k = `${q.account_tag ?? ""}|${q.window_type}|${q.timestamp_ms}|${q.used_percent}|${q.resets_at_iso}|${q.detected_plan_tier ?? ""}`;
     if (seen.has(k)) continue;
     seen.add(k);
     out.push(q);
@@ -366,6 +384,9 @@ function toStoredAnchor(q: QuotaSnapshotEvent): StoredQuotaAnchor {
   }
   if (q.cli_version !== undefined) {
     anchor = { ...anchor, cli_version: q.cli_version };
+  }
+  if (q.account_tag !== undefined) {
+    anchor = { ...anchor, account_tag: q.account_tag };
   }
   return anchor;
 }
@@ -409,9 +430,14 @@ function collectProvider(
   // All provider parsers advance byte cursors and message watermarks, so newly read
   // turns are disjoint from prior pending_turns and must keep full event multiplicity.
   const mergedTurns = [...state.pending_turns.filter((t) => t.provider === scan.provider), ...scan.turns];
-  const priorBins = (state.emitted_bins ?? [])
-    .filter((entry) => entry.provider === scan.provider)
-    .map((entry) => entry.bin);
+  const priorTaggedBins = new Map<string, Array<EmittedMinuteBin["bin"]>>();
+  for (const entry of state.emitted_bins ?? []) {
+    if (entry.provider !== scan.provider) continue;
+    const tag = entry.account_tag ?? "";
+    const list = priorTaggedBins.get(tag) ?? [];
+    list.push(entry.bin);
+    priorTaggedBins.set(tag, list);
+  }
   return buildReports({
     provider: scan.provider,
     planTier: getConfiguredPlanTier(config, scan.provider),
@@ -420,8 +446,24 @@ function collectProvider(
     quotas: mergedQuotas,
     nowMs,
     streaming,
-    priorBins,
+    priorTaggedBins,
+    activeAccountTag: state.active_account_tags?.[scan.provider],
   });
+}
+
+function capProviderEmittedBins(
+  provider: Provider,
+  taggedBins: ReadonlyMap<string, ReadonlyArray<EmittedMinuteBin["bin"]>>,
+): Array<EmittedMinuteBin> {
+  const entries: Array<EmittedMinuteBin> = [];
+  for (const [tag, bins] of taggedBins) {
+    for (const bin of bins) {
+      entries.push(tag ? { provider, account_tag: tag, bin } : { provider, bin });
+    }
+  }
+  if (entries.length <= MAX_EMITTED_BINS) return entries;
+  entries.sort((a, b) => a.bin.minute_utc.localeCompare(b.bin.minute_utc));
+  return entries.slice(entries.length - MAX_EMITTED_BINS);
 }
 
 function afterCutoff(scan: ProviderScanResult, state: CliState) {
@@ -447,6 +489,17 @@ function scanCursors(state: CliState) {
 
 function activeStreams(state: CliState, targets: Set<Provider>, local: readonly Provider[]) {
   return new Set((state.v2_streams ?? []).filter(p => !targets.has(p) || local.includes(p)));
+}
+
+function preservedActiveTags(state: CliState, targets: Set<Provider>, local: readonly Provider[]) {
+  const activeTags: Record<string, ActiveAccountTag> = {};
+  for (const provider of PROVIDERS) {
+    const active = state.active_account_tags?.[provider];
+    if (active && (!targets.has(provider) || local.includes(provider))) {
+      activeTags[provider] = active;
+    }
+  }
+  return activeTags;
 }
 
 export async function scanLocalProviders(options: ScanLocalOptions): Promise<FullLocalScanResult> {
@@ -496,23 +549,25 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
 
   const newlyBuilt: Array<UploadEntry> = [];
   const lastQuota = { ...state.last_quota_ms };
+  const nextActiveTags = preservedActiveTags(state, targetSet, local);
   for (const scan of scans) {
     for (const q of scan.quotas) lastQuota[q.provider] = Math.max(lastQuota[q.provider] ?? 0, q.timestamp_ms);
     const built = collectProvider(scan, state, config, nowMs, streams.has(scan.provider));
-    if (built.reports.length > 0) streams.add(scan.provider);
-    for (const item of built.reports) {
-      newlyBuilt.push(item);
-      pendingReports.push(item);
-    }
-    for (const anchor of built.heldQuotas) nextAnchors.push(toStoredAnchor(anchor));
-    for (const turn of built.heldTurns) nextPendingTurns.push(turn);
-    for (const bin of built.emittedBins) nextEmittedBins.push({ provider: scan.provider, bin });
+    if (built.reports.some(item => !item.payload.account_tag)) streams.add(scan.provider);
+    if (built.activeAccountTag) nextActiveTags[scan.provider] = built.activeAccountTag;
+    else delete nextActiveTags[scan.provider];
+    newlyBuilt.push(...built.reports);
+    pendingReports.push(...built.reports);
+    nextAnchors.push(...built.heldQuotas.map(toStoredAnchor));
+    nextPendingTurns.push(...built.heldTurns);
+    nextEmittedBins.push(...capProviderEmittedBins(scan.provider, built.taggedEmittedBins));
   }
 
   const bounded = boundPendingQueues(state.pending_uploads, pendingReports, [...streams].sort());
 
-  const nextState: CliState = {
-    ...state,
+  const { active_account_tags: _prevActiveTags, ...baseState } = state;
+  const coreState: CliState = {
+    ...baseState,
     last_quota_ms: lastQuota,
     version: 1,
     cursors: [...cursors.values()],
@@ -527,6 +582,9 @@ export async function scanLocalProviders(options: ScanLocalOptions): Promise<Ful
     emitted_bins: nextEmittedBins,
     last_sync_at: formatUtcIso(),
   };
+  const nextState: CliState = Object.keys(nextActiveTags).length > 0
+    ? { ...coreState, active_account_tags: nextActiveTags }
+    : coreState;
 
   const result = { config, state: nextState, scans, reports: newlyBuilt };
   const collected = local.length === targetProviders.length ? result :
@@ -650,7 +708,7 @@ export function previewBursts(entries: ReadonlyArray<UploadEntry>): ReadonlyArra
       bursts.push(payload);
       continue;
     }
-    const id = `${payload.provider}:${payload.machine_id}`;
+    const id = `${payload.provider}:${payload.machine_id}:${payload.account_tag ?? ""}`;
     const stream = streams.get(id) ?? {
       provider: payload.provider,
       machineId: payload.machine_id,

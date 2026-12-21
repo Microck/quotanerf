@@ -48,11 +48,12 @@ import {
 } from "./storage.ts";
 import { loadCatalog } from "./catalog.ts";
 import { costCloseDay, costSeries } from "./model-costs.ts";
+import { countAccountsOnce, loadAccountOwners } from "./account-tags.ts";
 
 const CostCodec = Schema.fromJsonString(Schema.Array(ModelCostDay));
 
 function costKey(version: string, provider: Provider, window: WindowType, now: string) {
-  return `cost:v1:${version}:${provider}:${window}:${costCloseDay(now)}`;
+  return `cost:v2:${version}:${provider}:${window}:${costCloseDay(now)}`;
 }
 
 function cachedCosts(cache: CacheStoreInterface, key: string) {
@@ -568,7 +569,7 @@ export const runHourlyAggregation = Effect.fn("Aggregator.runHourlyAggregation")
   // Reuse stored hourly rows older than 48h once v8 has already backfilled this catalog.
   const hasWarmV8 = (yield* readCachedJson(cache, summaryKey(catalog.version), SummaryJsonCodec)) !== null;
 
-  const allBursts = yield* store.queryBursts({ since_bucket_utc: since30d });
+  const allBursts = countAccountsOnce(yield* store.queryBursts({ since_bucket_utc: since30d }), yield* loadAccountOwners());
   const burstsBySlice = groupBySlice(allBursts);
   const summaries: Array<ProviderTierSummary> = [];
   const activeAlerts: Array<NerfAlert> = [];
@@ -869,7 +870,7 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
   const since = shiftIsoHours(nowIso, -rangeDays(params.range) * 24);
   const since30d = shiftIsoHours(nowIso, -30 * 24);
   const costCacheKey = costKey(catalog.version, params.provider, params.windowType, nowIso);
-  const [rows, rawBursts, daily] = yield* Effect.all(
+  const [rows, storedBursts, owners, daily] = yield* Effect.all(
     [
       store.queryHourlyAggregates({
         provider: params.provider,
@@ -884,10 +885,12 @@ export const getTimeseries = Effect.fn("Aggregator.getTimeseries")(function* (pa
         window_type: params.windowType,
         since_bucket_utc: shiftIsoHours(nowIso, -Math.max(30, rangeDays(params.range)) * 24),
       }),
+      loadAccountOwners(),
       cachedCosts(cache, costCacheKey),
     ],
-    { concurrency: 3 },
+    { concurrency: 4 },
   );
+  const rawBursts = countAccountsOnce(storedBursts, owners);
 
   // Weights and votes come from the same 30 days the hourly job reads, at any display range.
   const raw30d = rawBursts.filter(b => b.bucket_utc >= since30d);
@@ -943,12 +946,12 @@ export const getHeatmap = Effect.fn("Aggregator.getHeatmap")(function* (params: 
 
   const store = yield* BurstStore;
   const nowIso = formatUtcIso();
-  const bursts = yield* store.queryBursts({
+  const bursts = countAccountsOnce(yield* store.queryBursts({
     provider: params.provider,
     plan_tier: params.planTier,
     window_type: params.windowType,
     since_bucket_utc: shiftIsoHours(nowIso, -30 * 24),
-  });
+  }), yield* loadAccountOwners());
   const computed = buildPeakOffPeakHeatmap(
     catalog.priced(eligibleReports(bursts, nowIso)),
     params.provider,
@@ -985,7 +988,7 @@ export const buildMethodologyDocument = Effect.fn("Pricing.methodology")(functio
         `report in the last ${TENURE_LOOKBACK_DAYS} days, capped at 1. Only reports received within ` +
         `${ON_TIME_RECEIPT_HOURS}h of their end count toward a paired comparison; later uploads are charted only.`,
       outlier_filter: "3x MAD consistency-scaled per slice",
-      overlap_filter: "exact [start_ts, end_ts] cross-machine interval overlap",
+      overlap_filter: "tagged v2 machines share one quota timeline. Busy overlapping v1 or mixed-version intervals are excluded on both sides.",
     },
     quorum: {
       community_min_contributors: COMMUNITY_QUORUM_CONTRIBUTORS,

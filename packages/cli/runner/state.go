@@ -27,6 +27,8 @@ type Cursor struct {
 	LastTotalCached    int64  `json:"last_total_cached,omitempty"`
 	LastTotalOutput    int64  `json:"last_total_output,omitempty"`
 	LastTotalReasoning int64  `json:"last_total_reasoning,omitempty"`
+	AccountTag         string `json:"account_tag,omitempty"`
+	AccountTagResetMs  int64  `json:"account_tag_reset_ms,omitempty"`
 }
 
 type Watermark struct {
@@ -38,6 +40,7 @@ type Watermark struct {
 }
 
 type Turn struct {
+	AccountTag       string `json:"account_tag,omitempty"`
 	Provider         string `json:"provider"`
 	TimestampMs      int64  `json:"timestamp_ms"`
 	TimestampIso     string `json:"timestamp_iso"`
@@ -62,6 +65,7 @@ type Quota struct {
 	DetectedPlanTier string  `json:"detected_plan_tier,omitempty"`
 	Model            string  `json:"model,omitempty"`
 	CliVersion       string  `json:"cli_version,omitempty"`
+	AccountTag       string  `json:"account_tag,omitempty"`
 }
 
 type Report struct {
@@ -84,6 +88,7 @@ type Report struct {
 	DeltaOutputTokens     int64   `json:"delta_output_tokens"`
 	DeltaReasoningTokens  int64   `json:"delta_reasoning_tokens"`
 	Turns                 int64   `json:"turns"`
+	AccountTag            string  `json:"account_tag,omitempty"`
 }
 
 type Entry struct {
@@ -111,8 +116,14 @@ type proxyCursor struct {
 }
 
 type EmittedMinuteBin struct {
-	Provider string `json:"provider"`
-	Bin      Bin    `json:"bin"`
+	Provider   string `json:"provider"`
+	AccountTag string `json:"account_tag,omitempty"`
+	Bin        Bin    `json:"bin"`
+}
+
+type ActiveAccountTag struct {
+	Tag     string `json:"tag"`
+	ResetMs int64  `json:"reset_ms"`
 }
 
 type State struct {
@@ -136,10 +147,11 @@ type State struct {
 	PendingUploads []Entry `json:"pending_uploads"`
 	// v2 reports. Older collectors drop both fields below, so the next v2 report
 	// restarts the server's burst chain.
-	PendingReports []EntryV2          `json:"pending_reports,omitempty"`
-	V2Streams      []string           `json:"v2_streams,omitempty"`
-	EmittedBins    []EmittedMinuteBin `json:"emitted_bins,omitempty"`
-	LastSyncAt     string             `json:"last_sync_at,omitempty"`
+	PendingReports    []EntryV2                   `json:"pending_reports,omitempty"`
+	V2Streams         []string                    `json:"v2_streams,omitempty"`
+	EmittedBins       []EmittedMinuteBin          `json:"emitted_bins,omitempty"`
+	ActiveAccountTags map[string]ActiveAccountTag `json:"active_account_tags,omitempty"`
+	LastSyncAt        string                      `json:"last_sync_at,omitempty"`
 }
 
 type Config struct {

@@ -95,7 +95,7 @@ func scanSources(p Paths, state *State, proxy bool) ([]Turn, []Quota, map[string
 		quotas = slices.DeleteFunc(quotas, func(q Quota) bool { return q.TimestampMs <= state.LocalSinceMs })
 	}
 
-	if err := pollAgyUsageCli(p.AntigravityQuotaFile); err != nil {
+	if err := pollAgyUsageCliForHome(p.AntigravityQuotaFile, p.HomeDir); err != nil {
 		return nil, nil, nil, err
 	}
 	agyTurns, agyQuotas, err := scanAntigravityLogs(p, cursors, chunkBuf)
@@ -383,6 +383,7 @@ type storedQuotaLine struct {
 	ResetsAt         *string  `json:"resets_at"`
 	Model            string   `json:"model"`
 	CliVersion       string   `json:"cli_version"`
+	AccountTag       string   `json:"account_tag"`
 }
 
 // readStoredQuotaFile incrementally parses QuotaNerf's local quota JSONL log for
@@ -430,6 +431,7 @@ func readStoredQuotaFile(provider, quotaFilePath string, cursors *cursorStore, c
 			Model:            q.Model,
 			CliVersion:       q.CliVersion,
 			DetectedPlanTier: q.DetectedPlanTier,
+			AccountTag:       validAccountTag(q.AccountTag),
 		})
 	})
 	if err != nil {

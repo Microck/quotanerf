@@ -2,6 +2,7 @@ import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { Option, Schema } from "effect";
 import {
+  ACCOUNT_TAG_PATTERN,
   formatUtcIso,
   WindowType,
   PlanTier,
@@ -17,6 +18,7 @@ import { assertPathNotCredential } from "../paths.ts";
  * Prompts, replies, tool arguments, and file paths are never stored in memory.
  */
 export interface TokenTurnEvent {
+  readonly account_tag?: string;
   readonly provider: Provider;
   readonly timestamp_ms: number;
   readonly timestamp_iso: string;
@@ -44,6 +46,8 @@ export interface QuotaSnapshotEvent {
   readonly detected_plan_tier?: PlanTier | undefined;
   readonly model?: string | undefined;
   readonly cli_version?: string | undefined;
+  /** See account-tag.ts. Never the raw identifier. */
+  readonly account_tag?: string | undefined;
 }
 
 export interface ProviderScanResult {
@@ -79,6 +83,7 @@ const StoredQuotaLine = Schema.Struct({
   resets_at: Schema.String,
   model: Schema.optionalKey(Schema.String),
   cli_version: Schema.optionalKey(Schema.String),
+  account_tag: Schema.optionalKey(Schema.String),
 });
 const StoredQuotaLineJson = Schema.fromJsonString(StoredQuotaLine);
 
@@ -195,6 +200,7 @@ export async function readStoredQuotaFile(
           model: q.model,
           cli_version: q.cli_version,
           detected_plan_tier: q.detected_plan_tier,
+          account_tag: q.account_tag !== undefined && ACCOUNT_TAG_PATTERN.test(q.account_tag) ? q.account_tag : undefined,
         });
       },
     });

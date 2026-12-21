@@ -4,6 +4,7 @@ import { Option, Schema } from "effect";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { formatUtcIso, type PlanTier } from "@quotanerf/shared";
+import { accountTag, claudeAccountIdentifier } from "../account-tag.ts";
 import type { ClaudeMessageWatermark, FileCursor } from "../config.ts";
 import { assertPathNotCredential } from "../paths.ts";
 import {
@@ -51,12 +52,30 @@ const ClaudeStatus = Schema.fromJsonString(Schema.Struct({
   loggedIn: Schema.Boolean,
   subscriptionType: Schema.optionalKey(Schema.NullOr(Schema.String)),
   planTier: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  orgId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  email: Schema.optionalKey(Schema.NullOr(Schema.String)),
 }));
 
 function signedInSubscription(text: string) {
   const decoded = Schema.decodeUnknownOption(ClaudeStatus)(text);
   if (Option.isNone(decoded) || !decoded.value.loggedIn) return undefined;
   return { subscription: decoded.value.subscriptionType?.toLowerCase(), planTier: decoded.value.planTier };
+}
+
+/**
+ * The user identifier behind Claude's account tag, kept in memory only. Undefined when
+ * signed out. See claudeAccountIdentifier for why Team seats add the email.
+ */
+export function claudeIdentifierFromStatus(text: string | undefined): ReadonlyArray<string | undefined> | undefined {
+  const decoded = Schema.decodeUnknownOption(ClaudeStatus)(text ?? "");
+  if (Option.isNone(decoded) || !decoded.value.loggedIn) return undefined;
+  const { subscriptionType, orgId, email } = decoded.value;
+  return claudeAccountIdentifier(subscriptionType, orgId, email);
+}
+
+export function claudeAccountTag(statusText: string | undefined, weeklyResetIso: string | undefined): string | undefined {
+  const identifier = claudeIdentifierFromStatus(statusText);
+  return identifier === undefined ? undefined : accountTag("claude", weeklyResetIso, identifier);
 }
 
 // Team seats report subscriptionType "team" with planTier "other" for both Standard
@@ -112,7 +131,7 @@ export async function queryClaude(args: string[], timeout: number) {
   }
 }
 
-async function readClaudeStatus(): Promise<string | undefined> {
+export async function readClaudeStatus(): Promise<string | undefined> {
   try {
     const { stdout } = await queryClaude(["auth", "status", "--json"], 3000);
     return stdout;
@@ -193,6 +212,7 @@ export async function recordClaudeStatusLineSnapshot(
   quotaFilePath: string,
   nowDate?: Date,
   readPlan?: () => Promise<PlanTier | undefined>,
+  readIdentifier?: () => Promise<ReadonlyArray<string | undefined> | undefined>,
 ): Promise<number> {
   assertPathNotCredential(quotaFilePath);
   const decoded = Schema.decodeUnknownOption(ClaudeStatusLineJson)(stdinJson);
@@ -204,6 +224,12 @@ export async function recordClaudeStatusLineSnapshot(
 
   const ts = formatUtcIso(nowDate ?? new Date());
   const plan = await readPlan?.();
+  const identifier = await readIdentifier?.();
+  const weekly = limits.seven_day;
+  // Both windows carry the tag of the weekly window, the only one that rotates it.
+  const tag = identifier === undefined || !weekly || !(weekly.resets_at > 0)
+    ? undefined
+    : accountTag("claude", unixSecondsToIsoUtc(weekly.resets_at), identifier);
   const model = normalizeModelId(data.model?.id);
   const cliVersion = normalizeCliVersion(data.version);
   const lines: Array<string> = [];
@@ -222,6 +248,7 @@ export async function recordClaudeStatusLineSnapshot(
           model,
           cli_version: cliVersion,
           detected_plan_tier: plan,
+          account_tag: tag,
         }),
       );
     }
@@ -236,18 +263,63 @@ export async function recordClaudeStatusLineSnapshot(
 export interface StatusLineInstallResult {
   readonly installed: boolean;
   readonly previousCommand?: string | undefined;
+  /** True when an older QuotaNerf status line was rewritten to the installed runner. */
+  readonly migrated?: boolean;
 }
 
-const QUOTANERF_HOOK_MARKER = "quotanerf hook claude-statusline";
+/** Status line commands written by QuotaNerf 0.1.23 and earlier, resolved from npm on every refresh. */
+const LEGACY_HOOK_MARKER = /\bquotanerf(?:@\S+)?\s+hook\s+claude-statusline\b/;
+const LOCAL_HOOK_MARKER = /\bquotanerf-sync(?:\.exe)?(?:['"]|\s|$).*--claude-status(?:\s|$)/;
+const QUOTED = String.raw`'(?:[^']|'\\'')*'`;
+const LOCAL_HOOK = new RegExp(`^(${QUOTED}) --claude-status((?: ${QUOTED})*)(?: --chain (${QUOTED}))?$`);
+const LEGACY_HOOK = new RegExp(`^npx --yes quotanerf hook claude-statusline(?: --chain (${QUOTED}))?$`);
+
+function shellQuote(value: string): string {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+function shellUnquote(quoted: string): string {
+  return quoted.slice(1, -1).replaceAll("'\\''", "'");
+}
 
 /**
- * Add QuotaNerf's lightweight statusLine wrapper to ~/.claude/settings.json while
- * preserving any existing user statusLine command via --chain.
+ * The Claude Code status line runs the installed runner's --claude-status mode, like the
+ * Antigravity hook. It never resolves a package from the network. Claude Code runs status
+ * line commands through a POSIX shell, so arguments use single quotes.
  */
-export async function installClaudeStatusLineHook(
-  settingsFilePath: string,
-  saveOriginal?: (command: string | undefined) => Promise<void>,
-): Promise<StatusLineInstallResult> {
+export function claudeStatusLineCommand(runnerArgv: ReadonlyArray<string>, chain?: string): string {
+  const [runner, ...dirs] = runnerArgv;
+  if (runner === undefined) throw new Error("Missing QuotaNerf runner path.");
+  const chained = chain === undefined ? [] : ["--chain", shellQuote(chain)];
+  return [shellQuote(runner), "--claude-status", ...dirs.map(shellQuote), ...chained].join(" ");
+}
+
+export interface ClaudeStatusLineHook {
+  /** local: the installed runner. npx: an older hook that npm resolves on every refresh. */
+  kind: "local" | "npx";
+  runner?: string;
+  /** The user's own status line command that QuotaNerf forwards input to. */
+  chain?: string;
+}
+
+/** Recognize the exact status line commands QuotaNerf writes. */
+export function parseClaudeStatusLineHook(command: string): ClaudeStatusLineHook | undefined {
+  const local = LOCAL_HOOK.exec(command);
+  const legacy = local === null ? LEGACY_HOOK.exec(command) : null;
+  const runner = local?.[1];
+  const chain = local === null ? legacy?.[1] : local[3];
+  if (local === null && legacy === null) return undefined;
+  const hook: ClaudeStatusLineHook = { kind: runner === undefined ? "npx" : "local" };
+  if (runner !== undefined) hook.runner = shellUnquote(runner);
+  if (chain !== undefined) hook.chain = shellUnquote(chain);
+  return hook;
+}
+
+function isCustomQuotaNerfStatusLine(command: string): boolean {
+  return LEGACY_HOOK_MARKER.test(command) || LOCAL_HOOK_MARKER.test(command);
+}
+
+async function readClaudeSettings(settingsFilePath: string) {
   assertPathNotCredential(settingsFilePath);
   let rawText = "{}";
   try {
@@ -255,34 +327,58 @@ export async function installClaudeStatusLineHook(
   } catch (error) {
     if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
   }
-
   const rawMap = Schema.decodeUnknownOption(SettingsRecordJson)(rawText);
   if (Option.isNone(rawMap)) throw new Error("Claude settings contain invalid JSON. Fix settings.json before installing the status line.");
-  const baseObj = rawMap.value;
-  const parsedSettings = Schema.decodeUnknownOption(ClaudeSettings)(baseObj);
+  const parsedSettings = Schema.decodeUnknownOption(ClaudeSettings)(rawMap.value);
   if (Option.isNone(parsedSettings)) throw new Error("Cannot safely update the existing Claude status line.");
-  const existingCmd = parsedSettings.value.statusLine?.command;
-  if (existingCmd !== undefined && existingCmd.includes(QUOTANERF_HOOK_MARKER)) {
-    return { installed: true, previousCommand: undefined };
-  }
+  return { raw: rawMap.value, settings: parsedSettings.value };
+}
 
-  const nextObj = { ...baseObj };
-  const escapedPrev = existingCmd !== undefined ? existingCmd.replace(/'/g, "'\\''") : undefined;
-  const wrappedCommand =
-    escapedPrev !== undefined
-      ? `npx --yes quotanerf hook claude-statusline --chain '${escapedPrev}'`
-      : "npx --yes quotanerf hook claude-statusline";
+export async function canInstallClaudeHook(settingsFilePath: string): Promise<boolean> {
+  const command = (await readClaudeSettings(settingsFilePath)).settings.statusLine?.command;
+  return command === undefined || parseClaudeStatusLineHook(command) !== undefined || !isCustomQuotaNerfStatusLine(command);
+}
 
+/** The QuotaNerf status line currently configured for Claude Code, if any. */
+export async function readClaudeStatusLineHook(
+  settingsFilePath: string,
+): Promise<ClaudeStatusLineHook | { readonly kind: "custom" } | undefined> {
+  const command = await readClaudeSettings(settingsFilePath)
+    .then(({ settings }) => settings.statusLine?.command, () => undefined);
+  if (command === undefined) return undefined;
+  return parseClaudeStatusLineHook(command) ?? (isCustomQuotaNerfStatusLine(command) ? { kind: "custom" } : undefined);
+}
+
+/**
+ * Point ~/.claude/settings.json at the installed runner's status line mode while
+ * preserving any existing user statusLine command via --chain. An older npx hook
+ * is rewritten in place and keeps its chained command.
+ */
+export async function installClaudeStatusLineHook(
+  settingsFilePath: string,
+  runnerArgv: ReadonlyArray<string>,
+  saveOriginal?: (command: string | undefined) => Promise<void>,
+): Promise<StatusLineInstallResult> {
+  const { raw, settings } = await readClaudeSettings(settingsFilePath);
+  const existingCmd = settings.statusLine?.command;
+  const existingHook = existingCmd === undefined ? undefined : parseClaudeStatusLineHook(existingCmd);
+  // A hand-edited QuotaNerf command: neither chain it nor guess the user's original.
+  if (existingHook === undefined && existingCmd !== undefined && isCustomQuotaNerfStatusLine(existingCmd)) return { installed: false };
+  const original = existingHook === undefined ? existingCmd : existingHook.chain;
+  const command = claudeStatusLineCommand(runnerArgv, original);
+  if (existingCmd === command) return { installed: true, previousCommand: undefined };
+
+  const nextObj = { ...raw };
   nextObj["statusLine"] = {
-    ...parsedSettings.value.statusLine,
+    ...settings.statusLine,
     type: "command",
-    command: wrappedCommand,
+    command,
   };
 
-  await saveOriginal?.(existingCmd);
+  await saveOriginal?.(original);
   await mkdir(path.dirname(settingsFilePath), { recursive: true });
   await writeFile(settingsFilePath, JSON.stringify(nextObj, null, 2) + "\n", "utf8");
-  return { installed: true, previousCommand: existingCmd };
+  return { installed: true, previousCommand: original, migrated: existingHook !== undefined };
 }
 
 export async function removeClaudeStatusLineHook(
@@ -303,13 +399,14 @@ export async function removeClaudeStatusLineHook(
   const parsedSettings = Schema.decodeUnknownOption(ClaudeSettings)(rawMap.value);
   if (Option.isNone(parsedSettings)) return false;
   const currentCmd = parsedSettings.value.statusLine?.command;
-  if (currentCmd === undefined || !currentCmd.includes(QUOTANERF_HOOK_MARKER)) {
+  if (currentCmd === undefined || parseClaudeStatusLineHook(currentCmd) === undefined) {
     return false;
   }
 
   const nextObj = { ...rawMap.value };
-  if (originalCommand !== undefined && originalCommand.trim().length > 0) {
-    nextObj["statusLine"] = { ...parsedSettings.value.statusLine, command: originalCommand };
+  const restore = originalCommand ?? parseClaudeStatusLineHook(currentCmd)?.chain;
+  if (restore !== undefined && restore.trim().length > 0) {
+    nextObj["statusLine"] = { ...parsedSettings.value.statusLine, command: restore };
   } else {
     delete nextObj["statusLine"];
   }

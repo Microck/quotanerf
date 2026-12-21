@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { resolveTokenPrices, type StoredBurst } from "@quotanerf/shared";
+import { accountOwners, countAccountsOnce } from "../src/services/account-tags.ts";
 import { eligibleReports } from "../src/services/aggregator.ts";
 import { costSeries } from "../src/services/model-costs.ts";
 
@@ -31,6 +32,11 @@ describe("daily model costs", () => {
     const series = costSeries([rows, other], end, resolveTokenPrices, eligibleReports);
     expect(series[0]!.costs[0]!.pct_per_1m).toBeCloseTo(10, 0);
     expect(series[0]!.costs[1]!.pct_per_1m).toBeCloseTo(6, 0);
+    const codexRate = resolveTokenPrices("codex", "gpt-5.3-codex")!.inputPer1M;
+    const miniRate = resolveTokenPrices("codex", "gpt-5.4-mini")!.inputPer1M;
+    expect(series[0]!.costs[0]!.implied_window_usd).toBeCloseTo((100 * codexRate) / series[0]!.costs[0]!.pct_per_1m, 4);
+    expect(series[0]!.costs[1]!.implied_window_usd).toBeCloseTo((100 * miniRate) / series[0]!.costs[1]!.pct_per_1m, 4);
+    expect(series[1]!.costs[0]!.implied_window_usd! / series[0]!.costs[0]!.implied_window_usd!).toBeCloseTo(2, 1);
     expect(series[1]!.plan_multiplier / series[0]!.plan_multiplier).toBeCloseTo(0.5);
     expect(series[0]!.changes).toBeNull();
     expect(JSON.stringify(series)).not.toContain("private-");
@@ -139,5 +145,16 @@ describe("daily model costs", () => {
     const latest = run(rows);
     expect(latest.changes?.background_share).not.toBeNull();
     expect(latest.changes!.background_share!).toBeLessThan(0.4);
+  });
+  it("counts multi-machine installations sharing an account_tag as one contributor", () => {
+    const sharedTag = "a".repeat(64);
+    const tagged = history(0)
+      .filter((r) => Number(r.contributor_hash.slice(8)) < 6)
+      .map((r) => ({ ...r, account_tag: sharedTag }));
+    const owners = accountOwners(
+      tagged.map((r) => ({ account_tag: sharedTag, contributor_hash: r.contributor_hash, first_seen: r.received_at })),
+    );
+    expect(run(tagged)).toBeDefined();
+    expect(run(countAccountsOnce(tagged, owners))).toBeUndefined();
   });
 });

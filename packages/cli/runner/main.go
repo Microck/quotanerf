@@ -33,6 +33,9 @@ func (r Report) valid() bool {
 	if r.SchemaVersion != 1 || !modelPattern.MatchString(r.Model) || !versionPattern.MatchString(r.CliVersion) || !machinePattern.MatchString(r.MachineID) {
 		return false
 	}
+	if r.AccountTag != "" && !accountTagPattern.MatchString(r.AccountTag) {
+		return false
+	}
 	if !slices.Contains(providerPlans[r.Provider], r.PlanTier) ||
 		!slices.Contains([]string{"none", "low", "medium", "high", "xhigh", "unknown"}, r.ReasoningEffort) ||
 		(r.WindowType != "5h" && r.WindowType != "7d") {
@@ -153,7 +156,7 @@ func (s *State) deliver(endpoint, token, statePath, logPath string) error {
 	for _, item := range s.PendingReports {
 		if item.Payload.valid() {
 			validReports = append(validReports, item)
-		} else if item.Payload.Provider != "" {
+		} else if item.Payload.Provider != "" && item.Payload.AccountTag == "" {
 			droppedProviders[item.Payload.Provider] = true
 		}
 	}
@@ -314,6 +317,7 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 		s.PendingReports = []EntryV2{}
 		s.V2Streams = []string{}
 		s.EmittedBins = nil
+		s.ActiveAccountTags = nil
 		s.Proxy = nil
 		s.ProxyError = ""
 		return s.save(statePath)
@@ -332,6 +336,11 @@ func collectUsage(conf, data string, paths Paths, c Config) error {
 		// Local Codex and Claude data resumes after a gap, so their server chains restart.
 		s.V2Streams = slices.DeleteFunc(s.V2Streams, func(p string) bool { return p != "antigravity" })
 		s.EmittedBins = slices.DeleteFunc(s.EmittedBins, func(b EmittedMinuteBin) bool { return b.Provider != "antigravity" })
+		if active, ok := s.ActiveAccountTags["antigravity"]; ok {
+			s.ActiveAccountTags = map[string]ActiveAccountTag{"antigravity": active}
+		} else {
+			s.ActiveAccountTags = nil
+		}
 	}
 	s.collectReports(c, turns, quotas, time.Now().UnixMilli())
 	s.ProxyError = ""
@@ -368,6 +377,10 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--claude-status" {
+		claudeStatusHook(os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--agy-status" {

@@ -2,6 +2,11 @@ import { useState } from "react";
 import type { ModelCostDay } from "@quotanerf/shared";
 
 const pct = (v: number) => Number(v.toPrecision(3)) + "%";
+const usd = (v: number | null) => {
+  if (v === null || !Number.isFinite(v)) return "—";
+  if (v >= 100) return "$" + Math.round(v).toLocaleString("en-US");
+  return "$" + Number(v.toPrecision(3));
+};
 
 export function ModelCosts({ days }: { days: readonly ModelCostDay[] }) {
   const [selected, setSelected] = useState("");
@@ -18,12 +23,24 @@ export function ModelCosts({ days }: { days: readonly ModelCostDay[] }) {
   const active = cells.has(selected) ? selected : cells.keys().next().value;
   const series = active ? cells.get(active)! : [];
   const max = Math.max(0, ...series.map((p) => p.cost.high));
+  const pricedLatest = latest.costs.filter(
+    (c): c is ModelCostDay["costs"][number] & { implied_window_usd: number } =>
+      !c.weak && c.implied_window_usd !== null && c.implied_window_usd > 0,
+  );
+  const byValue = [...pricedLatest].sort((a, b) => a.implied_window_usd - b.implied_window_usd);
+  const lowestValue = byValue[0];
+  const highestValue = byValue.at(-1);
+  const valueSpread =
+    lowestValue && highestValue && lowestValue !== highestValue
+      ? highestValue.implied_window_usd / lowestValue.implied_window_usd
+      : null;
+
   return (
     <section className="my-4 text-[13px]">
       <h3 className="font-semibold">Model costs · experimental</h3>
       <p>
-        Share of this window per 1M tokens. Select a row for daily estimates and uncertainty ranges. * Weak
-        evidence.
+        Share of this window per 1M tokens and implied API value per full window (100%). Select a row for daily
+        estimates and uncertainty ranges. * Weak evidence.
       </p>
       {cells.size > 0 && (
         <div className="overflow-x-auto">
@@ -34,6 +51,7 @@ export function ModelCosts({ days }: { days: readonly ModelCostDay[] }) {
                 <th>Last UTC day</th>
                 <th>Cost</th>
                 <th>Range</th>
+                <th>API $ / 100%</th>
               </tr>
             </thead>
             <tbody>
@@ -59,11 +77,22 @@ export function ModelCosts({ days }: { days: readonly ModelCostDay[] }) {
                     <td>
                       {pct(cost.low)}–{pct(cost.high)}
                     </td>
+                    <td>
+                      {usd(cost.implied_window_usd)}
+                      {cost.weak && cost.implied_window_usd !== null && "*"}
+                    </td>
                   </tr>
                 );
               })}
             </tbody>
           </table>
+          {valueSpread !== null && valueSpread >= 1.15 && lowestValue && highestValue && (
+            <p className="mt-1">
+              Relative subsidy on {latest.day}: {highestValue.model} / {highestValue.token} (
+              {usd(highestValue.implied_window_usd)}) delivers {valueSpread.toFixed(1)}x more API value per full window
+              than {lowestValue.model} / {lowestValue.token} ({usd(lowestValue.implied_window_usd)}).
+            </p>
+          )}
           <h4 className="mt-3 font-semibold">{active} · daily cost</h4>
           <div className="max-h-64 overflow-auto">
             <table className="my-2 w-full text-left tabular-nums">
@@ -72,6 +101,7 @@ export function ModelCosts({ days }: { days: readonly ModelCostDay[] }) {
                   <th>UTC</th>
                   <th>Cost</th>
                   <th>Range</th>
+                  <th>API $ / 100%</th>
                   <th>0 – {pct(max)}</th>
                 </tr>
               </thead>
@@ -85,6 +115,10 @@ export function ModelCosts({ days }: { days: readonly ModelCostDay[] }) {
                     </td>
                     <td>
                       {pct(cost.low)}–{pct(cost.high)}
+                    </td>
+                    <td>
+                      {usd(cost.implied_window_usd)}
+                      {cost.weak && cost.implied_window_usd !== null && "*"}
                     </td>
                     <td className="w-1/4">
                       <div className="relative h-3 bg-current/5">

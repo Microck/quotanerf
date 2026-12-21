@@ -70,6 +70,16 @@ export function d1BurstStoreLayer(
               Effect.provide(runtime),
               Effect.map((res) => Number(res.meta.changes ?? 0)),
             ),
+        batch: (statements) =>
+          statements.length === 0
+            ? Effect.void
+            : db
+                .batch(statements.map((stmt) => db.prepare(stmt.sql).bind(...stmt.binds)))
+                .pipe(
+                  Effect.provide(runtime),
+                  Effect.asVoid,
+                  Effect.mapError((err) => new StorageError({ operation: "d1.batch", message: String(err) })),
+                ),
       };
 
       return createSqlBurstStore(executor);
