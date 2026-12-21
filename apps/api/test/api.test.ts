@@ -832,19 +832,62 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       storedRun("d-now", "d", "2026-12-15T05:00:00Z", 5, 192_000), // -40%, 11h ago
       storedRun("e-now", "e", "2026-12-15T03:00:00Z", 5, 160_000), // -50%, 13h ago
     ];
-    // With only 3 matched installations, % is hidden while Now $ still renders.
+    const tenure = ids.flatMap((id) =>
+      [6, 7, 8, 9, 10].map((day) => storedRun(`${id}-h${day}`, id, `2026-12-${String(day).padStart(2, "0")}T10:00:00Z`, 2, 128_000)),
+    );
+    // With only 3 matched established installations, % is hidden while Now $ still renders.
     const thinBursts = [...baseline.slice(0, 6), ...recent.slice(0, 3)];
-    const thin = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights(thinBursts, nowIso), thinBursts, thinBursts, null, nowIso);
+    const thin = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights([...tenure, ...thinBursts], nowIso), thinBursts, thinBursts, null, nowIso);
     expect(thin.delta_vs_7d_pct).toBeNull();
     expect(thin.baseline_7d_usd).toBeNull();
     expect(thin.latest_community_q25_usd).not.toBeNull();
 
-    // With 5 matched installations, 1 in 6h widens to 24h and all 5 count: median -40%.
+    // With 5 matched established installations, 1 in 6h widens to 24h and all 5 count: median -40%.
     const bursts = [...baseline, ...recent];
-    const summary = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights(bursts, nowIso), bursts, bursts, null, nowIso);
+    const summary = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights([...tenure, ...bursts], nowIso), bursts, bursts, null, nowIso);
     expect(summary.delta_vs_7d_pct).toBe(-40);
     expect(summary.baseline_7d_usd).toBeCloseTo(16, 0);
     expect(summary.latest_community_q25_usd!).toBeCloseTo(summary.baseline_7d_usd! * 0.6, 1);
+
+    // 5 day-2 installations have total weight 5/6 (< 5) and cannot unlock the headline %.
+    const day2 = ["n1", "n2", "n3", "n4", "n5"].flatMap((id) => [
+      storedRun(`${id}-1`, id, "2026-12-14T10:00:00Z", 2, 128_000),
+      storedRun(`${id}-2`, id, "2026-12-15T14:00:00Z", 5, 160_000),
+    ]);
+    const day2Summary = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights(day2, nowIso), day2, day2, null, nowIso);
+    expect(day2Summary.delta_vs_7d_pct).toBeNull();
+
+    // 10 day-2 installations inside 6h have weight 10/6 (< 10), so the 24h window stays open for established reporters.
+    const sybil6h = Array.from({ length: 10 }, (_, i) => [
+      storedRun(`s${i}-1`, `s${i}`, "2026-12-14T10:00:00Z", 2, 128_000),
+      storedRun(`s${i}-2`, `s${i}`, "2026-12-15T15:00:00Z", 2, 128_000),
+    ]).flat();
+    const combined = [...bursts, ...sybil6h];
+    const combinedWeights = reporterWeights([...tenure, ...combined], nowIso);
+    const widened = buildProviderTierSummary("codex", "plus_20", "5h", combinedWeights, combined, combined, null, nowIso);
+    expect(widened.delta_vs_7d_pct).toBe(-40);
+  });
+
+  it("keeps exact-hour Z buckets when nowIso has .000Z and denies tenure to quarantined copies", async () => {
+    const exactHour = storedRun("curr", "solo", "2026-12-15T14:00:00Z", 2, 128_000);
+    expect(eligibleReports([exactHour], "2026-12-15T14:00:00.000Z").map((r) => r.id)).toEqual(["curr"]);
+
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    try {
+      const nowIso = "2026-12-20T16:00:00Z";
+      // Six installations sending identical copied bursts across 8 days get quarantined before tenure is computed.
+      const copiers = ["c1", "c2", "c3", "c4", "c5", "c6"];
+      insertStoredRuns(sqlite, copiers.flatMap((id) => [
+        ...[12, 13, 14, 15, 16, 17, 18, 19].map((day) => timedRun(id, `2026-12-${day}T10:00:00Z`, 0, 128_000)),
+        timedRun(id, "2026-12-20T13:00:00Z", 0, 89_600),
+      ]));
+      const agg = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      expect(agg.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")).toBeUndefined();
+      expect(agg.summaryPayload.active_alerts).toHaveLength(0);
+    } finally {
+      sqlite.close();
+    }
   });
 
   it("keeps fresh keys with a backdated baseline on the chart but out of the headline and alerts", async () => {
