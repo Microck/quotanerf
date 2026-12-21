@@ -1,0 +1,152 @@
+name: Release
+
+# Builds, tests and publishes a tagged CLI version. The tag must be
+# v<packages/cli/package.json version> on a commit reachable from main.
+# The update channel is still signed offline: see docs/collector-releases.md.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # Go is pinned by the toolchain directive in packages/cli/runner/go.mod.
+  NODE_VERSION: 24.22.3
+
+jobs:
+  build:
+    # No OIDC token here: this job runs dependency install scripts.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag
+        id: version
+        run: |
+          version=$(node -p 'require("./packages/cli/package.json").version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match packages/cli/package.json version $version"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: packages/cli/runner/go.mod
+          cache: false
+      # pnpm version comes from packageManager in package.json.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm build
+      - run: go test ./...
+        working-directory: packages/cli/runner
+      - run: pnpm test
+      - name: Pack the CLI
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          (cd packages/cli && pnpm pack --pack-destination "$RUNNER_TEMP/release")
+          cd "$RUNNER_TEMP/release"
+          tar -xzf "quotanerf-$VERSION.tgz"
+          mv package/dist/sync-* .
+          rm -rf package
+          sha256sum sync-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Rebuild the collectors from a clean source tree
+        run: |
+          src="$RUNNER_TEMP/rebuild"
+          mkdir -p "$src"
+          git archive "$GITHUB_SHA" | tar -x -C "$src"
+          node "$src/packages/cli/build-runner.mjs" --all
+          cd "$src/packages/cli/dist"
+          sha256sum -c "$RUNNER_TEMP/release/SHA256SUMS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    # Restrict npm trusted publishing to this environment and protect it.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Check the artifacts
+        working-directory: release
+        run: sha256sum -c SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release/sync-*
+            release/quotanerf-*.tgz
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+      - name: Check npm package integrity
+        id: npm
+        working-directory: release
+        run: |
+          integrity="sha512-$(openssl dgst -sha512 -binary "quotanerf-$VERSION.tgz" | base64 -w0)"
+          if ! published=$(npm view "quotanerf@$VERSION" dist.integrity 2>"$RUNNER_TEMP/npm-view.log"); then
+            grep -q 'code E404' "$RUNNER_TEMP/npm-view.log" || { cat "$RUNNER_TEMP/npm-view.log" >&2; exit 1; }
+            published=""
+          fi
+          if [ -n "$published" ] && [ "$published" != "$integrity" ]; then
+            echo "::error::npm already has quotanerf@$VERSION with different contents"
+            exit 1
+          fi
+          if [ -z "$published" ]; then echo "publish=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Create a draft GitHub release
+        working-directory: release
+        run: |
+          if draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft); then
+            if [ "$draft" != true ]; then
+              echo "::error::Refusing to overwrite an existing published release"
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber sync-* SHA256SUMS "quotanerf-$VERSION.tgz"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "$GITHUB_REF_NAME" \
+              --notes "Collectors built by this workflow from $GITHUB_SHA. Verify them with the steps in the README (Verify your install)." \
+              sync-* SHA256SUMS "quotanerf-$VERSION.tgz"
+          fi
+      - name: Publish to npm with provenance
+        if: steps.npm.outputs.publish == 'true'
+        working-directory: release
+        run: npm publish "./quotanerf-$VERSION.tgz" --access public --provenance --ignore-scripts
+      - name: Publish the GitHub release
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest

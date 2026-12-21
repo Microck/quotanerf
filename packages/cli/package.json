@@ -3,6 +3,11 @@
   "version": "0.1.23",
   "description": "Privacy-first AI subscription quota and silent-nerf tracker CLI",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Microck/quotanerf.git",
+    "directory": "packages/cli"
+  },
   "type": "module",
   "bin": {
     "quotanerf": "./dist/bin.mjs"

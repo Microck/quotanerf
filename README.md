@@ -100,6 +100,25 @@ quotanerf detects codex and claude pro, max 5x and max 20x plans per account. fo
 
 the same report fields leave the machine when sharing is enabled. the proxy url, management key, account identifiers and raw responses stay local. all accounts use the install's existing id and signing key.
 
+## verify your install
+
+new versions are built, tested and published by the [release workflow](.github/workflows/release.yml) from a tagged commit. the version page on npm shows a provenance section that links to that commit and workflow run. the [GitHub releases](https://github.com/Microck/quotanerf/releases) carry the six collectors and their `SHA256SUMS`.
+
+check that the npm package came from that workflow and that its collectors match the release. `gh attestation verify` needs the [GitHub CLI](https://cli.github.com) signed in:
+
+```sh
+VERSION=0.1.24 # the version you want to check
+npm pack "quotanerf@$VERSION"
+gh attestation verify "quotanerf-$VERSION.tgz" --repo Microck/quotanerf
+gh release download "v$VERSION" --repo Microck/quotanerf --pattern SHA256SUMS
+tar -xzf "quotanerf-$VERSION.tgz"
+(cd package/dist && sha256sum -c ../../SHA256SUMS)
+```
+
+on macos, use `shasum -a 256 -c` instead of `sha256sum -c`. you can check a single collector downloaded from the release the same way, for example `gh attestation verify sync-linux-x64 --repo Microck/quotanerf`.
+
+to check the build itself, [rebuild the collectors](docs/collector-releases.md#rebuilding-a-release) from the tag and compare the checksums. automatic updates install collectors with these checksums, signed with the release key.
+
 ## reading the charts
 
 if the same job used to take 2% of your quota and now takes 3%, you're spending 50% more quota on it. you'd fit about a third fewer of those jobs into a full window.
