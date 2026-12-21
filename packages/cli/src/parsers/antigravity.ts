@@ -263,14 +263,15 @@ async function isExecutableFile(filePath: string): Promise<boolean> {
 
 function windowsPathExts(env: NodeJS.ProcessEnv): ReadonlyArray<string> {
   const raw = env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD";
-  const exts = raw.split(";").map((ext) => ext.trim()).filter((ext) => ext.length > 0);
-  return ["", ...exts];
+  return raw.split(";").map((ext) => ext.trim()).filter((ext) => ext.length > 0);
 }
 
 async function findExecutableOnPath(command: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
   const search = env["PATH"]?.trim();
   if (!search) return undefined;
-  const exts = process.platform === "win32" ? windowsPathExts(env) : [""];
+  const exts = process.platform === "win32"
+    ? (path.extname(command) ? ["", ...windowsPathExts(env)] : windowsPathExts(env))
+    : [""];
   for (const dir of search.split(path.delimiter)) {
     if (!dir) continue;
     for (const ext of exts) {
@@ -290,6 +291,11 @@ async function resolveManagedReleaseDir(homeDir: string): Promise<string | undef
   if (Option.isNone(active) || !/^[a-f0-9]{64}$/.test(active.value.releaseId)) return undefined;
   const dir = path.join(root, "versions", active.value.releaseId);
   assertPathNotCredential(dir);
+  const realRoot = await realpath(root).catch(() => undefined);
+  const realDir = await realpath(dir).catch(() => undefined);
+  if (!realRoot || !realDir || realDir !== path.join(realRoot, "versions", active.value.releaseId)) {
+    return undefined;
+  }
   return dir;
 }
 
@@ -451,7 +457,7 @@ export async function pollAgyUsageCli(
 
   const nowIso = formatUtcIso(nowDate ?? new Date());
   const usageHome = await managedUsageHome(homeDir);
-  const defaultEnv = await agyEnvironment(homeDir);
+  const defaultEnv = process.env;
   const usageEnv = usageHome ? agyUsageEnv(usageHome) : undefined;
   const candidateEnvs = resolved.managed && usageEnv
     ? [usageEnv, defaultEnv]

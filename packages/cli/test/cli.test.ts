@@ -605,6 +605,30 @@ describe("Harness detection", () => {
       expect((await agyStatus())?.source).toBe("data_only");
       await writeFile(path.join(root, "active.json"), JSON.stringify({ releaseId: release }));
 
+      // Symlinked release directory escaping the managed tool root must be rejected.
+      if (process.platform !== "win32") {
+        const escapedDir = await makeTempWorkspace();
+        await copyFile(process.execPath, path.join(escapedDir, exeName));
+        const symlinkRelease = "f".repeat(64);
+        await symlink(escapedDir, path.join(root, "versions", symlinkRelease));
+        await writeFile(path.join(root, "active.json"), JSON.stringify({ releaseId: symlinkRelease }));
+        expect(await resolveAgyCommand(homeDir)).toBeUndefined();
+        expect((await agyStatus())?.source).toBe("data_only");
+
+        // Broken managed binary surfaces its actual path instead of telling users to run a missing PATH command.
+        const brokenRelease = "b".repeat(64);
+        const brokenDir = path.join(root, "versions", brokenRelease);
+        await mkdir(brokenDir, { recursive: true });
+        await writeFile(path.join(brokenDir, "antigravity"), ["#!/bin/sh", "echo broken >&2", "exit 1", ""].join("\n"), { mode: 0o755 });
+        await writeFile(path.join(root, "active.json"), JSON.stringify({ releaseId: brokenRelease }));
+        const brokenStatus = await agyStatus();
+        expect(brokenStatus?.source).toBe("broken");
+        expect(brokenStatus?.notice).toContain(path.join(brokenDir, "antigravity"));
+        expect(brokenStatus?.notice).not.toContain("Run antigravity --version");
+
+        await writeFile(path.join(root, "active.json"), JSON.stringify({ releaseId: release }));
+      }
+
       // Standalone `agy` on PATH takes precedence over the T3-managed binary.
       const standaloneAgy = path.join(homeDir, process.platform === "win32" ? "agy.exe" : "agy");
       await copyFile(process.execPath, standaloneAgy);
@@ -707,7 +731,43 @@ describe("Harness detection", () => {
       const written = await readFile(standaloneQuotaFile, "utf8");
       expect(written.trim().split("\n")).toHaveLength(2);
 
-      // 3. Symlinked usage-home must be rejected.
+      // 3. Fallback to `-p /usage --output-format json` when `usage --json` fails.
+      const fallbackOnlyScript = [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then echo "1.6.1"; exit 0; fi',
+        'if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then exit 1; fi',
+        'if [ "$1" = "-p" ] && [ "$2" = "/usage" ] && [ "$3" = "--output-format" ] && [ "$4" = "json" ]; then',
+        `  if [ "$HOME" = "${usageHome}" ]; then printf '%s\\n' '${sampleUsage}'; exit 0; fi`,
+        "fi",
+        "exit 1",
+        "",
+      ].join("\n");
+      await writeFile(path.join(homeDir, "agy"), fallbackOnlyScript, { mode: 0o755 });
+      const slashQuotaFile = path.join(paths.dataDir, "quota-antigravity-slash.jsonl");
+      const slashReadings = await pollAgyUsageCli(slashQuotaFile, new Date("2026-12-19T12:10:00Z"), homeDir);
+      expect(slashReadings).toHaveLength(2);
+      expect(slashReadings[0]?.used_percent).toBe(25);
+
+      // 4. scanAntigravityLogs falls back to T3 managed settings.json when standalone settings are absent.
+      const managedAcpDir = path.join(profileDir, "antigravity-acp");
+      const convDir = path.join(managedAcpDir, "brain", "conv-1");
+      await mkdir(convDir, { recursive: true });
+      await writeFile(path.join(managedAcpDir, "settings.json"), JSON.stringify({ model: "gemini-3.1-pro-high" }));
+      await writeFile(
+        path.join(convDir, "transcript_full.jsonl"),
+        JSON.stringify({ type: "PLANNER_RESPONSE", created_at: "2026-12-19T12:00:00Z", input_tokens: 1000, output_tokens: 200 }) + "\n",
+      );
+      const scanned = await scanAntigravityLogs({
+        homeDir,
+        brainDir: paths.antigravityBrainDir,
+        settingsFilePath: paths.antigravitySettingsFile,
+        quotaFilePath: paths.antigravityQuotaFile,
+        cursors: new Map(),
+      });
+      expect(scanned.turns).toHaveLength(1);
+      expect(scanned.turns[0]?.model).toBe("gemini-3.1-pro-high");
+
+      // 5. Symlinked usage-home must be rejected.
       const externalDir = await makeTempWorkspace();
       await rm(usageHome, { recursive: true, force: true });
       await symlink(externalDir, usageHome);

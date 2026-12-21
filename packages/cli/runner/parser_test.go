@@ -243,6 +243,26 @@ func TestManagedAgy(t *testing.T) {
 		}
 	}
 
+	// Symlinked release directory escaping the managed tool root must be rejected.
+	if runtime.GOOS != "windows" {
+		escaped := t.TempDir()
+		if err := os.WriteFile(filepath.Join(escaped, "antigravity"), nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+		symID := strings.Repeat("f", 64)
+		if err := os.Symlink(escaped, filepath.Join(root, "versions", symID)); err == nil {
+			if err := os.WriteFile(filepath.Join(root, "active.json"), []byte(`{"releaseId":"`+symID+`"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if got, managed := resolveAgyTarget(home); got != "" || managed {
+				t.Fatalf("symlinked release dir resolved to (%q, %v), want empty", got, managed)
+			}
+			if err := os.WriteFile(filepath.Join(root, "active.json"), []byte(`{"releaseId":"`+id+`"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
 	// Restore valid manifest, then verify standalone `agy` on PATH takes precedence.
 	if err := os.WriteFile(manifestPath, []byte(`{"releaseId":"`+id+`","executable":{"name":"antigravity"}}`), 0600); err != nil {
 		t.Fatal(err)
@@ -389,7 +409,53 @@ exit 1
 		t.Fatalf("unexpected fallback quotas: %+v", fallbackQuotas)
 	}
 
-	// 3. Symlinked usage-home must be rejected.
+	// 3. Fallback to `-p /usage --output-format json` when `usage --json` fails.
+	fallbackScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.6.1"; exit 0; fi
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then exit 1; fi
+if [ "$1" = "-p" ] && [ "$2" = "/usage" ] && [ "$3" = "--output-format" ] && [ "$4" = "json" ]; then
+  if [ "$HOME" = "%s" ]; then printf '%%s\n' '%s'; exit 0; fi
+fi
+exit 1
+`, usageHome, sampleUsage)
+	if err := os.WriteFile(filepath.Join(home, "agy"), []byte(fallbackScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	slashQuotaFile := filepath.Join(home, "data", "quota-antigravity-slash.jsonl")
+	if err := pollAgyUsageCliForHome(slashQuotaFile, home); err != nil {
+		t.Fatalf("slash fallback pollAgyUsageCliForHome failed: %v", err)
+	}
+	slashQuotas, err := readStoredQuotaFile("antigravity", slashQuotaFile, newCursorStore(nil), make([]byte, 8192))
+	if err != nil {
+		t.Fatalf("readStoredQuotaFile failed: %v", err)
+	}
+	if len(slashQuotas) != 2 || slashQuotas[0].UsedPercent != 25 {
+		t.Fatalf("unexpected slash fallback quotas: %+v", slashQuotas)
+	}
+
+	// 4. Managed settings.json fallback supplies default model when standalone settings are missing.
+	managedAcp := filepath.Join(profileDir, "antigravity-acp")
+	convDir := filepath.Join(managedAcp, "brain", "conv-1")
+	if err := os.MkdirAll(convDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managedAcp, "settings.json"), []byte(`{"model":"gemini-3.1-pro-high"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "transcript_full.jsonl"), []byte(`{"type":"PLANNER_RESPONSE","created_at":"2026-12-19T12:00:00Z","input_tokens":1000,"output_tokens":200}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	paths := emptyTestPaths(filepath.Join(home, "isolated"))
+	paths.HomeDir = home
+	turns, _, err := scanAntigravityLogs(paths, newCursorStore(nil), make([]byte, 8192))
+	if err != nil {
+		t.Fatalf("scanAntigravityLogs failed: %v", err)
+	}
+	if len(turns) != 1 || turns[0].Model != "gemini-3.1-pro-high" {
+		t.Fatalf("unexpected managed settings scan result: %+v", turns)
+	}
+
+	// 5. Symlinked usage-home must be rejected.
 	external := t.TempDir()
 	if err := os.RemoveAll(usageHome); err != nil {
 		t.Fatal(err)

@@ -121,9 +121,12 @@ export async function detectInstalledClis(
         const logsFound = await hasProviderLogs(item.provider, item.logDir, paths?.homeDir);
         const code = error instanceof Error && "code" in error && Schema.is(Schema.String)(error.code) ? error.code : undefined;
         if (!await commandMissing(code, execBinary, process.env)) {
+          const notice = agy?.managed
+            ? `Managed Antigravity binary at ${execBinary} failed --version. Repair T3 Code’s Antigravity tool installation.`
+            : `Run ${displayBinary} --version to see the error, then repair the installation.`;
           return {
             provider: item.provider, binary: displayBinary, source: "broken", version: null, hasLocalData: logsFound,
-            notice: `Run ${displayBinary} --version to see the error, then repair the installation.`,
+            notice,
           };
         }
         return {

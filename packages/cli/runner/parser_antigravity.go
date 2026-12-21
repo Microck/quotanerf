@@ -285,6 +285,9 @@ func resolveAgyHomeDir(home string) string {
 		return home
 	}
 	userHome, _ := os.UserHomeDir()
+	if runtime.GOOS == "windows" {
+		return cmp.Or(userHome, os.Getenv("HOME"))
+	}
 	return cmp.Or(os.Getenv("HOME"), userHome)
 }
 
@@ -344,8 +347,15 @@ func resolveAgyTarget(home string) (string, bool) {
 	if safePath(dir) != nil {
 		return "", false
 	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false
+	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
+		return "", false
+	}
+	if realDir != filepath.Join(realRoot, "versions", active.ReleaseID) {
 		return "", false
 	}
 	names, ok := managedCandidateNames(dir)
