@@ -134,6 +134,7 @@ export function pairedChanges(base: readonly StoredBurst[], recent: readonly Sto
   const midpoint = votes.find(v => (remaining -= v.weight) <= 0);
   return {
     baselineRows, recentRows, total: votes.length, shifted: shifted.length,
+    totalWeight: Number(totalWeight.toFixed(2)),
     influence: Number(sum(shifted).toFixed(2)),
     matchedDeltaPct: midpoint ? Number(midpoint.delta.toFixed(2)) : null,
     // Share of the total vote weight held by installations at full tenure weight.
@@ -174,10 +175,14 @@ export function detectNerfShift(input: NerfDetectionInput): NerfAlert | null {
   const baseCommunity = filterMadOutliers(
     input.baselineBursts.filter((b) => countsAsVote(b, weights)),
     input.provider,
+    3,
+    weights,
   ).accepted;
   const recentCommunity = filterMadOutliers(
     input.recentBursts.filter((b) => countsAsVote(b, weights)),
     input.provider,
+    3,
+    weights,
   ).accepted;
 
   const shifts = pairedChanges(baseCommunity, recentCommunity, weights);

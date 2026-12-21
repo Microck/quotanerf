@@ -411,12 +411,12 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     const paired = pairedChanges([before], [
       current, current, { ...current, model: "other" }, { ...current, contributor_hash: "new" },
     ], trusted);
-    expect(paired).toMatchObject({ total: 1, shifted: 1, influence: 1, matchedDeltaPct: -50, establishedSharePct: 100 });
+    expect(paired).toMatchObject({ total: 1, totalWeight: 1, shifted: 1, influence: 1, matchedDeltaPct: -50, establishedSharePct: 100 });
     expect(paired.recentRows).toHaveLength(2);
     expect(pairedChanges([], [current], trusted).shifted).toBe(0);
     // The same baseline uploaded two days late is stored history, not a baseline.
     const late = { ...before, received_at: "2026-12-17T14:26:00Z" };
-    expect(pairedChanges([late], [current], trusted)).toMatchObject({ total: 0, matchedDeltaPct: null, establishedSharePct: null });
+    expect(pairedChanges([late], [current], trusted)).toMatchObject({ total: 0, totalWeight: 0, matchedDeltaPct: null, establishedSharePct: null });
   });
 
   it("does not let fresh keys with a backdated baseline cancel a real -30% shift", () => {
