@@ -220,4 +220,24 @@ func TestBoundedPendingQueueAndPausedShare(t *testing.T) {
 	if len(after.PendingUploads) != 0 || len(after.PendingReports) != 0 || len(after.V2Streams) != 0 {
 		t.Fatalf("paused collectUsage retained queued data: %+v", after)
 	}
+
+	// Past 500 bins before the first reading, Restart must sit on the first reading-bearing chunk.
+	var manyTurns []Turn
+	for i := range maxReportBins + 5 {
+		ms := start + int64(i)*minute
+		manyTurns = append(manyTurns, Turn{
+			Provider: "codex", TimestampMs: ms, TimestampIso: formatUtcIsoMs(ms),
+			Model: "gpt-5.3-codex", ReasoningEffort: "medium", CliVersion: "0.173.0",
+			InputTokens: 1000, OutputTokens: 100, Turns: 1,
+		})
+	}
+	readingMs := start + int64(maxReportBins+10)*minute
+	chunks, _, _, _ := buildReports(
+		"codex", "pro_200", machine, manyTurns,
+		[]Quota{{Provider: "codex", DetectedPlanTier: "pro_200", TimestampMs: readingMs, TimestampIso: formatUtcIsoMs(readingMs), WindowType: "5h", UsedPercent: 10, ResetsAtIso: formatUtcIsoMs(readingMs + 5*60*minute), CliVersion: "0.173.0"}},
+		readingMs+10*minute, false, nil,
+	)
+	if len(chunks) < 2 || len(chunks[0].Payload.Readings) != 0 || chunks[0].Payload.Restart || len(chunks[1].Payload.Readings) != 1 || !chunks[1].Payload.Restart {
+		t.Fatalf("unexpected restart placement across >500-bin split: %+v", chunks)
+	}
 }

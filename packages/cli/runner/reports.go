@@ -261,12 +261,16 @@ func buildReports(provider, override, machineID string, turns []Turn, quotas []Q
 	bins := binTurns(sendTurns, priorBins)
 
 	current := ReportV2{SchemaVersion: 2, Provider: provider, MachineID: machineID, Readings: []Reading{}, Bins: []Bin{}}
-	isRestart := func() bool { return !streaming && len(reports) == 0 }
+	restartPending := !streaming
 	flush := func() {
 		if len(current.Readings) == 0 && len(current.Bins) == 0 {
 			return
 		}
-		current.Restart = isRestart()
+		restart := restartPending && len(current.Readings) > 0
+		if restart {
+			restartPending = false
+		}
+		current.Restart = restart
 		reports = append(reports, EntryV2{reportKey(current), current})
 		current = ReportV2{SchemaVersion: 2, Provider: provider, MachineID: machineID, Readings: []Reading{}, Bins: []Bin{}}
 	}

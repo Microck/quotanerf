@@ -592,4 +592,97 @@ describe("Collector state migration to schema v2", () => {
     expect(payload.schema_version === 2 && payload.readings.map(r => r.used_pct)).toEqual([30]);
     expect(payload.schema_version === 2 && payload.bins.map(b => b.input_tokens)).toEqual([5_000]);
   });
+
+  it("places restart on the first reading-bearing chunk past 500 bins, MAX-merges previewBursts, and restarts chains after dropping invalid reports", async () => {
+    const start = Date.parse("2026-12-15T00:00:00Z");
+    const turns: Array<TokenTurnEvent> = Array.from({ length: CLIENT_MAX_REPORT_BINS + 5 }, (_, i) => ({
+      provider: "codex",
+      timestamp_ms: start + i * MINUTE,
+      timestamp_iso: iso(start + i * MINUTE),
+      model: "gpt-5.3-codex",
+      reasoning_effort: "medium",
+      cli_version: "0.173.0",
+      input_tokens: 1_000,
+      cached_tokens: 0,
+      cache_write_tokens: 0,
+      output_tokens: 100,
+      reasoning_tokens: 0,
+      turns: 1,
+    }));
+    const readingMs = start + (CLIENT_MAX_REPORT_BINS + 10) * MINUTE;
+    const quotas: Array<QuotaSnapshotEvent> = [{
+      provider: "codex",
+      detected_plan_tier: "pro_200",
+      timestamp_ms: readingMs,
+      timestamp_iso: iso(readingMs),
+      window_type: "5h",
+      used_percent: 10,
+      resets_at_iso: iso(readingMs + 5 * 60 * MINUTE),
+      cli_version: "0.173.0",
+    }];
+    const built = buildReports({
+      provider: "codex",
+      planTier: "pro_200",
+      machineId: MACHINE,
+      turns,
+      quotas,
+      nowMs: readingMs + 10 * MINUTE,
+      streaming: false,
+    });
+    expect(built.reports.length).toBeGreaterThanOrEqual(2);
+    expect(built.reports[0]!.payload.readings).toHaveLength(0);
+    expect(built.reports[0]!.payload.restart).toBeUndefined();
+    expect(built.reports[1]!.payload.readings).toHaveLength(1);
+    expect(built.reports[1]!.payload.restart).toBe(true);
+
+    // previewBursts MAX-merges duplicate bins and splits chains on restart: true.
+    const resets = "2026-12-15T19:00:00Z";
+    const r0 = { ts: "2026-12-15T14:00:00Z", window_type: "5h" as const, used_pct: 10, resets_at: resets, plan_tier: "pro_200" as const };
+    const r1 = { ts: "2026-12-15T14:05:00Z", window_type: "5h" as const, used_pct: 15, resets_at: resets, plan_tier: "pro_200" as const };
+    const r2 = { ts: "2026-12-15T14:10:00Z", window_type: "5h" as const, used_pct: 22, resets_at: resets, plan_tier: "pro_200" as const };
+    const binLow = {
+      minute_utc: "2026-12-15T14:03:00Z",
+      model: "gpt-5.3-codex",
+      reasoning_effort: "high" as const,
+      cli_version: "0.173.0",
+      input_tokens: 10_000,
+      cached_tokens: 0,
+      cache_write_tokens: 0,
+      output_tokens: 1_000,
+      reasoning_tokens: 0,
+      turns: 1,
+    };
+    const binHigh = { ...binLow, input_tokens: 25_000, output_tokens: 2_500, turns: 3 };
+    const preview = previewBursts([
+      { key: "k1", payload: { schema_version: 2, provider: "codex", machine_id: MACHINE, readings: [r0], bins: [binLow] } },
+      { key: "k2", payload: { schema_version: 2, provider: "codex", machine_id: MACHINE, readings: [r1], bins: [binHigh] } },
+      { key: "k3", payload: { schema_version: 2, provider: "codex", machine_id: MACHINE, restart: true, readings: [r2], bins: [] } },
+    ]);
+    expect(preview).toHaveLength(1);
+    expect(preview[0]).toMatchObject({ delta_pct: 5, delta_input_tokens: 25_000, delta_output_tokens: 2_500, turns: 3 });
+
+    // Dropping an invalid queued v2 report removes the provider from v2_streams when no valid reading report remains.
+    const paths = await freshHome();
+    await writeConfig(paths, { ...createDefaultConfig(), sharing_enabled: true });
+    const badReport = {
+      schema_version: 2 as const,
+      provider: "codex" as const,
+      machine_id: "not-a-uuid",
+      readings: [r0],
+      bins: [],
+    };
+    await writeState(paths, {
+      ...createEmptyState(),
+      v2_streams: ["codex"],
+      pending_reports: [{ key: "bad", payload: badReport }],
+    });
+    const out: Array<string> = [];
+    await runCli(["sync", "--no-poll-agy", "--no-poll-omp", "--json"], {
+      paths,
+      io: { isTty: false, stdout: (s) => out.push(s), stderr: () => {}, readStdin: async () => "" },
+    });
+    const after = await readState(paths);
+    expect(after.pending_reports).toEqual([]);
+    expect(after.v2_streams).toEqual([]);
+  });
 });

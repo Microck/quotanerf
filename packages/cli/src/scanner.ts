@@ -24,12 +24,13 @@ import {
   type BurstModelUsage,
   type PlanTier,
   type StreamBin,
-  type StreamReading,
+  type StreamChains,
   type TelemetryReport,
   type WindowType,
 } from "@quotanerf/shared";
 import { buildReports } from "./report-builder.ts";
 import {
+  applyDroppedReportRestarts,
   boundPendingQueues,
   createEmptyState,
   getConfiguredPlanTier,
@@ -594,12 +595,22 @@ export async function acknowledgePendingUploads(
   paths: CliPaths,
   deliveredKeys: ReadonlySet<string>,
   lock?: SyncLock,
-): Promise<void> {
-  if (deliveredKeys.size === 0) return;
+  droppedV2Providers?: ReadonlySet<Provider>,
+): Promise<Array<PendingReportEntry>> {
+  if (deliveredKeys.size === 0) return [];
   const { state: current, hash } = await loadState(paths);
   const remaining = current.pending_uploads.filter((entry) => !deliveredKeys.has(entry.key));
-  const reports = (current.pending_reports ?? []).filter((entry) => !deliveredKeys.has(entry.key));
-  await writeState(paths, { ...current, pending_uploads: remaining, pending_reports: reports }, lock, hash);
+  const filteredReports = (current.pending_reports ?? []).filter((entry) => !deliveredKeys.has(entry.key));
+  const { pendingReports: reports, v2Streams } = droppedV2Providers && droppedV2Providers.size > 0
+    ? applyDroppedReportRestarts(filteredReports, current.v2_streams ?? [], droppedV2Providers)
+    : { pendingReports: filteredReports, v2Streams: current.v2_streams ?? [] };
+  await writeState(
+    paths,
+    { ...current, pending_uploads: remaining, pending_reports: reports, v2_streams: v2Streams },
+    lock,
+    hash,
+  );
+  return reports;
 }
 
 export interface LocalProviderStatRow {
@@ -625,20 +636,71 @@ export type LocalBurst = BurstInput & { readonly models?: ReadonlyArray<BurstMod
  */
 export function previewBursts(entries: ReadonlyArray<UploadEntry>): ReadonlyArray<LocalBurst> {
   const bursts: Array<LocalBurst> = [];
-  const streams = new Map<string, { provider: Provider; machineId: string; readings: Array<StreamReading>; bins: Array<StreamBin> }>();
+  const streams = new Map<
+    string,
+    {
+      readonly provider: Provider;
+      readonly machineId: string;
+      readonly bins: Map<string, StreamBin>;
+      chains: StreamChains;
+    }
+  >();
   for (const { payload } of entries) {
     if (!isReportV2(payload)) {
       bursts.push(payload);
       continue;
     }
     const id = `${payload.provider}:${payload.machine_id}`;
-    const stream = streams.get(id) ?? { provider: payload.provider, machineId: payload.machine_id, readings: [], bins: [] };
+    const stream = streams.get(id) ?? {
+      provider: payload.provider,
+      machineId: payload.machine_id,
+      bins: new Map<string, StreamBin>(),
+      chains: {},
+    };
     streams.set(id, stream);
-    stream.readings.push(...payload.readings.map(toStreamReading));
-    stream.bins.push(...payload.bins.map(toStreamBin));
-  }
-  for (const stream of streams.values()) {
-    for (const burst of buildBurstsFromStream(stream).bursts) bursts.push({ ...burst.payload, models: burst.models });
+    for (const rawBin of payload.bins) {
+      const bin = toStreamBin(rawBin);
+      const binKey = `${bin.minute_ms}|${bin.model}|${bin.reasoning_effort}|${bin.cli_version}`;
+      const prev = stream.bins.get(binKey);
+      stream.bins.set(
+        binKey,
+        prev === undefined
+          ? bin
+          : {
+              ...bin,
+              input_tokens: Math.max(prev.input_tokens, bin.input_tokens),
+              cached_tokens: Math.max(prev.cached_tokens, bin.cached_tokens),
+              cache_write_tokens: Math.max(prev.cache_write_tokens, bin.cache_write_tokens),
+              output_tokens: Math.max(prev.output_tokens, bin.output_tokens),
+              reasoning_tokens: Math.max(prev.reasoning_tokens, bin.reasoning_tokens),
+              turns: Math.max(prev.turns, bin.turns),
+            },
+      );
+    }
+    const readings = payload.readings.map(toStreamReading);
+    if (payload.restart) {
+      const times = readings.length > 0
+        ? readings.map(r => r.ts_ms)
+        : payload.bins.map(b => Date.parse(b.minute_utc));
+      if (times.length > 0) {
+        const first = Math.min(...times);
+        const nextChains: { [K in WindowType]?: StreamChains[K] } = {};
+        for (const w of WINDOW_TYPES) {
+          const chain = stream.chains[w];
+          if (chain !== undefined && chain.last_ts_ms >= first) nextChains[w] = chain;
+        }
+        stream.chains = nextChains;
+      }
+    }
+    const built = buildBurstsFromStream({
+      provider: stream.provider,
+      machineId: stream.machineId,
+      readings,
+      bins: [...stream.bins.values()],
+      chains: stream.chains,
+    });
+    for (const burst of built.bursts) bursts.push({ ...burst.payload, models: burst.models });
+    stream.chains = built.chains;
   }
   return bursts;
 }

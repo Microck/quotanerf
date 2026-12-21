@@ -9,6 +9,7 @@ import { Effect, Option, Schema } from "effect";
 import { cli, define } from "gunshi";
 import {
   isPlanTierForProvider,
+  isReportV2,
   PlanTier,
   Provider,
   type PlanTier as PlanTierType,
@@ -323,13 +324,22 @@ async function runSyncCommand(
   // Drop permanently invalid queued entries consistently with the Go runner
   // so one corrupt or retired entry cannot wedge later uploads.
   const invalidKeys = new Set<string>();
-  const validEntries: Array<UploadEntry> = [];
+  const droppedV2Providers = new Set<ProviderType>();
+  let validEntries: Array<UploadEntry> = [];
   for (const entry of pendingEntries) {
-    if (validateTelemetryReport(entry.payload) === undefined) validEntries.push(entry);
-    else invalidKeys.add(entry.key);
+    if (validateTelemetryReport(entry.payload) === undefined) {
+      validEntries.push(entry);
+    } else {
+      invalidKeys.add(entry.key);
+      if (isReportV2(entry.payload)) droppedV2Providers.add(entry.payload.provider);
+    }
   }
   if (invalidKeys.size > 0) {
-    await acknowledgePendingUploads(paths, invalidKeys, options.lock);
+    const updatedReports = await acknowledgePendingUploads(paths, invalidKeys, options.lock, droppedV2Providers);
+    if (droppedV2Providers.size > 0) {
+      const v1Valid = validEntries.filter(entry => !isReportV2(entry.payload));
+      validEntries = [...v1Valid, ...updatedReports];
+    }
   }
   if (validEntries.length === 0) {
     if (options.json) {
@@ -626,13 +636,12 @@ async function runShareCommand(
     return;
   }
   const priorKey = await readSigningKey(paths);
-  if (!priorKey) {
-    await writeSigningKey(paths, generateKeyPairSync("ed25519").privateKey.export({format: "der", type: "pkcs8"}).toString("hex"));
-  }
-
   // Legacy collectors only recorded sharing_enabled and retained their signing key.
   const resumed = await resumeSharing(paths, io, config, priorKey !== null);
   if (!resumed) return;
+  if (!priorKey) {
+    await writeSigningKey(paths, generateKeyPairSync("ed25519").privateKey.export({format: "der", type: "pkcs8"}).toString("hex"));
+  }
   let enabled: CliConfig = {
     ...resumed,
     auto_updates: options.updates === undefined ? config.auto_updates !== false : options.updates === "on",
