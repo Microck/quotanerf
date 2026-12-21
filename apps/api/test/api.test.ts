@@ -118,12 +118,14 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     const report = (id: string, day: number, input: number) => ({
       ...makeBurstPayload(), id: id+day, contributor_hash:id, status:"accepted" as const,
       delta_input_tokens:input, delta_cache_write_tokens:0,
+      bucket_utc: new Date(Date.UTC(2026, 11, day)).toISOString(),
       received_at: new Date(Date.UTC(2026, 11, day)).toISOString(),
     });
     const rows = [
       report("a",10,50_000),report("b",10,50_000),report("c",10,70_000),
       report("a",12,51_000),report("b",12,51_000),report("c",12,72_000),report("new",12,60_000),
     ];
+    rows.push(report("future", 14, 80_000));
     expect(eligibleReports(rows,"2026-12-13T00:00:00Z").map(row => row.id)).toEqual(["c10","c12","new12"]);
   });
 
@@ -260,6 +262,11 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
         }),
       );
       expect(taintedRes.status).toBe(400);
+
+      const future = await call(signed({
+        body: JSON.stringify({ bursts: [makeBurstPayload({ end_ts: "2026-12-16T14:25:00Z" })] }),
+      }));
+      expect((await decodeResponse(future, IngestResponse)).outcomes[0]?.reason).toContain("future");
 
       // 5. Submit valid burst + duplicate same-hour Sybil vote + cross-machine overlap + zero-token diagnostic
       const ingestRes = await call(
@@ -798,19 +805,153 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       storedRun("d-now", "d", "2026-12-15T05:00:00Z", 5, 192_000), // -40%, 11h ago
       storedRun("e-now", "e", "2026-12-15T03:00:00Z", 5, 160_000), // -50%, 13h ago
     ];
-    // With only 3 matched installations, % is hidden while Now $ still renders.
+    const tenure = ids.flatMap((id) =>
+      [6, 7, 8, 9, 10].map((day) => storedRun(`${id}-h${day}`, id, `2026-12-${String(day).padStart(2, "0")}T10:00:00Z`, 2, 128_000)),
+    );
+    // With only 3 matched established installations, % is hidden while Now $ still renders.
     const thinBursts = [...baseline.slice(0, 6), ...recent.slice(0, 3)];
-    const thin = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights(thinBursts, nowIso), thinBursts, null, nowIso);
+    const thin = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights([...tenure, ...thinBursts], nowIso), thinBursts, thinBursts, null, nowIso);
     expect(thin.delta_vs_7d_pct).toBeNull();
     expect(thin.baseline_7d_usd).toBeNull();
     expect(thin.latest_community_q25_usd).not.toBeNull();
 
-    // With 5 matched installations, 1 in 6h widens to 24h and all 5 count: median -40%.
+    // With 5 matched established installations, 1 in 6h widens to 24h and all 5 count: median -40%.
     const bursts = [...baseline, ...recent];
-    const summary = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights(bursts, nowIso), bursts, null, nowIso);
+    const summary = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights([...tenure, ...bursts], nowIso), bursts, bursts, null, nowIso);
     expect(summary.delta_vs_7d_pct).toBe(-40);
     expect(summary.baseline_7d_usd).toBeCloseTo(16, 0);
     expect(summary.latest_community_q25_usd!).toBeCloseTo(summary.baseline_7d_usd! * 0.6, 1);
+
+    // 5 day-2 installations have total weight 5/6 (< 5) and cannot unlock the headline %.
+    const day2 = ["n1", "n2", "n3", "n4", "n5"].flatMap((id) => [
+      storedRun(`${id}-1`, id, "2026-12-14T10:00:00Z", 2, 128_000),
+      storedRun(`${id}-2`, id, "2026-12-15T14:00:00Z", 5, 160_000),
+    ]);
+    const day2Summary = buildProviderTierSummary("codex", "plus_20", "5h", reporterWeights(day2, nowIso), day2, day2, null, nowIso);
+    expect(day2Summary.delta_vs_7d_pct).toBeNull();
+
+    // 10 day-2 installations inside 6h have weight 10/6 (< 10), so the 24h window stays open for established reporters.
+    const sybil6h = Array.from({ length: 10 }, (_, i) => [
+      storedRun(`s${i}-1`, `s${i}`, "2026-12-14T10:00:00Z", 2, 128_000),
+      storedRun(`s${i}-2`, `s${i}`, "2026-12-15T15:00:00Z", 2, 128_000),
+    ]).flat();
+    const combined = [...bursts, ...sybil6h];
+    const combinedWeights = reporterWeights([...tenure, ...combined], nowIso);
+    const widened = buildProviderTierSummary("codex", "plus_20", "5h", combinedWeights, combined, combined, null, nowIso);
+    expect(widened.delta_vs_7d_pct).toBe(-40);
+  });
+
+  it("keeps exact-hour Z buckets when nowIso has .000Z and denies tenure to quarantined copies", async () => {
+    const exactHour = storedRun("curr", "solo", "2026-12-15T14:00:00Z", 2, 128_000);
+    expect(eligibleReports([exactHour], "2026-12-15T14:00:00.000Z").map((r) => r.id)).toEqual(["curr"]);
+
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    try {
+      const nowIso = "2026-12-20T16:00:00Z";
+      // Six installations sending identical copied bursts across 8 days get quarantined before tenure is computed.
+      const copiers = ["c1", "c2", "c3", "c4", "c5", "c6"];
+      insertStoredRuns(sqlite, copiers.flatMap((id) => [
+        ...[12, 13, 14, 15, 16, 17, 18, 19].map((day) => timedRun(id, `2026-12-${day}T10:00:00Z`, 0, 128_000)),
+        timedRun(id, "2026-12-20T13:00:00Z", 0, 89_600),
+      ]));
+      const agg = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      expect(agg.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")).toBeUndefined();
+      expect(agg.summaryPayload.active_alerts).toHaveLength(0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("keeps fresh keys with a backdated baseline on the chart but out of the headline and alerts", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    try {
+      const nowIso = "2026-12-20T16:00:00Z";
+      // Six real installations: on-time daily reports at $16 for 8 days, then $11.20 (-30%).
+      const real = ["real-a", "real-b", "real-c", "real-d", "real-e", "real-f"];
+      const rows = real.flatMap((id, i) => [
+        ...[12, 13, 14, 15, 16, 17, 18, 19].map((day) => timedRun(id, `2026-12-${day}T10:00:00Z`, i, 128_000)),
+        timedRun(id, "2026-12-20T13:00:00Z", i, 89_600),
+      ]);
+      // Seven keys registered today upload, in one session, a backdated week, an on-time
+      // "baseline" from this morning and an unchanged "now".
+      const session = "2026-12-20T15:00:00Z";
+      const fresh = ["fresh-1", "fresh-2", "fresh-3", "fresh-4", "fresh-5", "fresh-6", "fresh-7"];
+      rows.push(...fresh.flatMap((id, i) => [
+        ...[13, 14, 15, 16, 17, 18, 19].map((day) => timedRun(id, `2026-12-${day}T10:00:00Z`, 10 + i, 128_000, session)),
+        timedRun(id, "2026-12-20T03:00:00Z", 10 + i, 128_000, session),
+        timedRun(id, "2026-12-20T14:00:00Z", 10 + i, 128_000, session),
+      ]));
+      insertStoredRuns(sqlite, rows);
+
+      const agg = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      const summary = agg.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")!;
+      expect(summary.delta_vs_7d_pct).toBeCloseTo(-30, 0);
+      expect(summary.baseline_7d_usd).toBeCloseTo(16, 0);
+      expect(summary.established_vote_share_pct).toBe(100);
+      // Fresh keys still count as contributors on the dashboard.
+      expect(summary.unique_contributors_7d).toBe(13);
+      const alert = agg.summaryPayload.active_alerts.find((a) => a.plan_tier === "plus_20");
+      expect(alert).toMatchObject({ severity: "watching", shifted_contributors: 6, total_contributors: 6 });
+      expect(alert?.matched_delta_pct).toBeCloseTo(-30, 0);
+
+      const ts7d = await Effect.runPromise(
+        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "7d", nowIso }).pipe(Effect.provide(appLayer)),
+      );
+      const point = (bucket: string) => ts7d.points.find((p) => p.bucket_utc === bucket);
+      expect(point("2026-12-20T14:00:00Z")?.unique_contributors).toBe(7);
+      expect(point("2026-12-16T10:00:00Z")?.unique_contributors).toBe(13);
+
+      // The uncached rebuild path weighs votes the same way as the hourly job.
+      const ts90d = await Effect.runPromise(
+        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "90d", nowIso }).pipe(Effect.provide(appLayer)),
+      );
+      expect(ts90d.beta_baseline_7d).not.toBeNull();
+      expect(ts90d.beta_baseline_7d).toEqual(ts7d.beta_baseline_7d);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("stores and charts late uploads but leaves them out of the paired baseline", async () => {
+    const sqlite = createSqliteBurstStore(":memory:");
+    const appLayer = Layer.mergeAll(sqlite.layer, memoryCacheLayer(), memorySnapshotLayer(), httpAlertWebhookLayer(undefined));
+    try {
+      const nowIso = "2026-12-20T16:00:00Z";
+      // Five established installations (on time for 8 days earlier this month) go offline for a
+      // week, then upload that week at once and report a -30% run on time.
+      const ids = ["a", "b", "c", "d", "e"];
+      insertStoredRuns(sqlite, ids.flatMap((id, i) => [
+        ...[5, 6, 7, 8, 9, 10, 11, 12].map((day) => timedRun(id, `2026-12-${String(day).padStart(2, "0")}T10:00:00Z`, i, 128_000)),
+        ...[14, 15, 16, 17, 18, 19].map((day) => timedRun(id, `2026-12-${day}T10:00:00Z`, i, 128_000, "2026-12-20T15:30:00Z")),
+        timedRun(id, "2026-12-20T13:00:00Z", i, 89_600),
+      ]));
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM raw_bursts").get()).toEqual({ n: 75 });
+
+      const late = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      const lateSummary = late.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")!;
+      expect(lateSummary.delta_vs_7d_pct).toBeNull();
+      expect(lateSummary.baseline_7d_usd).toBeNull();
+      expect(lateSummary.established_vote_share_pct).toBeNull();
+      expect(lateSummary.latest_community_q25_usd).not.toBeNull();
+      expect(lateSummary.accepted_bursts_7d).toBe(35);
+      expect(late.summaryPayload.active_alerts).toHaveLength(0);
+
+      const ts = await Effect.runPromise(
+        getTimeseries({ provider: "codex", planTier: "plus_20", windowType: "5h", range: "7d", nowIso }).pipe(Effect.provide(appLayer)),
+      );
+      const offlineDay = ts.points.find((p) => p.bucket_utc === "2026-12-17T10:00:00Z");
+      expect(offlineDay?.unique_contributors).toBe(5);
+      expect(offlineDay?.community_q25_usd).toBeCloseTo(16, 0);
+
+      // Had the same week arrived on time, it would have been a baseline.
+      sqlite.db.exec("UPDATE raw_bursts SET received_at = end_ts");
+      const onTime = await Effect.runPromise(runHourlyAggregation(nowIso).pipe(Effect.provide(appLayer)));
+      expect(onTime.summaryPayload.summaries.find((s) => s.plan_tier === "plus_20")?.delta_vs_7d_pct).toBeCloseTo(-30, 0);
+    } finally {
+      sqlite.close();
+    }
   });
 
   it("guards v2 body size, future timestamps, concurrent/retried restarts, non-regressing bins, and derived totals", async () => {
@@ -1365,7 +1506,7 @@ describe("Account tag", () => {
 
       const mergedRow = sqlite.db.prepare(
         "SELECT status, delta_input_tokens, delta_cache_write_tokens, delta_output_tokens, turns, received_at FROM raw_bursts WHERE provider = 'codex' AND schema_version = 2",
-      ).get() as Record<string, unknown>;
+      ).get();
       expect(mergedRow).toEqual({
         status: "accepted",
         delta_input_tokens: 120000,
@@ -1387,7 +1528,7 @@ describe("Account tag", () => {
       await upload(codexDesktop, [{ ...desktopReport, readings: [weekly], bins: [] }]);
       const splitRows = sqlite.db.prepare(
         "SELECT start_ts, end_ts, received_at FROM raw_bursts WHERE provider = 'codex' AND schema_version = 2 ORDER BY start_ts",
-      ).all() as Array<Record<string, unknown>>;
+      ).all();
       expect(splitRows).toEqual([
         { start_ts: "2026-12-15T14:05:00Z", end_ts: "2026-12-15T14:15:00Z", received_at: "2026-12-15T20:05:00Z" },
         { start_ts: "2026-12-15T14:15:00Z", end_ts: "2026-12-15T14:25:00Z", received_at: "2026-12-15T20:05:00Z" },
@@ -1431,3 +1572,31 @@ describe("Account tag", () => {
     }
   });
 });
+
+// Input-only Codex run at 2% for `input` tokens, offset by `slot` minutes so installations do
+// not look synchronized. 128k tokens imply $16, 89.6k imply $11.20 (-30%).
+function timedRun(contributor: string, bucket: string, slot: number, input: number, receivedAt?: string): StoredBurst {
+  const at = (minutes: number) => new Date(Date.parse(bucket) + minutes * 60_000).toISOString().replace(".000Z", "Z");
+  const end = at(10 + slot);
+  return {
+    ...makeBurstPayload({
+      plan_tier: "plus_20", bucket_utc: bucket, start_ts: at(1 + slot), end_ts: end, delta_pct: 2,
+      delta_input_tokens: input, delta_cached_tokens: 0, delta_output_tokens: 0, delta_reasoning_tokens: 0,
+    }),
+    id: `${contributor}-${bucket}`, contributor_hash: contributor, status: "accepted", delta_cache_write_tokens: 0,
+    received_at: receivedAt ?? at(12 + slot),
+  };
+}
+
+function insertStoredRuns(sqlite: ReturnType<typeof createSqliteBurstStore>, rows: readonly StoredBurst[]) {
+  const insert = sqlite.db.prepare(`INSERT INTO raw_bursts
+    (id, contributor_hash, machine_id, status, provider, plan_tier, model, reasoning_effort,
+     cli_version, window_type, window_resets_at_bucket, bucket_utc, start_ts, end_ts, delta_pct,
+     delta_input_tokens, delta_cached_tokens, delta_output_tokens, delta_reasoning_tokens, turns, received_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  for (const r of rows) {
+    insert.run(r.id, r.contributor_hash, r.machine_id, r.status, r.provider, r.plan_tier, r.model, r.reasoning_effort,
+      r.cli_version, r.window_type, r.window_resets_at_bucket, r.bucket_utc, r.start_ts, r.end_ts, r.delta_pct,
+      r.delta_input_tokens, r.delta_cached_tokens, r.delta_output_tokens, r.delta_reasoning_tokens, r.turns, r.received_at);
+  }
+}

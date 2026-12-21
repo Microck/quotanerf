@@ -127,6 +127,7 @@ const decodePlanTier = Schema.decodeUnknownOption(PlanTier);
 function streamBinds(stream: ReportStream): ReadonlyArray<SqlPrimitive> {
   return [stream.contributorHash, stream.machineId, stream.provider];
 }
+
 const AccountBurstRowSchema = Schema.Struct({
   id: Schema.String,
   contributor_hash: Schema.String,
@@ -146,6 +147,7 @@ const AccountTagWindowSchema = Schema.Struct({
   first_start_ts: Schema.String,
   weekly_reset: Schema.NullOr(Schema.String),
 });
+
 
 const HourlyAggregateRowSchema = Schema.Struct({
   provider: Provider,

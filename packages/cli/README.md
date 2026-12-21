@@ -6,7 +6,7 @@ Run `npx -y quotanerf share enable` to start sharing. QuotaNerf schedules a chec
 
 Setup lists Codex, Claude Code and Antigravity. If agy is missing from PATH, setup and each scheduled check look up T3 Code’s active Antigravity release. “Local data only” means QuotaNerf found logs but couldn’t find the command. If the command exists but fails, setup shows which version check to run. When npm leaves Claude Code’s placeholder installed, QuotaNerf uses Claude’s bundled launcher for version and plan checks. It never repairs or reinstalls other tools on its own. Run `npx -y quotanerf share status` to check again. Detection alone does not mean a report has been sent.
 
-QuotaNerf reads Codex plan labels from quota events, Claude plans from local CLI status and Antigravity plans from usage or its interactive status line. If you have no custom Antigravity status line, setup adds a silent local reader alongside the default display. It saves only the normalized plan, weekly reset time and account tag, and uses that plan only for matching, unexpired quota windows. It reads the email only to derive the account tag and discards the rest of the status payload. Open the interactive Antigravity CLI once per weekly window if your editor does not run status lines. Uninstall removes the reader. It skips unknown plans and intervals spanning a change. It never uploads account status output.
+QuotaNerf reads Codex plan labels from quota events, Claude plans from local CLI status and Antigravity plans from usage or its interactive status line. If you have no custom Antigravity status line, setup adds a silent local reader alongside the default display. It saves only the normalized plan and weekly reset time, and uses that plan only for matching, unexpired quota windows. It discards the rest of the status payload, including email. Open the interactive Antigravity CLI once per weekly window if your editor does not run status lines. Uninstall removes the reader. The server skips intervals with unknown or changing plans. It never uploads account status output.
 
 To override a missing label, run `npx quotanerf share enable --provider antigravity --tier google_ai_pro_20` for Google AI Pro, `google_ai_ultra_100` for AI Ultra ($100), or `google_ai_ultra_200` for AI Ultra ($200). Replace the tier with `auto` to clear the override.
 
@@ -25,6 +25,17 @@ While sharing is on, one scheduled check per day asks quotanerf.micr.dev for the
 Run `npx -y quotanerf updates off` to stop checking or `npx -y quotanerf updates on` to resume. To opt out during setup, use `npx -y quotanerf share enable --updates off`. Pausing sharing also pauses update checks.
 
 If you installed 0.1.8 or earlier, run `npx -y quotanerf@latest share enable` once to install the updater. Updates cover scheduled collection. The launcher and setup commands come from npm.
+
+### What `updates off` covers
+
+With updates off, QuotaNerf runs only the version you installed:
+
+- Scheduled checks run the installed runner’s own collector. A release downloaded before you turned updates off stays on disk but doesn’t run. `updates on` resumes it.
+- The Claude Code and Antigravity status lines run the installed runner (`quotanerf-sync --claude-status` and `--agy-status`). They never download QuotaNerf from npm. Older setups ran the Claude Code status line with `npx quotanerf`. `updates off` and setup rewrite it and keep your own status line command.
+- Status commands such as `share status` and `proxy status` never change installed files. `sync` and `proxy enable` refuse to replace the installed runner. Add `--replace-runner` to accept the runner bundled in the CLI you ran.
+- Run `npx -y quotanerf updates` to see the CLI version, the installed runner version, the collector that scheduled checks run and the status line targets. `share status` reports the same in `installation`.
+
+It doesn’t pin `npx` itself. `npx -y quotanerf …` runs whatever version npm resolves, and setup commands (`share enable`, `init --scheduler`, `init --claude-hook`) install the runner bundled in that version. To keep the current installation, pin the version you installed, for example `npx -y quotanerf@<version> share enable --provider claude --tier claude_max_100`. Runners installed by 0.1.23 or earlier report an unknown version and keep running a downloaded release even with updates off. Reinstall a pinned version with `share enable --updates off` (or `init --scheduler` if you don’t share) to apply the freeze.
 
 Reports contain a random installation ID, provider, plan, model, effort, CLI version, session times, token counts, turns and quota changes. The CLI signs reports locally. It never sends prompts, code, file names or credentials. Public daily downloads omit the installation ID.
 
