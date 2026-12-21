@@ -351,6 +351,8 @@ export const ProviderTierSummary = Schema.Struct({
   baseline_7d_usd: Schema.NullOr(Schema.Finite),
   delta_vs_7d_pct: Schema.NullOr(Schema.Finite),
   matched_delta_pct: Schema.NullOr(Schema.Finite),
+  // Share (0-100) of the headline vote weight held by installations at full tenure weight.
+  established_vote_share_pct: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   unique_contributors_7d: Schema.Int,
   accepted_bursts_7d: Schema.Int,
   web_bleed_diagnostics_7d: Schema.Int,

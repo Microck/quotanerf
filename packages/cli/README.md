@@ -26,6 +26,17 @@ Run `npx -y quotanerf updates off` to stop checking or `npx -y quotanerf updates
 
 If you installed 0.1.8 or earlier, run `npx -y quotanerf@latest share enable` once to install the updater. Updates cover scheduled collection. The launcher and setup commands come from npm.
 
+### What `updates off` covers
+
+With updates off, QuotaNerf runs only the version you installed:
+
+- Scheduled checks run the installed runner’s own collector. A release downloaded before you turned updates off stays on disk but doesn’t run. `updates on` resumes it.
+- The Claude Code and Antigravity status lines run the installed runner (`quotanerf-sync --claude-status` and `--agy-status`). They never download QuotaNerf from npm. Older setups ran the Claude Code status line with `npx quotanerf`. `updates off` and setup rewrite it and keep your own status line command.
+- Status commands such as `share status` and `proxy status` never change installed files. `sync` and `proxy enable` refuse to replace the installed runner. Add `--replace-runner` to accept the runner bundled in the CLI you ran.
+- Run `npx -y quotanerf updates` to see the CLI version, the installed runner version, the collector that scheduled checks run and the status line targets. `share status` reports the same in `installation`.
+
+It doesn’t pin `npx` itself. `npx -y quotanerf …` runs whatever version npm resolves, and setup commands (`share enable`, `init --scheduler`, `init --claude-hook`) install the runner bundled in that version. To keep the current installation, pin the version you installed, for example `npx -y quotanerf@<version> share enable --provider claude --tier claude_max_100`. Runners installed by 0.1.23 or earlier report an unknown version and keep running a downloaded release even with updates off. Reinstall a pinned version with `share enable --updates off` (or `init --scheduler` if you don’t share) to apply the freeze.
+
 Reports contain a random installation ID, provider, plan, model, effort, CLI version, session times, token counts, turns and quota changes. The CLI signs reports locally. It never sends prompts, code, file names or credentials. Public daily downloads omit the installation ID.
 
 Use `npx quotanerf sync --dry-run` to preview reports, `npx quotanerf log` to inspect uploads, `npx quotanerf share disable` to pause sharing, or `npx quotanerf uninstall` to remove it.

@@ -46,7 +46,7 @@ const PROVIDERS: ReadonlyArray<Provider> = ["claude", "codex", "antigravity"];
 // component, so the boundary would ship as a client-rendered fallback and hydration would
 // report a recoverable error. Instead, server and first client render both emit the same
 // placeholder, and the real canvas swaps in after mount.
-const sculptureModule = typeof document === "undefined" ? null : import("../Sculpture3DCanvas.tsx");
+const sculptureModule = !globalThis.document ? null : import("../Sculpture3DCanvas.tsx");
 
 /** Holds the sculpture's exact footprint until the Three.js chunk arrives, so there is no layout shift. */
 function SculptureSlot(props: Parameters<typeof Sculpture3DCanvasComponent>[0]) {
@@ -647,12 +647,27 @@ function studioSource(props: StudioProps) {
   return { request, demoSeries: props.data.series };
 }
 
+interface Selection {
+  provider: Provider;
+  tier: PlanTier;
+  userPicked: boolean;
+}
+
+// Before the first user choice, prefer a populated tier from the initial provider.
+function resolveSelection(selection: Selection, rows: readonly ProviderTierSummary[]) {
+  if (selection.userPicked || !rows.length) return selection;
+  const row = rows.find(r => r.provider === selection.provider && r.plan_tier === selection.tier)
+    ?? rows.find(r => r.provider === selection.provider)
+    ?? rows[0]!;
+  return { provider: row.provider, tier: row.plan_tier };
+}
+
 export function VariantStudio(props: StudioProps) {
   const { initialTakeover = false, live } = props;
   const { request, demoSeries } = studioSource(props);
   const summaries = request.status === "ready" ? request.summaries : [];
   const [windowType, setWindowType] = useState<WindowType>("5h");
-  const [selection, setSelection] = useState<{ provider: Provider; tier: PlanTier; userPicked: boolean }>({
+  const [selection, setSelection] = useState<Selection>({
     provider: "claude",
     tier: "claude_max_200",
     userPicked: false,
@@ -715,17 +730,7 @@ export function VariantStudio(props: StudioProps) {
     [windowType, summaries],
   );
 
-  // Before the user clicks a plan, default to the first populated tier for the
-  // initial provider so the highlighted row and center verdict always match.
-  const autoRow =
-    !selection.userPicked && request.status === "ready"
-      ? summariesForWindow.find((r) => r.provider === selection.provider && r.plan_tier === selection.tier) ??
-        summariesForWindow.find((r) => r.provider === selection.provider) ??
-        summariesForWindow[0]
-      : undefined;
-  const selectedProvider = autoRow?.provider ?? selection.provider;
-  const selectedTier = autoRow?.plan_tier ?? selection.tier;
-
+  const { provider: selectedProvider, tier: selectedTier } = resolveSelection(selection, summariesForWindow);
   const providerRows = summariesForWindow.filter((row) => row.provider === selectedProvider);
   // Never silently fall back to a different tier when the user selected a specific plan.
   const activeSummary = providerRows.find((row) => row.plan_tier === selectedTier);

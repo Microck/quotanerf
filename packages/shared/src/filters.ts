@@ -152,14 +152,32 @@ export interface MadFilterResult<T extends QuotaObservation> {
   readonly mad: number;
 }
 
+export function weightedMedian(
+  items: ReadonlyArray<{ readonly value: number; readonly weight: number }>,
+): number {
+  const valid = items.filter((item) => item.weight > 0).sort((a, b) => a.value - b.value);
+  if (valid.length === 0) return 0;
+  const total = valid.reduce((sum, item) => sum + item.weight, 0);
+  let remaining = total / 2;
+  for (const item of valid) {
+    remaining -= item.weight;
+    if (remaining <= 0) return item.value;
+  }
+  return valid[valid.length - 1]!.value;
+}
+
 /**
  * Filter observations whose implied window value lies more than 3 * MAD from
  * the group median (with consistency factor 1.4826 for normal equivalence).
+ * When `weights` is supplied, both the median and MAD weight each installation's
+ * observations by its tenure weight (split evenly across its observations in the
+ * sample) so low-tenure Sybils cannot displace established installations.
  */
 export function filterMadOutliers<T extends QuotaObservation>(
   observations: ReadonlyArray<T>,
   provider: Provider,
   thresholdMultiplier = 3,
+  weights?: ReadonlyMap<string, number>,
 ): MadFilterResult<T> {
   if (observations.length < 4) {
     const values = observations
@@ -177,10 +195,26 @@ export function filterMadOutliers<T extends QuotaObservation>(
     obs,
     usd: estimateBurstImpliedUsd(obs, provider),
   }));
-  const validValues = scored.map((s) => s.usd).filter((v) => v > 0);
-  const med = median(validValues);
-  const absDevs = validValues.map((v) => Math.abs(v - med));
-  const rawMad = median(absDevs);
+  const valid = scored.filter((s) => s.usd > 0);
+  let med: number;
+  let rawMad: number;
+  if (weights !== undefined) {
+    const counts = new Map<string, number>();
+    for (const s of valid) {
+      const id = s.obs.contributor_hash;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    const weighted = valid.map((s) => ({
+      value: s.usd,
+      weight: (weights.get(s.obs.contributor_hash) ?? 0) / counts.get(s.obs.contributor_hash)!,
+    }));
+    med = weightedMedian(weighted);
+    rawMad = weightedMedian(weighted.map((w) => ({ value: Math.abs(w.value - med), weight: w.weight })));
+  } else {
+    const validValues = valid.map((s) => s.usd);
+    med = median(validValues);
+    rawMad = median(validValues.map((v) => Math.abs(v - med)));
+  }
   // Floor MAD at 5% of median so tightly clustered synthetic/canary runs do not
   // erroneously reject tiny legitimate variance.
   const scaledMad = Math.max(1.4826 * rawMad, med * 0.05);
