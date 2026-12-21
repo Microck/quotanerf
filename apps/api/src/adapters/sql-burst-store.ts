@@ -42,6 +42,9 @@ export interface SqlExecutor {
   ) => Effect.Effect<T | null, StorageError>;
   readonly exists: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<boolean, StorageError>;
   readonly run: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<number, StorageError>;
+  readonly batch: (
+    statements: ReadonlyArray<{ readonly sql: string; readonly binds: ReadonlyArray<SqlPrimitive> }>,
+  ) => Effect.Effect<void, StorageError>;
 }
 
 export function decodeSqlRows<T>(
@@ -57,6 +60,7 @@ export function decodeSqlRows<T>(
 }
 
 const ExistingIntervalRowSchema = Schema.Struct({
+  machine_id: Schema.String,
   window_resets_at_bucket: Schema.String,
   start_ts: Schema.String,
   end_ts: Schema.String,
@@ -247,7 +251,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
 
     findRecentIntervalsForContributor: (params) =>
       sql.all(
-        `SELECT window_resets_at_bucket, start_ts, end_ts, delta_pct, status
+        `SELECT machine_id, window_resets_at_bucket, start_ts, end_ts, delta_pct, status
          FROM raw_bursts
          WHERE contributor_hash = ?
            AND provider = ?
@@ -314,18 +318,41 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
                 delta_input_tokens + delta_cached_tokens + delta_cache_write_tokens
                   + delta_output_tokens + delta_reasoning_tokens AS local_tokens
          FROM raw_bursts
-         WHERE account_tag = ? AND provider = ? AND window_type = ? AND start_ts <= ? AND end_ts >= ? AND contributor_hash != ? AND is_canary = 0`,
-        [params.accountTag, params.provider, params.windowType, params.untilIso, params.sinceIso, params.excludeContributor],
+         WHERE account_tag = ?
+           AND provider = ?
+           AND status != 'monotonicity_rejected'
+           AND start_ts <= ?
+           AND end_ts >= ?
+           AND contributor_hash != ?
+           AND is_canary = 0`,
+        [params.accountTag, params.provider, params.untilIso, params.sinceIso, params.excludeContributor],
         AccountBurstRowSchema,
       ),
 
-    excludeAccountOverlaps: (ids, relabel) =>
-      sql.run(
-        `UPDATE raw_bursts SET status = 'overlap_excluded'
-         WHERE id IN (SELECT value FROM json_each(?))
-           AND (status = 'accepted' OR (id = ? AND status = 'outlier_excluded'))`,
-        [JSON.stringify(ids), relabel],
-      ).pipe(Effect.asVoid),
+    excludeAccountOverlaps: (ids, relabel) => {
+      const encodedIds = JSON.stringify(ids);
+      return sql.batch([
+        {
+          sql: `UPDATE raw_bursts SET status = 'overlap_excluded'
+                WHERE id IN (SELECT value FROM json_each(?))
+                  AND (status = 'accepted' OR (id = ? AND status = 'outlier_excluded'))`,
+          binds: [encodedIds, relabel],
+        },
+        {
+          sql: `DELETE FROM hourly_aggregates
+                WHERE EXISTS (
+                  SELECT 1 FROM raw_bursts rb
+                  WHERE rb.id IN (SELECT value FROM json_each(?))
+                    AND rb.provider = hourly_aggregates.provider
+                    AND rb.plan_tier = hourly_aggregates.plan_tier
+                    AND rb.window_type = hourly_aggregates.window_type
+                    AND hourly_aggregates.bucket_utc >= rb.bucket_utc
+                    AND hourly_aggregates.bucket_utc <= strftime('%Y-%m-%dT%H:%M:%SZ', datetime(rb.bucket_utc, '+24 hours'))
+                )`,
+          binds: [encodedIds],
+        },
+      ]);
+    },
 
     accountTagMembers: tag =>
       sql.all(

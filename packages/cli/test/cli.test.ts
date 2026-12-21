@@ -1554,6 +1554,10 @@ describe("Account tag", () => {
       .map(q => q.account_tag)).toEqual([tag, tag]);
     expect(parseAgyUsageOutput(usage("2027-01-03T00:00:00Z"), "2027-01-01T00:00:00Z", "1.5.32", cached)
       .map(q => q.account_tag)).toEqual([undefined, undefined]);
+    const ambiguous = { tier: "google_ai_ultra_ambiguous" as const, reset: "2027-01-02T00:00:00Z", account_tag: tag };
+    const ambReadings = parseAgyUsageOutput(usage("2027-01-02T00:00:00Z"), "2027-01-01T00:00:00Z", "1.5.32", ambiguous);
+    expect(ambReadings.map(q => q.account_tag)).toEqual([tag, tag]);
+    expect(ambReadings.map(q => q.detected_plan_tier)).toEqual([undefined, undefined]);
   });
 
   it("shows the uploaded tag in quotanerf log", async () => {

@@ -227,7 +227,6 @@ const excludeAccountOverlaps = Effect.fn("Ingestion.excludeAccountOverlaps")(fun
   const sameAccount = yield* store.findAccountBursts({
     accountTag: stored.account_tag,
     provider: stored.provider,
-    windowType: stored.window_type,
     excludeContributor: stored.contributor_hash,
     sinceIso: secondFloorIso(startMs - 1000),
     untilIso: secondFloorIso(endMs + 2000),
@@ -341,6 +340,7 @@ export const ingestCommunityBatch = Effect.fn("Ingestion.ingestCommunityBatch")(
 
     if (!saved.replayed && payload.end_ts >= lookbackIso) {
       recentIntervals.push({
+        machine_id: payload.machine_id,
         window_resets_at_bucket: canonicalResetsBucket,
         start_ts: payload.start_ts,
         end_ts: payload.end_ts,

@@ -257,9 +257,8 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
     );
     expect(bleed.status).toBe("web_bleed_diagnostic");
 
-    // A second machine_id under the same installation key is no longer special: overlaps
-    // are detected per account tag across installations instead.
-    const sameInstallation = classifyIncomingBurst(
+    // Same contributor, different machine, overlapping [14:15, 14:35] vs [14:05, 14:25]
+    const overlap = classifyIncomingBurst(
       makePayload({
         machine_id: "bbbbbbbb-e5f6-4789-abcd-ef0123456789",
         start_ts: "2026-12-15T14:15:00Z",
@@ -267,6 +266,7 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
       }),
       [
         {
+          machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
           window_resets_at_bucket: "2026-12-15T19:00:00Z",
           start_ts: "2026-12-15T14:05:00Z",
           end_ts: "2026-12-15T14:25:00Z",
@@ -275,7 +275,27 @@ describe("Physics, overlap, MAD, and nerf-shift detection", () => {
         },
       ],
     );
-    expect(sameInstallation.status).toBe("accepted");
+    expect(overlap.status).toBe("overlap_excluded");
+
+    // Sequential work inside the SAME UTC hour on another machine MUST be accepted.
+    const sequential = classifyIncomingBurst(
+      makePayload({
+        machine_id: "bbbbbbbb-e5f6-4789-abcd-ef0123456789",
+        start_ts: "2026-12-15T14:30:00Z",
+        end_ts: "2026-12-15T14:50:00Z",
+      }),
+      [
+        {
+          machine_id: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+          window_resets_at_bucket: "2026-12-15T19:00:00Z",
+          start_ts: "2026-12-15T14:05:00Z",
+          end_ts: "2026-12-15T14:25:00Z",
+          delta_pct: 6.5,
+          status: "accepted",
+        },
+      ],
+    );
+    expect(sequential.status).toBe("accepted");
     expect(intervalsOverlap("2026-12-15T13:50:00Z", "2026-12-15T14:05:00Z", "2026-12-15T14:00:00Z", "2026-12-15T14:20:00Z")).toBe(true);
   });
 

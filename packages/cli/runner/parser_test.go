@@ -170,8 +170,8 @@ func TestAgyStatusPlan(t *testing.T) {
 		t.Fatalf("expected ambiguous ultra marker, got: %s %v", raw, err)
 	}
 	usage := `{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":"2027-01-02T00:00:00Z"}]}]}}}`
-	if q := parseAgyUsageOutput([]byte(usage), "2027-01-01T00:00:00Z", "1.5.32", dir); len(q) != 1 || q[0].DetectedPlanTier != "" {
-		t.Fatalf("ambiguous ultra must not emit a guessed plan tier: %+v", q)
+	if q := parseAgyUsageOutput([]byte(usage), "2027-01-01T00:00:00Z", "1.5.32", dir); len(q) != 1 || q[0].DetectedPlanTier != "" || q[0].AccountTag != tag {
+		t.Fatalf("ambiguous ultra must keep account_tag without emitting a guessed plan tier: %+v", q)
 	}
 	recordAgyPlan(dir, strings.NewReader(strings.Replace(input, "Google AI Pro", "Free", 1)))
 	if _, err := os.Stat(filepath.Join(dir, "agy-plan.json")); !errors.Is(err, os.ErrNotExist) {

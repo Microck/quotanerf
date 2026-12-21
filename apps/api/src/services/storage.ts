@@ -131,7 +131,6 @@ export interface BurstStoreInterface {
   readonly findAccountBursts: (params: {
     readonly accountTag: string;
     readonly provider: Provider;
-    readonly windowType: WindowType;
     readonly excludeContributor: string;
     readonly sinceIso: string;
     readonly untilIso: string;
