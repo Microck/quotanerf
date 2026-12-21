@@ -20,9 +20,13 @@ run this to see exactly what quotanerf would send. it won't upload anything.
 npx -y quotanerf --dry-run
 ```
 
-if the list is empty, check whether quotanerf recognized your plan and saw your quota change.
+if the list is empty, check whether quotanerf recognized your plan. the current minute and the previous minute wait for a later sync.
 
-each report includes your provider, plan, model, effort setting, cli version, session times, token counts, number of turns and how much quota you used. quotanerf signs each report locally. the server can link reports from the same install using a random id and the public key.
+for each provider, quotanerf sends timestamped quota readings (window, percentage used, reset time and plan when known). it also sends turn counts and token totals for each active utc minute, grouped by model, reasoning effort and cli version. input, cached input, cache writes, output and reasoning are counted separately. this can show when you were active, including minutes when your quota didn't change.
+
+the server combines these readings and counts into intervals called bursts. public snapshots show burst totals only. older collectors and CLIProxyAPI still send completed bursts.
+
+quotanerf signs each report locally. the server can link reports from the same install using a random id and the public key.
 
 your prompts, code, file names, credentials and private key stay on your machine.
 
@@ -44,11 +48,13 @@ anyone who knows your account id and reset time can recompute the tag, so it is 
 
 ## share your usage
 
+the first time you enable sharing, existing logs can be included. preview them with `npx -y quotanerf --dry-run` first. `share disable` clears queued uploads. when you enable sharing again, collection for upload starts from that point. local `stats` still works while sharing is off.
+
 ```sh
 npx -y quotanerf share enable
 ```
 
-on windows, macos and linux, quotanerf checks your logs once at setup and every 15 minutes after that. it exits between checks. while sharing is on, it checks for signed updates once a day. add `--updates off` to the command above to skip update checks.
+on windows, macos and linux, quotanerf checks your logs once at setup and every 15 minutes after that. it exits between checks. while sharing is on, it checks for signed updates once a day. add `--updates off` to the command above to skip update checks. with updates off, the scheduled checks and status line hooks run only the version you installed. `npx -y quotanerf updates` shows which versions run. `npx` itself fetches the newest cli unless you pin it, so use `npx -y quotanerf@<version> …` to keep the installed version. the [cli guide](packages/cli/README.md#automatic-collector-updates) lists what `updates off` covers.
 
 | what you want to do | command |
 | --- | --- |
@@ -59,7 +65,7 @@ on windows, macos and linux, quotanerf checks your logs once at setup and every 
 
 ### what changes in my cli?
 
-claude code keeps your existing status line command. quotanerf wraps it to read quota percentages. if they're missing, quotanerf can launch claude in safe mode and read `/usage`. it can approve claude's folder trust prompt only for a new, empty private folder it creates. that trust persists. launching claude can use extra memory and run managed hooks.
+claude code keeps your existing status line command. quotanerf wraps it with the locally installed runner to read quota percentages. the hook never downloads quotanerf from npm. if they're missing, quotanerf can launch claude in safe mode and read `/usage`. it can approve claude's folder trust prompt only for a new, empty private folder it creates. that trust persists. launching claude can use extra memory and run managed hooks.
 
 for antigravity, quotanerf can add a status line reader if you don't already have a custom one. the [cli guide](packages/cli/README.md) covers setup and updates.
 
@@ -81,11 +87,11 @@ keep the management key in a dedicated private file readable by the scheduler. t
 
 each `proxy enable` records a new `proxy.enabled_at`. sync ignores earlier requests and uses the first quota observation at or after that time as the baseline. sync again after usage to measure a change. dry runs check metadata and show the last sync's proxy reports without consuming the queue or uploading.
 
-if you enabled proxy mode with 0.1.22, your next manual `quotanerf sync` or `quotanerf proxy enable` refreshes the scheduled runner and activates the shared lock, even with automatic updates off. `quotanerf proxy status` also performs this upgrade without consuming the queue. let any old scheduled run finish first.
+if you enabled proxy mode with 0.1.22, your next manual `quotanerf sync` or `quotanerf proxy enable` refreshes the scheduled runner and activates the shared lock. with automatic updates off, these commands refuse to replace the installed runner. add `--replace-runner` to accept the runner bundled in the cli you ran. `quotanerf proxy status` only reports the pending upgrade. let any old scheduled run finish first.
 
 keep the data directory on a local filesystem. file locks (`flock`) can be advisory or unreliable on NFS, SMB and FUSE mounts. manual and scheduled syncs share a lock. an overlapping sync skips that run. the CLI treats a lock helper that does not respond within 10 seconds at startup as busy. once acquired, the helper has two seconds to confirm ownership before a queue read or write to disk. a busy proxy switch exits with an error. retry when the sync finishes.
 
-proxy mode needs a native runner. enabling it refreshes the scheduled runner even with updates off. runners that encounter an unsupported lock protocol skip the proxy. if the helper is missing, sync continues with the active local sources and skips the proxy. you can still disable proxy mode. if the helper exits before the queue read, sync skips that read. after a read, sync checks for changes to the state file before saving if the lock was lost.
+proxy mode needs a native runner. enabling it refreshes the scheduled runner. with updates off, it needs `--replace-runner` unless the installed runner already matches. runners that encounter an unsupported lock protocol skip the proxy. if the helper is missing, sync continues with the active local sources and skips the proxy. you can still disable proxy mode. if the helper exits before the queue read, sync skips that read. after a read, sync checks for changes to the state file before saving if the lock was lost.
 
 `proxy disable` starts local codex and claude collection from that point and keeps queued reports.
 

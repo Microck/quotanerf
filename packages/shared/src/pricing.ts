@@ -153,6 +153,53 @@ export const REFERENCE_WORKLOADS = {
   }),
 } as const satisfies Record<Provider, ReferenceWorkload>;
 
+export interface ModelTokenUsage {
+  readonly model: string;
+  readonly input_tokens: number;
+  readonly cached_tokens: number;
+  readonly cache_write_tokens: number;
+  readonly output_tokens: number;
+  readonly reasoning_tokens: number;
+}
+
+/**
+ * Price a burst that used several models. Returns one rate per token type, each the
+ * token-weighted average of the models' rates, so that
+ * computeTokenUsd(burst totals, blended) equals the sum of each model's own cost and
+ * the estimator's reference-price scaling stays exact per model.
+ * Returns undefined when any model with tokens has no known rate.
+ */
+export function blendTokenPrices(
+  usages: ReadonlyArray<ModelTokenUsage>,
+  resolve: (model: string) => TokenPriceRates | undefined,
+): TokenPriceRates | undefined {
+  const keys = ["inputPer1M", "cachedInputPer1M", "cacheWritePer1M", "outputPer1M", "reasoningPer1M"] as const;
+  const fields = ["input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens"] as const;
+  const cost = [0, 0, 0, 0, 0];
+  const tokens = [0, 0, 0, 0, 0];
+  let fallback: TokenPriceRates | undefined;
+  for (const usage of usages) {
+    const used = fields.reduce((sum, field) => sum + usage[field], 0);
+    if (used === 0) continue;
+    const rates = resolve(usage.model);
+    if (rates === undefined) return undefined;
+    fallback ??= rates;
+    fields.forEach((field, i) => {
+      cost[i]! += usage[field] * rates[keys[i]!];
+      tokens[i]! += usage[field];
+    });
+  }
+  if (fallback === undefined) return undefined;
+  const blended = (i: number) => (tokens[i]! > 0 ? cost[i]! / tokens[i]! : fallback[keys[i]!]);
+  return {
+    inputPer1M: blended(0),
+    cachedInputPer1M: blended(1),
+    cacheWritePer1M: blended(2),
+    outputPer1M: blended(3),
+    reasoningPer1M: blended(4),
+  };
+}
+
 export function totalTokensOf(tokens: TokenCountVector): number {
   return (
     tokens.delta_input_tokens +

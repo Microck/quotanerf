@@ -95,7 +95,7 @@ func scanSources(p Paths, state *State, proxy bool) ([]Turn, []Quota, map[string
 		quotas = slices.DeleteFunc(quotas, func(q Quota) bool { return q.TimestampMs <= state.LocalSinceMs })
 	}
 
-	if err := pollAgyUsageCli(p.AntigravityQuotaFile); err != nil {
+	if err := pollAgyUsageCliForHome(p.AntigravityQuotaFile, p.HomeDir); err != nil {
 		return nil, nil, nil, err
 	}
 	agyTurns, agyQuotas, err := scanAntigravityLogs(p, cursors, chunkBuf)
@@ -104,6 +104,12 @@ func scanSources(p Paths, state *State, proxy bool) ([]Turn, []Quota, map[string
 	}
 	turns = append(turns, agyTurns...)
 	quotas = append(quotas, agyQuotas...)
+
+	// Also fence records from before an explicit share pause/resume across all providers.
+	if state != nil && state.ShareSinceMs > 0 {
+		turns = slices.DeleteFunc(turns, func(t Turn) bool { return t.TimestampMs <= state.ShareSinceMs })
+		quotas = slices.DeleteFunc(quotas, func(q Quota) bool { return q.TimestampMs <= state.ShareSinceMs })
+	}
 
 	if state != nil {
 		state.Cursors = cursors.items

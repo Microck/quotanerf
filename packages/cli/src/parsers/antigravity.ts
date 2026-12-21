@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, appendFile, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -241,6 +242,32 @@ export async function configureAgyStatus(file: string, runner: string, install: 
   return true;
 }
 
+const AGY_HOOK_MARKER = /\bquotanerf-sync(?:\.exe)?(?:['"]|\s|$).*--agy-status(?:\s|$)/;
+
+export type AgyStatusLineHook =
+  | { readonly kind: "local"; readonly runner: string }
+  | { readonly kind: "custom" };
+
+/** The QuotaNerf status line currently configured for Antigravity, if any. */
+export async function readAgyStatusRunner(file: string): Promise<AgyStatusLineHook | undefined> {
+  assertPathNotCredential(file);
+  const raw = await readFile(file, "utf8").catch(() => "");
+  const settings = Schema.decodeUnknownOption(SettingsJson)(raw);
+  if (Option.isNone(settings)) return undefined;
+  const status = Schema.decodeUnknownOption(StatusCommand)(settings.value["statusLine"]);
+  if (Option.isNone(status)) return undefined;
+  const command = status.value.command;
+  const win = /^cd \/d (.+) && \.\\(\S+) --agy-status$/.exec(command);
+  if (win?.[1] !== undefined && win[2] !== undefined) {
+    return { kind: "local", runner: path.join(win[1], win[2]) };
+  }
+  const posix = /^'((?:[^']|'\\'')*)' --agy-status$/.exec(command);
+  if (posix?.[1] !== undefined) {
+    return { kind: "local", runner: posix[1].replaceAll("'\\''", "'") };
+  }
+  return AGY_HOOK_MARKER.test(command) ? { kind: "custom" } : undefined;
+}
+
 async function readAgyPlan(file: string) {
   const planPath = path.join(path.dirname(file), "agy-plan.json");
   assertPathNotCredential(planPath);
@@ -249,55 +276,243 @@ async function readAgyPlan(file: string) {
 }
 
 const ActiveRelease = Schema.fromJsonString(Schema.Struct({ releaseId: Schema.String }));
+const InstallComplete = Schema.fromJsonString(
+  Schema.Struct({
+    executable: Schema.optionalKey(
+      Schema.Struct({
+        name: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  }),
+);
 
-// T3 replaces active.json on upgrade. Resolve it per check without changing the user's PATH.
-export async function agyEnvironment(homeDir = homedir()): Promise<NodeJS.ProcessEnv> {
-  const search = process.env["PATH"];
-  if (!search) return process.env;
+function isValidExecutableBasename(name: string): boolean {
+  return (
+    name.length > 0 &&
+    /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name) &&
+    !name.includes("..") &&
+    path.basename(name) === name
+  );
+}
+
+async function isExecutableFile(filePath: string): Promise<boolean> {
+  assertPathNotCredential(filePath);
+  const info = await stat(filePath).catch(() => undefined);
+  if (!info?.isFile()) return false;
+  if (process.platform === "win32") return true;
+  return access(filePath, constants.X_OK).then(() => true, () => false);
+}
+
+function windowsPathExts(env: NodeJS.ProcessEnv): ReadonlyArray<string> {
+  const raw = env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD";
+  return raw.split(";").map((ext) => ext.trim()).filter((ext) => ext.length > 0);
+}
+
+async function findExecutableOnPath(command: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const search = env["PATH"]?.trim();
+  if (!search) return undefined;
+  const exts = process.platform === "win32"
+    ? (path.extname(command) ? ["", ...windowsPathExts(env)] : windowsPathExts(env))
+    : [""];
+  for (const dir of search.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, command + ext);
+      if (await isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+async function resolveManagedReleaseDir(homeDir: string): Promise<string | undefined> {
   const root = path.join(homeDir, ".t3", "tools", "antigravity-acp", process.platform + "-" + process.arch);
   const manifest = path.join(root, "active.json");
   assertPathNotCredential(manifest);
   const raw = await readFile(manifest, "utf8").catch(() => "");
   const active = Schema.decodeUnknownOption(ActiveRelease)(raw);
-  if (Option.isNone(active) || !/^[a-f0-9]{64}$/.test(active.value.releaseId)) return process.env;
+  if (Option.isNone(active) || !/^[a-f0-9]{64}$/.test(active.value.releaseId)) return undefined;
   const dir = path.join(root, "versions", active.value.releaseId);
   assertPathNotCredential(dir);
+  const realRoot = await realpath(root).catch(() => undefined);
+  const realDir = await realpath(dir).catch(() => undefined);
+  if (!realRoot || !realDir || realDir !== path.join(realRoot, "versions", active.value.releaseId)) {
+    return undefined;
+  }
+  return dir;
+}
+
+async function managedCandidateNames(dir: string): Promise<ReadonlyArray<string> | undefined> {
+  const manifest = path.join(dir, ".install-complete.json");
+  assertPathNotCredential(manifest);
+  let raw: string | undefined;
+  try {
+    raw = await readFile(manifest, "utf8");
+  } catch (error) {
+    if (!isEnoentError(error)) return undefined;
+  }
+  if (raw !== undefined) {
+    const parsed = Schema.decodeUnknownOption(InstallComplete)(raw);
+    if (Option.isNone(parsed)) return undefined;
+    const configured = parsed.value.executable?.name;
+    if (configured !== undefined) {
+      if (!isValidExecutableBasename(configured)) return undefined;
+      if (process.platform === "win32" && !configured.toLowerCase().endsWith(".exe")) {
+        return [configured, `${configured}.exe`];
+      }
+      return [configured];
+    }
+  }
+  return process.platform === "win32" ? ["antigravity.exe", "agy.exe"] : ["antigravity", "agy"];
+}
+
+async function resolveManagedAgyBinary(homeDir = homedir()): Promise<string | undefined> {
+  if (!process.env["PATH"]?.trim()) return undefined;
+  const dir = await resolveManagedReleaseDir(homeDir);
+  if (!dir) return undefined;
+  const realDir = await realpath(dir).catch(() => undefined);
+  if (!realDir) return undefined;
+  const names = await managedCandidateNames(dir);
+  if (!names) return undefined;
+  for (const name of names) {
+    const candidate = path.join(dir, name);
+    assertPathNotCredential(candidate);
+    const realCandidate = await realpath(candidate).catch(() => undefined);
+    if (!realCandidate) continue;
+    const rel = path.relative(realDir, realCandidate);
+    if (rel.length === 0 || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    if (await isExecutableFile(realCandidate)) return candidate;
+  }
+  return undefined;
+}
+
+export interface ResolvedAgyCommand {
+  readonly binary: string;
+  readonly managed: boolean;
+}
+
+/**
+ * Resolve the Antigravity CLI executable, preferring standalone `agy` on PATH
+ * before falling back to T3 Code's active managed `antigravity-acp` release.
+ */
+export async function resolveAgyCommand(homeDir = homedir()): Promise<ResolvedAgyCommand | undefined> {
+  if (!process.env["PATH"]?.trim()) return undefined;
+  if (await findExecutableOnPath("agy", process.env)) {
+    return { binary: "agy", managed: false };
+  }
+  const managed = await resolveManagedAgyBinary(homeDir);
+  if (managed) {
+    return { binary: managed, managed: true };
+  }
+  return undefined;
+}
+
+// T3 replaces active.json on upgrade. Resolve it per check without changing the user's PATH.
+export async function agyEnvironment(homeDir = homedir()): Promise<NodeJS.ProcessEnv> {
+  const search = process.env["PATH"];
+  if (!search) return process.env;
+  const dir = await resolveManagedReleaseDir(homeDir);
+  if (!dir) return process.env;
   return { ...process.env, PATH: search + path.delimiter + dir };
+}
+
+function agyUsageEnv(usageHome: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    const upper = key.toUpperCase();
+    if (
+      upper === "GEMINI_HOME" ||
+      upper === "ANTIGRAVITY_APP_DATA_DIR" ||
+      upper === "HOME" ||
+      (process.platform === "win32" && upper === "USERPROFILE")
+    ) {
+      continue;
+    }
+    env[key] = value;
+  }
+  env["HOME"] = usageHome;
+  if (process.platform === "win32") {
+    env["USERPROFILE"] = usageHome;
+  }
+  return env;
+}
+
+async function execAgyCommand(
+  binary: string,
+  args: ReadonlyArray<string>,
+  env: NodeJS.ProcessEnv,
+  timeout: number,
+): Promise<{ readonly stdout?: string; readonly enoent: boolean }> {
+  try {
+    const res = await execFileAsync(binary, args, { env, timeout, windowsHide: true });
+    return { stdout: res.stdout, enoent: false };
+  } catch (error) {
+    return { enoent: isEnoentError(error) };
+  }
+}
+
+async function queryAgyUsageReadings(
+  binary: string,
+  candidateEnvs: ReadonlyArray<NodeJS.ProcessEnv>,
+  nowIso: string,
+  cachedPlan: typeof PlanJson.Type | undefined,
+): Promise<ReadonlyArray<QuotaSnapshotEvent>> {
+  const firstEnv = candidateEnvs[0];
+  if (!firstEnv) return [];
+
+  const [verRes, firstUsage] = await Promise.all([
+    execAgyCommand(binary, ["--version"], process.env, 3_000),
+    execAgyCommand(binary, ["usage", "--json"], firstEnv, 12_000),
+  ]);
+  const cliVersion = verRes.stdout !== undefined ? normalizeCliVersion(verRes.stdout) : "unknown";
+
+  for (let i = 0; i < candidateEnvs.length; i++) {
+    const result = i === 0
+      ? firstUsage
+      : await execAgyCommand(binary, ["usage", "--json"], candidateEnvs[i]!, 12_000);
+    if (result.enoent) return [];
+    if (result.stdout) {
+      const readings = parseAgyUsageOutput(result.stdout, nowIso, cliVersion, cachedPlan);
+      if (readings.length > 0) return readings;
+    }
+  }
+
+  for (const env of candidateEnvs) {
+    const fallback = await execAgyCommand(binary, ["-p", "/usage", "--output-format", "json"], env, 8_000);
+    if (fallback.enoent) return [];
+    if (fallback.stdout) {
+      const readings = parseAgyUsageOutput(fallback.stdout, nowIso, cliVersion, cachedPlan);
+      if (readings.length > 0) return readings;
+    }
+  }
+
+  return [];
 }
 
 export async function pollAgyUsageCli(
   quotaFilePath: string,
   nowDate?: Date,
-  homeDir?: string,
+  homeDir = homedir(),
 ): Promise<ReadonlyArray<QuotaSnapshotEvent>> {
   assertPathNotCredential(quotaFilePath);
+  const resolved = await resolveAgyCommand(homeDir);
+  if (!resolved) return [];
+
   const nowIso = formatUtcIso(nowDate ?? new Date());
+  const usageHome = await managedUsageHome(homeDir);
+  const defaultEnv = process.env;
+  const usageEnv = usageHome ? agyUsageEnv(usageHome) : undefined;
+  const candidateEnvs = resolved.managed && usageEnv
+    ? [usageEnv, defaultEnv]
+    : usageEnv
+      ? [defaultEnv, usageEnv]
+      : [defaultEnv];
 
-  const env = await agyEnvironment(homeDir);
-  const [verRes, usageRes] = await Promise.allSettled([
-    execFileAsync("agy", ["--version"], { env, timeout: 3_000, windowsHide: true }),
-    execFileAsync("agy", ["usage", "--json"], { env, timeout: 12_000, windowsHide: true }),
-  ]);
-
-  const cliVersion =
-    verRes.status === "fulfilled" ? normalizeCliVersion(verRes.value.stdout) : "unknown";
-
-  let stdout = "";
-  if (usageRes.status === "fulfilled") {
-    stdout = usageRes.value.stdout;
-  } else {
-    if (isEnoentError(usageRes.reason)) return [];
-    try {
-      const fallback = await execFileAsync("agy", ["-p", "/usage", "--output-format", "json"], {
-        env, timeout: 8_000, windowsHide: true,
-      });
-      stdout = fallback.stdout;
-    } catch {
-      return [];
-    }
-  }
-
-  const readings = parseAgyUsageOutput(stdout, nowIso, cliVersion, await readAgyPlan(quotaFilePath));
+  const readings = await queryAgyUsageReadings(
+    resolved.binary,
+    candidateEnvs,
+    nowIso,
+    await readAgyPlan(quotaFilePath),
+  );
   if (readings.length > 0) {
     await mkdir(path.dirname(quotaFilePath), { recursive: true });
     const lines = readings.map((s) =>
@@ -377,14 +592,55 @@ function processAgyTranscriptLine(
   });
 }
 
-async function managedBrain(home: string) {
+async function managedProfileDir(home: string): Promise<string | undefined> {
+  if (!home) return undefined;
   const root = path.join(home, ".t3", "userdata", "providers", "antigravity");
+  assertPathNotCredential(root);
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
-  const profiles = entries.filter(entry => entry.isDirectory() && /^[a-f0-9]{64}$/i.test(entry.name));
+  const profiles = entries.filter(
+    (entry) => entry.isDirectory() && /^[a-f0-9]{64}$/i.test(entry.name),
+  );
   const profile = profiles[0];
-  if (!profile || profiles.length !== 1) return;
-  const brain = path.join(root, profile.name, "antigravity-acp", "brain");
-  if (await realpath(brain).catch(() => undefined) === brain) return brain;
+  if (!profile || profiles.length !== 1) return undefined;
+  const profileDir = path.join(root, profile.name);
+  assertPathNotCredential(profileDir);
+  const realRoot = await realpath(root).catch(() => undefined);
+  const realProfile = await realpath(profileDir).catch(() => undefined);
+  if (!realRoot || !realProfile || realProfile !== path.join(realRoot, profile.name)) {
+    return undefined;
+  }
+  return profileDir;
+}
+
+async function managedProfileSubpath(
+  home: string,
+  expectDir: boolean,
+  ...segments: ReadonlyArray<string>
+): Promise<string | undefined> {
+  const profileDir = await managedProfileDir(home);
+  if (!profileDir) return undefined;
+  const target = path.join(profileDir, ...segments);
+  assertPathNotCredential(target);
+  const realProfile = await realpath(profileDir).catch(() => undefined);
+  const realTarget = await realpath(target).catch(() => undefined);
+  if (!realProfile || !realTarget || realTarget !== path.join(realProfile, ...segments)) {
+    return undefined;
+  }
+  const info = await stat(realTarget).catch(() => undefined);
+  if (expectDir ? !info?.isDirectory() : !info?.isFile()) return undefined;
+  return target;
+}
+
+export async function managedBrain(home: string): Promise<string | undefined> {
+  return managedProfileSubpath(home, true, "antigravity-acp", "brain");
+}
+
+export async function managedUsageHome(home: string): Promise<string | undefined> {
+  return managedProfileSubpath(home, true, "usage-home");
+}
+
+async function managedSettingsFile(home: string): Promise<string | undefined> {
+  return managedProfileSubpath(home, false, "antigravity-acp", "settings.json");
 }
 
 /**
@@ -419,7 +675,11 @@ export async function scanAntigravityLogs(
 
   const turns: Array<TokenTurnEvent> = [];
   let totalBytes = 0;
-  const defaultModel = files.length ? await readDefaultAgyModel(options.settingsFilePath) : "unknown";
+  let defaultModel = files.length ? await readDefaultAgyModel(options.settingsFilePath) : "unknown";
+  if (defaultModel === "unknown" && files.length && options.homeDir) {
+    const managedSettings = await managedSettingsFile(options.homeDir);
+    if (managedSettings) defaultModel = await readDefaultAgyModel(managedSettings);
+  }
 
   for (const filePath of files) {
     const prev = ignore ? undefined : options.cursors.get(filePath);

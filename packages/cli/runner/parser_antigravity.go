@@ -284,43 +284,150 @@ func agyToolRoot(home string) string {
 	return filepath.Join(home, ".t3", "tools", "antigravity-acp", platform+"-"+arch)
 }
 
-func resolveAgy() string {
-	if bin, err := exec.LookPath("agy"); err == nil {
-		return bin
+var executableBasenameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+
+func isValidExecutableBasename(name string) bool {
+	return name != "" &&
+		executableBasenameRe.MatchString(name) &&
+		!strings.Contains(name, "..") &&
+		filepath.Base(name) == name
+}
+
+func resolveAgyHomeDir(home string) string {
+	if home != "" {
+		return home
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
+	userHome, _ := os.UserHomeDir()
+	if runtime.GOOS == "windows" {
+		return cmp.Or(userHome, os.Getenv("HOME"))
+	}
+	return cmp.Or(os.Getenv("HOME"), userHome)
+}
+
+func managedCandidateNames(dir string) ([]string, bool) {
+	manifest := filepath.Join(dir, ".install-complete.json")
+	if safePath(manifest) != nil {
+		return nil, false
+	}
+	var installed struct {
+		Executable *struct {
+			Name *string `json:"name"`
+		} `json:"executable"`
+	}
+	err := readJSON(manifest, &installed)
+	if err == nil {
+		if installed.Executable != nil && installed.Executable.Name != nil {
+			name := *installed.Executable.Name
+			if !isValidExecutableBasename(name) {
+				return nil, false
+			}
+			if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
+				return []string{name, name + ".exe"}, true
+			}
+			return []string{name}, true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, false
+	}
+	if runtime.GOOS == "windows" {
+		return []string{"antigravity.exe", "agy.exe"}, true
+	}
+	return []string{"antigravity", "agy"}, true
+}
+
+func resolveAgyTarget(home string) (string, bool) {
+	if strings.TrimSpace(os.Getenv("PATH")) == "" {
+		return "", false
+	}
+	if bin, err := exec.LookPath("agy"); err == nil {
+		return bin, false
+	}
+	home = resolveAgyHomeDir(home)
+	if home == "" {
+		return "", false
 	}
 	root := agyToolRoot(home)
 	var active struct {
 		ReleaseID string `json:"releaseId"`
 	}
 	if readJSON(filepath.Join(root, "active.json"), &active) != nil || len(active.ReleaseID) != 64 {
-		return ""
+		return "", false
 	}
 	if _, err := hex.DecodeString(active.ReleaseID); err != nil {
-		return ""
+		return "", false
 	}
-	name := "agy"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
+	dir := filepath.Join(root, "versions", active.ReleaseID)
+	if safePath(dir) != nil {
+		return "", false
 	}
-	binary := filepath.Join(root, "versions", active.ReleaseID, name)
-	if safePath(binary) != nil {
-		return ""
-	}
-	bin, err := exec.LookPath(binary)
+	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return ""
+		return "", false
 	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", false
+	}
+	if realDir != filepath.Join(realRoot, "versions", active.ReleaseID) {
+		return "", false
+	}
+	names, ok := managedCandidateNames(dir)
+	if !ok {
+		return "", false
+	}
+	for _, name := range names {
+		candidate := filepath.Join(dir, name)
+		if safePath(candidate) != nil {
+			continue
+		}
+		realCandidate, err := filepath.EvalSymlinks(candidate)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(realDir, realCandidate)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			continue
+		}
+		if bin, err := exec.LookPath(candidate); err == nil {
+			return bin, true
+		}
+	}
+	return "", false
+}
+
+func resolveAgy() string {
+	bin, _ := resolveAgyTarget("")
 	return bin
 }
 
+func agyUsageEnv(usageHome string) []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+2)
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if upper == "GEMINI_HOME" ||
+			upper == "ANTIGRAVITY_APP_DATA_DIR" ||
+			upper == "HOME" ||
+			(runtime.GOOS == "windows" && upper == "USERPROFILE") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "HOME="+usageHome)
+	if runtime.GOOS == "windows" {
+		out = append(out, "USERPROFILE="+usageHome)
+	}
+	return out
+}
+
 var (
-	csrfFlagRe     = regexp.MustCompile(`--csrf_token(?:=|\s+)([^\s"']+)`)
-	listenPortRe   = regexp.MustCompile(`(?:127\.0\.0\.1|localhost|\[::1\]|\*):(\d+)\b`)
-	antigravityRe  = regexp.MustCompile(`(?i)antigravity`)
+	csrfFlagRe    = regexp.MustCompile(`--csrf_token(?:=|\s+)([^\s"']+)`)
+	listenPortRe  = regexp.MustCompile(`(?:127\.0\.0\.1|localhost|\[::1\]|\*):(\d+)\b`)
+	antigravityRe = regexp.MustCompile(`(?i)antigravity`)
 )
 
 // parseAgyUserStatusTier extracts only userStatus.userTier.id from a local
@@ -480,7 +587,7 @@ func probeAgyLocalServerTier() string {
 // --settings statusLine pointing at this binary (--agy-status), so T3 Code and
 // headless agy users get agy-plan.json populated without opening agy manually
 // or modifying their settings.json. Throttled to once per 6 hours.
-func probeAgyStatusLinePlan(agyBin, dir string) {
+func probeAgyStatusLinePlan(agyBin, dir string, env []string) {
 	if agyBin == "" || dir == "" {
 		return
 	}
@@ -517,6 +624,9 @@ func probeAgyStatusLinePlan(agyBin, dir string) {
 	_ = terminal.Resize(120, 30)
 	cmd := terminal.Command(agyBin, "--settings", string(settingsJSON))
 	cmd.Dir = dir
+	if len(env) > 0 {
+		cmd.Env = env
+	}
 	if cmd.Start() != nil {
 		return
 	}
@@ -546,10 +656,22 @@ func probeAgyStatusLinePlan(agyBin, dir string) {
 	}
 }
 
+func runAgyOutput(ctx context.Context, agyBin string, env []string, args ...string) ([]byte, error) {
+	cmd := backgroundCommand(ctx, agyBin, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	return cmd.Output()
+}
+
 // pollAgyUsageCli queries the local agy CLI for current quota usage and appends
 // settled samples to quotaFilePath. Absent or failing CLIs are ignored cleanly;
 // only safePath violations are returned as errors.
 func pollAgyUsageCli(quotaFilePath string) error {
+	return pollAgyUsageCliForHome(quotaFilePath, "")
+}
+
+func pollAgyUsageCliForHome(quotaFilePath, homeDir string) error {
 	if quotaFilePath == "" || strings.TrimSpace(os.Getenv("PATH")) == "" {
 		return nil
 	}
@@ -557,12 +679,27 @@ func pollAgyUsageCli(quotaFilePath string) error {
 		return err
 	}
 
-	agyBin := resolveAgy()
+	agyBin, managed := resolveAgyTarget(homeDir)
 	if agyBin == "" {
 		return nil
 	}
 
+	home := resolveAgyHomeDir(homeDir)
+	usageHome := managedUsageHome(home)
+	var candidateEnvs [][]string
+	if usageHome != "" {
+		usageEnv := agyUsageEnv(usageHome)
+		if managed {
+			candidateEnvs = [][]string{usageEnv, nil}
+		} else {
+			candidateEnvs = [][]string{nil, usageEnv}
+		}
+	} else {
+		candidateEnvs = [][]string{nil}
+	}
+
 	nowIso := formatUtcIsoMs(time.Now().UnixMilli())
+	dataDir := filepath.Dir(quotaFilePath)
 
 	var (
 		verOut   []byte
@@ -582,7 +719,7 @@ func pollAgyUsageCli(quotaFilePath string) error {
 		defer wg.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
-		usageOut, usageErr = backgroundCommand(ctx, agyBin, "usage", "--json").Output()
+		usageOut, usageErr = runAgyOutput(ctx, agyBin, candidateEnvs[0], "usage", "--json")
 	}()
 	wg.Wait()
 
@@ -591,27 +728,57 @@ func pollAgyUsageCli(quotaFilePath string) error {
 		cliVersion = normalizeCliVersion(string(verOut))
 	}
 
-	stdout := usageOut
-	if usageErr != nil {
-		if errors.Is(usageErr, exec.ErrNotFound) || errors.Is(usageErr, os.ErrNotExist) {
-			return nil
+	var (
+		quotas     []Quota
+		winningOut []byte
+		winningEnv []string
+	)
+	for i, env := range candidateEnvs {
+		out, err := usageOut, usageErr
+		if i > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			out, err = runAgyOutput(ctx, agyBin, env, "usage", "--json")
+			cancel()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		fallbackOut, fallbackErr := backgroundCommand(ctx, agyBin, "-p", "/usage", "--output-format", "json").Output()
-		cancel()
-		if fallbackErr != nil {
-			return nil
+		if err != nil {
+			if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			continue
 		}
-		stdout = fallbackOut
+		if parsed := parseAgyUsageOutput(out, nowIso, cliVersion, dataDir); len(parsed) > 0 {
+			quotas = parsed
+			winningOut = out
+			winningEnv = env
+			break
+		}
 	}
 
-	dataDir := filepath.Dir(quotaFilePath)
-	quotas := parseAgyUsageOutput(stdout, nowIso, cliVersion, dataDir)
+	if len(quotas) == 0 {
+		for _, env := range candidateEnvs {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			fallbackOut, fallbackErr := runAgyOutput(ctx, agyBin, env, "-p", "/usage", "--output-format", "json")
+			cancel()
+			if fallbackErr != nil {
+				if errors.Is(fallbackErr, exec.ErrNotFound) || errors.Is(fallbackErr, os.ErrNotExist) {
+					return nil
+				}
+				continue
+			}
+			if parsed := parseAgyUsageOutput(fallbackOut, nowIso, cliVersion, dataDir); len(parsed) > 0 {
+				quotas = parsed
+				winningOut = fallbackOut
+				winningEnv = env
+				break
+			}
+		}
+	}
+
 	if len(quotas) > 0 && quotas[0].DetectedPlanTier == "" {
 		tier := probeAgyLocalServerTier()
 		if tier == "" {
-			probeAgyStatusLinePlan(agyBin, dataDir)
-			if reparsed := parseAgyUsageOutput(stdout, nowIso, cliVersion, dataDir); len(reparsed) > 0 && reparsed[0].DetectedPlanTier != "" {
+			probeAgyStatusLinePlan(agyBin, dataDir, winningEnv)
+			if reparsed := parseAgyUsageOutput(winningOut, nowIso, cliVersion, dataDir); len(reparsed) > 0 && reparsed[0].DetectedPlanTier != "" {
 				quotas = reparsed
 			}
 		} else {
@@ -736,17 +903,20 @@ func processAgyTranscriptLine(line []byte, defaultModel string, turns *[]Turn) {
 	})
 }
 
-// T3 stores ACP transcripts separately. Never combine multiple managed profiles.
-func managedBrain(home string) string {
+// T3 stores ACP data in a single hashed profile directory. Never combine multiple managed profiles.
+func managedProfileDir(home string) string {
 	if home == "" {
 		return ""
 	}
 	root := filepath.Join(home, ".t3", "userdata", "providers", "antigravity")
+	if safePath(root) != nil {
+		return ""
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return ""
 	}
-	var brain string
+	var profileName string
 	for _, e := range entries {
 		if !e.IsDir() || len(e.Name()) != 64 {
 			continue
@@ -754,15 +924,72 @@ func managedBrain(home string) string {
 		if _, err := hex.DecodeString(e.Name()); err != nil {
 			continue
 		}
-		if brain != "" {
+		if profileName != "" {
 			return ""
 		}
-		brain = filepath.Join(root, e.Name(), "antigravity-acp", "brain")
+		profileName = e.Name()
 	}
-	if resolved, err := filepath.EvalSymlinks(brain); err != nil || resolved != brain {
+	if profileName == "" {
 		return ""
 	}
-	return brain
+	profileDir := filepath.Join(root, profileName)
+	if safePath(profileDir) != nil {
+		return ""
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return ""
+	}
+	realProfile, err := filepath.EvalSymlinks(profileDir)
+	if err != nil || realProfile != filepath.Join(realRoot, profileName) {
+		return ""
+	}
+	return profileDir
+}
+
+func managedProfileSubpath(home string, expectDir bool, segments ...string) string {
+	profileDir := managedProfileDir(home)
+	if profileDir == "" {
+		return ""
+	}
+	parts := append([]string{profileDir}, segments...)
+	target := filepath.Join(parts...)
+	if safePath(target) != nil {
+		return ""
+	}
+	realProfile, err := filepath.EvalSymlinks(profileDir)
+	if err != nil {
+		return ""
+	}
+	expectedParts := append([]string{realProfile}, segments...)
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil || realTarget != filepath.Join(expectedParts...) {
+		return ""
+	}
+	info, err := os.Stat(realTarget)
+	if err != nil {
+		return ""
+	}
+	if expectDir {
+		if !info.IsDir() {
+			return ""
+		}
+	} else if !info.Mode().IsRegular() {
+		return ""
+	}
+	return target
+}
+
+func managedBrain(home string) string {
+	return managedProfileSubpath(home, true, "antigravity-acp", "brain")
+}
+
+func managedUsageHome(home string) string {
+	return managedProfileSubpath(home, true, "usage-home")
+}
+
+func managedSettingsFile(home string) string {
+	return managedProfileSubpath(home, false, "antigravity-acp", "settings.json")
 }
 
 // scanAntigravityLogs incrementally scans Antigravity conversation transcripts,
@@ -806,6 +1033,14 @@ func scanAntigravityLogs(
 		defaultModel, err = readDefaultAgyModel(p.AntigravitySettingsFile)
 		if err != nil {
 			return nil, nil, err
+		}
+		if defaultModel == "unknown" {
+			if managedSettings := managedSettingsFile(p.HomeDir); managedSettings != "" {
+				defaultModel, err = readDefaultAgyModel(managedSettings)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
 		}
 	}
 

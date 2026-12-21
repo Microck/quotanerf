@@ -11,3 +11,4 @@ export * from "./parsers/claude.ts";
 export * from "./parsers/antigravity.ts";
 export * from "./parsers/omp.ts";
 export * from "./account-tag.ts";
+export * from "./version.ts";
