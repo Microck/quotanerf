@@ -97,10 +97,15 @@ func TestCodexAccountTagSurvivesResumedScans(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.WriteString(codexTagEvent(9, 14))
+	// A turn without rate_limits on the resumed scan must still carry the active weekly tag.
+	f.WriteString(`{"timestamp":"2026-12-15T14:10:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"output_tokens":50}}}}` + "\n")
 	f.Close()
-	_, resumed, _, err := scan(p, state)
+	resumedTurns, resumed, _, err := scan(p, state)
 	if err != nil || len(resumed) != 2 || resumed[0].AccountTag != weekly || resumed[1].AccountTag != weekly {
 		t.Fatalf("resumed scan lost the tag: %v %+v", err, resumed)
+	}
+	if len(resumedTurns) != 2 || resumedTurns[0].AccountTag != weekly || resumedTurns[1].AccountTag != weekly {
+		t.Fatalf("resumed rate_limits-free turn lost the tag: %+v", resumedTurns)
 	}
 
 	state.collectReports(Config{MachineID: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"}, nil, append(quotas[:2], resumed...), 1900000000000)

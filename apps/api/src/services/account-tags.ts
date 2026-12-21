@@ -64,13 +64,14 @@ export function accountTagExpiryMs(window: AccountTagWindow): number {
  */
 export const runAccountTagRetention = Effect.fn("AccountTags.retention")(function* (nowIso?: string) {
   const store = yield* BurstStore;
-  const now = Date.parse(nowIso ?? formatUtcIso());
+  const retiredAt = nowIso ?? formatUtcIso();
+  const now = Date.parse(retiredAt);
   const expired = (yield* store.accountTagWindows()).filter((w) => accountTagExpiryMs(w) <= now);
   if (expired.length === 0) return 0;
   const owners = accountOwners(yield* store.accountTagMembers());
   for (const window of expired) {
     const owner = owners.get(window.account_tag);
-    if (owner !== undefined) yield* store.retireAccountTag(window.account_tag, owner);
+    if (owner !== undefined) yield* store.retireAccountTag(window.account_tag, owner, retiredAt);
   }
   return expired.length;
 });

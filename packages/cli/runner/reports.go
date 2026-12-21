@@ -197,11 +197,96 @@ func reportBatchBytes(r ReportV2) int {
 	return batchWrapperBytes + len(body)
 }
 
+const weekMs = 7 * 24 * 60 * 60 * 1000
+
+func validActiveAccountTag(active ActiveAccountTag) (ActiveAccountTag, bool) {
+	tag := validAccountTag(active.Tag)
+	if tag == "" || active.ResetMs <= 0 {
+		return ActiveAccountTag{}, false
+	}
+	return ActiveAccountTag{Tag: tag, ResetMs: active.ResetMs}, true
+}
+
+func nextActiveAccountTag(provider, override string, quotas []Quota, nowMs int64, prior ActiveAccountTag) (ActiveAccountTag, bool) {
+	validPrior, hasPrior := validActiveAccountTag(prior)
+	if len(quotas) == 0 {
+		if hasPrior && validPrior.ResetMs > nowMs {
+			return validPrior, true
+		}
+		return ActiveAccountTag{}, false
+	}
+	tags := map[string]bool{}
+	for _, q := range quotas {
+		tags[validAccountTag(q.AccountTag)] = true
+	}
+	if len(tags) != 1 {
+		return ActiveAccountTag{}, false
+	}
+	tag := ""
+	for t := range tags {
+		tag = t
+	}
+	if tag == "" {
+		return ActiveAccountTag{}, false
+	}
+	planned := hasPrior && validPrior.Tag == tag
+	var weeklyResetMs int64 = math.MaxInt64
+	var latestMs int64
+	for _, q := range quotas {
+		latestMs = max(latestMs, q.TimestampMs)
+		if r, ok := toReading(provider, override, q); ok && r.PlanTier != nil {
+			planned = true
+		}
+		if q.WindowType == "7d" {
+			if reset, err := time.Parse(time.RFC3339Nano, q.ResetsAtIso); err == nil {
+				weeklyResetMs = min(weeklyResetMs, reset.UnixMilli())
+			}
+		}
+	}
+	if !planned {
+		return ActiveAccountTag{}, false
+	}
+	resetMs := weeklyResetMs
+	if resetMs == math.MaxInt64 {
+		if hasPrior && validPrior.Tag == tag {
+			resetMs = validPrior.ResetMs
+		} else {
+			resetMs = latestMs + weekMs
+		}
+	}
+	return ActiveAccountTag{Tag: tag, ResetMs: resetMs}, true
+}
+
 // buildReports turns local turns and readings into v2 reports. Each report covers
 // whole minutes in time order, and a minute's bins always travel with or before
 // that minute's readings. Without a server chain (streaming false) the first report
 // is marked restart, and nothing leaves until a reading has a recognized plan.
 func buildReports(provider, override, machineID string, turns []Turn, quotas []Quota, nowMs int64, streaming bool, priorBins []Bin) (reports []EntryV2, heldTurns []Turn, heldQuotas []Quota, emittedBins []Bin) {
+	priorByTag := map[string][]Bin{}
+	if len(priorBins) > 0 {
+		priorByTag[""] = priorBins
+	}
+	reports, heldTurns, heldQuotas, taggedBins, _ := buildReportsWithState(provider, override, machineID, turns, quotas, nowMs, streaming, priorByTag, ActiveAccountTag{})
+	emittedBins = taggedBins[""]
+	return
+}
+
+func buildReportsWithState(
+	provider, override, machineID string,
+	turns []Turn,
+	quotas []Quota,
+	nowMs int64,
+	streaming bool,
+	priorByTag map[string][]Bin,
+	priorActive ActiveAccountTag,
+) (reports []EntryV2, heldTurns []Turn, heldQuotas []Quota, taggedEmitted map[string][]Bin, nextActive ActiveAccountTag) {
+	taggedEmitted = map[string][]Bin{}
+	for tag, bins := range priorByTag {
+		if pruned := pruneEmittedBins(bins, nowMs); len(pruned) > 0 {
+			taggedEmitted[tag] = pruned
+		}
+	}
+	validPrior, hasPrior := validActiveAccountTag(priorActive)
 	type group struct {
 		turns  []Turn
 		quotas []Quota
@@ -223,25 +308,32 @@ func buildReports(provider, override, machineID string, turns []Turn, quotas []Q
 	if provider != "codex" && len(tags) == 1 {
 		sampled = tags[0]
 	}
+	useFallback := provider != "codex" && len(tags) == 0 && hasPrior
 	for _, t := range turns {
-		t.AccountTag = validAccountTag(cmp.Or(t.AccountTag, sampled))
+		fallback := ""
+		if useFallback && t.TimestampMs < validPrior.ResetMs {
+			fallback = validPrior.Tag
+		}
+		t.AccountTag = validAccountTag(cmp.Or(t.AccountTag, sampled, fallback))
 		g := get(t.AccountTag)
 		g.turns = append(g.turns, t)
 	}
-	emittedBins = pruneEmittedBins(priorBins, nowMs)
+	nextActive, _ = nextActiveAccountTag(provider, override, quotas, nowMs, validPrior)
 	slices.Sort(tags)
 	for _, tag := range tags {
 		g := groups[tag]
-		streamPrior := []Bin(nil)
-		if tag == "" {
-			streamPrior = priorBins
+		streamActive := streaming
+		if tag != "" && hasPrior && validPrior.Tag == tag {
+			streamActive = true
 		}
-		r, t, q, eb := buildStream(provider, override, machineID, tag, g.turns, g.quotas, nowMs, streaming, streamPrior)
+		r, t, q, eb := buildStream(provider, override, machineID, tag, g.turns, g.quotas, nowMs, streamActive, taggedEmitted[tag])
 		reports = append(reports, r...)
 		heldTurns = append(heldTurns, t...)
 		heldQuotas = append(heldQuotas, q...)
-		if tag == "" {
-			emittedBins = eb
+		if len(eb) > 0 {
+			taggedEmitted[tag] = eb
+		} else {
+			delete(taggedEmitted, tag)
 		}
 	}
 	return
@@ -321,7 +413,8 @@ func buildStream(provider, override, machineID, tag string, turns []Turn, quotas
 	}
 
 	current := ReportV2{AccountTag: tag, SchemaVersion: 2, Provider: provider, MachineID: machineID, Readings: []Reading{}, Bins: []Bin{}}
-	restartPending := !streaming
+	// Tagged streams replay from account_inputs on the server; restart applies only to untagged streams.
+	restartPending := tag == "" && !streaming
 	flush := func() {
 		if len(current.Readings) == 0 && len(current.Bins) == 0 {
 			return
@@ -376,7 +469,7 @@ func buildStream(provider, override, machineID, tag string, turns []Turn, quotas
 func (s *State) collectReports(c Config, fresh []Turn, readings []Quota, nowMs int64) {
 	turns := map[string][]Turn{}
 	quotas := map[string][]Quota{}
-	priorBins := map[string][]Bin{}
+	priorBins := map[string]map[string][]Bin{}
 	for _, t := range append(s.PendingTurns, fresh...) {
 		turns[t.Provider] = append(turns[t.Provider], t)
 	}
@@ -390,7 +483,11 @@ func (s *State) collectReports(c Config, fresh []Turn, readings []Quota, nowMs i
 		quotas[q.Provider] = append(quotas[q.Provider], q)
 	}
 	for _, eb := range s.EmittedBins {
-		priorBins[eb.Provider] = append(priorBins[eb.Provider], eb.Bin)
+		if priorBins[eb.Provider] == nil {
+			priorBins[eb.Provider] = map[string][]Bin{}
+		}
+		tag := validAccountTag(eb.AccountTag)
+		priorBins[eb.Provider][tag] = append(priorBins[eb.Provider][tag], eb.Bin)
 	}
 	s.PendingTurns = []Turn{}
 	s.PendingAnchors = []Quota{}
@@ -399,17 +496,47 @@ func (s *State) collectReports(c Config, fresh []Turn, readings []Quota, nowMs i
 	for _, p := range s.V2Streams {
 		streams[p] = true
 	}
+	nextActive := map[string]ActiveAccountTag{}
 	for _, provider := range []string{"codex", "claude", "antigravity"} {
-		built, heldTurns, heldQuotas, nextBins := buildReports(provider, c.PlanTiers[provider], c.MachineID, turns[provider], quotas[provider], nowMs, streams[provider], priorBins[provider])
-		if len(built) > 0 {
-			streams[provider] = true
+		built, heldTurns, heldQuotas, taggedBins, active := buildReportsWithState(
+			provider, c.PlanTiers[provider], c.MachineID, turns[provider], quotas[provider],
+			nowMs, streams[provider], priorBins[provider], s.ActiveAccountTags[provider],
+		)
+		for _, entry := range built {
+			if entry.Payload.AccountTag == "" {
+				streams[provider] = true
+				break
+			}
+		}
+		if active.Tag != "" {
+			nextActive[provider] = active
 		}
 		s.PendingReports = append(s.PendingReports, built...)
 		s.PendingTurns = append(s.PendingTurns, heldTurns...)
 		s.PendingAnchors = append(s.PendingAnchors, heldQuotas...)
-		for _, b := range nextBins {
-			s.EmittedBins = append(s.EmittedBins, EmittedMinuteBin{Provider: provider, Bin: b})
+		var providerBins []EmittedMinuteBin
+		var binTags []string
+		for tag := range taggedBins {
+			binTags = append(binTags, tag)
 		}
+		slices.Sort(binTags)
+		for _, tag := range binTags {
+			for _, b := range taggedBins[tag] {
+				providerBins = append(providerBins, EmittedMinuteBin{Provider: provider, AccountTag: tag, Bin: b})
+			}
+		}
+		if len(providerBins) > maxEmittedBins {
+			slices.SortStableFunc(providerBins, func(a, b EmittedMinuteBin) int {
+				return cmp.Compare(a.Bin.MinuteUtc, b.Bin.MinuteUtc)
+			})
+			providerBins = providerBins[len(providerBins)-maxEmittedBins:]
+		}
+		s.EmittedBins = append(s.EmittedBins, providerBins...)
+	}
+	if len(nextActive) > 0 {
+		s.ActiveAccountTags = nextActive
+	} else {
+		s.ActiveAccountTags = nil
 	}
 	s.V2Streams = []string{}
 	for p := range streams {

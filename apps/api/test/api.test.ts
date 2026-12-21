@@ -1,4 +1,3 @@
-import { vi } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import { signReport } from "../../../packages/cli/src/client.ts";
 import { createServer, type Server } from "node:http";
@@ -1327,6 +1326,106 @@ describe("Account tag", () => {
       expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM hourly_aggregates WHERE bucket_utc = '2026-12-15T14:00:00Z'").get()).toEqual({ n: 2 });
       expect(await Effect.runPromise(runAccountTagRetention("2026-12-25T00:00:00Z").pipe(Effect.provide(appLayer)))).toBe(1);
       expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM hourly_aggregates WHERE bucket_utc = '2026-12-15T14:00:00Z'").get()).toEqual({ n: 0 });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("isolates cross-provider replay ownership, ignores rejected legacy rows, merges bin columns via MAX, keeps per-burst received_at, and blocks late/retired uploads", async () => {
+    const { sqlite, appLayer, upload } = setup();
+    try {
+      const olderClaude = newKey();
+      const codexLaptop = newKey();
+      const codexDesktop = newKey();
+
+      // 1. Older contributor submits a tagged Claude burst with the same tag; Codex v2 replay must still publish.
+      const claudeV1 = makeBurstPayload({
+        provider: "claude",
+        plan_tier: "claude_pro_20",
+        model: "claude-sonnet-4-6",
+        account_tag: TAG,
+      });
+      expect((await upload(olderClaude, [claudeV1])).outcomes[0]?.status).toBe("accepted");
+
+      vi.setSystemTime(new Date("2026-12-15T20:01:00Z"));
+      // 2. Rejected legacy Codex v1 row with overlapping span must not poison Codex v2 replay.
+      const badLegacy = makeBurstPayload({
+        machine_id: DESKTOP,
+        account_tag: TAG,
+        start_ts: "2026-12-15T14:25:00Z",
+        end_ts: "2026-12-15T14:05:00Z",
+      });
+      expect((await upload(codexDesktop, [badLegacy])).outcomes[0]?.status).toBe("monotonicity_rejected");
+
+      // 3. Per-column MAX bin merging across reports from the same installation (including turns and cache_write_tokens).
+      const binHighInput = { ...bin, input_tokens: 120000, output_tokens: 1000, cache_write_tokens: 0, turns: 1 };
+      const binHighTurns = { ...bin, input_tokens: 90000, output_tokens: 5000, cache_write_tokens: 4000, turns: 4 };
+      await upload(codexLaptop, [{ ...laptopReport, bins: [binHighInput] }]);
+      await upload(codexLaptop, [{ ...laptopReport, readings: [], bins: [binHighTurns] }]);
+
+      const mergedRow = sqlite.db.prepare(
+        "SELECT status, delta_input_tokens, delta_cache_write_tokens, delta_output_tokens, turns, received_at FROM raw_bursts WHERE provider = 'codex' AND schema_version = 2",
+      ).get() as Record<string, unknown>;
+      expect(mergedRow).toEqual({
+        status: "accepted",
+        delta_input_tokens: 120000,
+        delta_cache_write_tokens: 4000,
+        delta_output_tokens: 5000,
+        turns: 4,
+        received_at: "2026-12-15T20:01:00Z",
+      });
+
+      // 4. Per-burst received_at: a later unrelated upload on Dec 18 must not backdate a Dec 15 burst split.
+      vi.setSystemTime(new Date("2026-12-15T20:05:00Z"));
+      await upload(codexDesktop, [{
+        ...desktopReport,
+        readings: [{ ...reading, ts: "2026-12-15T14:15:00Z", used_pct: 24 }],
+        bins: [],
+      }]);
+      vi.setSystemTime(new Date("2026-12-18T10:00:00Z"));
+      const weekly = { ...reading, ts: "2026-12-18T09:00:00Z", window_type: "7d", resets_at: "2026-12-20T09:30:00Z", used_pct: 40 };
+      await upload(codexDesktop, [{ ...desktopReport, readings: [weekly], bins: [] }]);
+      const splitRows = sqlite.db.prepare(
+        "SELECT start_ts, end_ts, received_at FROM raw_bursts WHERE provider = 'codex' AND schema_version = 2 ORDER BY start_ts",
+      ).all() as Array<Record<string, unknown>>;
+      expect(splitRows).toEqual([
+        { start_ts: "2026-12-15T14:05:00Z", end_ts: "2026-12-15T14:15:00Z", received_at: "2026-12-15T20:05:00Z" },
+        { start_ts: "2026-12-15T14:15:00Z", end_ts: "2026-12-15T14:25:00Z", received_at: "2026-12-15T20:05:00Z" },
+      ]);
+
+      // 5. Once stored weekly_reset expires (before retention runs), late 5h-only v2 and v1 uploads are rejected.
+      vi.setSystemTime(new Date("2026-12-22T10:05:00Z"));
+      const late5h = {
+        ...desktopReport,
+        readings: [{ ...reading, ts: "2026-12-21T14:00:00Z", resets_at: "2026-12-21T19:00:00Z" }],
+        bins: [],
+      };
+      expect((await upload(codexDesktop, [late5h])).outcomes[0]).toMatchObject({
+        status: "monotonicity_rejected",
+        reason: "account upload grace period has ended",
+      });
+      const lateV1 = makeBurstPayload({
+        account_tag: TAG,
+        bucket_utc: "2026-12-21T14:00:00Z",
+        start_ts: "2026-12-21T14:05:00Z",
+        end_ts: "2026-12-21T14:25:00Z",
+        window_resets_at_bucket: "2026-12-21T19:00:00Z",
+      });
+      expect((await upload(codexDesktop, [lateV1])).outcomes[0]).toMatchObject({
+        status: "monotonicity_rejected",
+        reason: "account upload grace period has ended",
+      });
+
+      // 6. After retirement, tombstones still block late 5h-only/bins-only/v1 uploads and purge at 30d.
+      expect(await Effect.runPromise(runAccountTagRetention("2026-12-22T10:05:00Z").pipe(Effect.provide(appLayer)))).toBe(1);
+      expect((await upload(codexDesktop, [late5h])).outcomes[0]?.status).toBe("monotonicity_rejected");
+      expect((await upload(codexDesktop, [lateV1])).outcomes[0]?.status).toBe("monotonicity_rejected");
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM account_inputs").get()).toEqual({ n: 0 });
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM retired_account_tags WHERE account_tag = ?").get(TAG)).toEqual({ n: 1 });
+      await Effect.runPromise(Effect.gen(function* () {
+        return yield* (yield* BurstStore).purgeRawTelemetry("2027-01-25T00:00:00Z");
+      }).pipe(Effect.provide(appLayer)));
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM retired_account_tags").get()).toEqual({ n: 0 });
     } finally {
       sqlite.close();
     }

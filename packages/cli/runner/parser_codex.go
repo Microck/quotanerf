@@ -91,7 +91,9 @@ type codexFileState struct {
 	lastTotalOutput      int64
 	lastTotalReasoning   int64
 	// Held in memory for this scan only. Only the derived account tag is stored or sent.
-	userID string
+	userID            string
+	accountTag        string
+	accountTagResetMs int64
 }
 
 type rawTokenCounts struct {
@@ -127,6 +129,8 @@ func initialCodexFileState(prev Cursor, hasPrev bool) *codexFileState {
 		lastTotalCached:      prev.LastTotalCached,
 		lastTotalOutput:      prev.LastTotalOutput,
 		lastTotalReasoning:   prev.LastTotalReasoning,
+		accountTag:           validAccountTag(prev.AccountTag),
+		accountTagResetMs:    prev.AccountTagResetMs,
 	}
 }
 
@@ -259,6 +263,13 @@ func extractCodexTurn(payload *codexPayload, st *codexFileState, tsIso string, t
 	}, true
 }
 
+func activeCodexTag(st *codexFileState, tsMs int64) string {
+	if st.accountTag != "" && tsMs < st.accountTagResetMs {
+		return st.accountTag
+	}
+	return ""
+}
+
 func appendCodexRateSnapshots(
 	rl *codexRateLimits,
 	st *codexFileState,
@@ -269,12 +280,23 @@ func appendCodexRateSnapshots(
 	tier := mapCodexPlanType(rl.PlanType)
 	// Every reading of this event, 5h included, is tagged with the weekly reset.
 	tag := ""
+	hasWeekly := false
 	for _, win := range []*codexRateWindow{rl.Primary, rl.Secondary} {
-		if tag == "" && win != nil && win.WindowMinutes != nil && win.ResetsAt != nil &&
+		if !hasWeekly && win != nil && win.WindowMinutes != nil && win.ResetsAt != nil &&
 			!math.IsNaN(*win.ResetsAt) && !math.IsInf(*win.ResetsAt, 0) && *win.ResetsAt > 0 &&
 			classifyWindowMinutes(*win.WindowMinutes) == "7d" {
+			hasWeekly = true
 			tag = accountTag("codex", unixSecondsToIsoUtc(*win.ResetsAt), []string{st.userID})
+			st.accountTag = tag
+			if tag != "" {
+				st.accountTagResetMs = int64(math.Round(*win.ResetsAt * 1000))
+			} else {
+				st.accountTagResetMs = 0
+			}
 		}
+	}
+	if !hasWeekly {
+		tag = activeCodexTag(st, tsMs)
 	}
 	for _, win := range []*codexRateWindow{rl.Primary, rl.Secondary} {
 		if win == nil || win.UsedPercent == nil || win.WindowMinutes == nil || win.ResetsAt == nil {
@@ -375,6 +397,8 @@ func processCodexLine(line []byte, st *codexFileState, turns *[]Turn, quotas *[]
 		if turn, ok := extractCodexTurn(payload, st, tsIso, tsMs); ok {
 			if len(*quotas) > before {
 				turn.AccountTag = (*quotas)[before].AccountTag
+			} else {
+				turn.AccountTag = activeCodexTag(st, tsMs)
 			}
 			*turns = append(*turns, turn)
 		}
@@ -412,6 +436,8 @@ func scanCodexLogs(sessionsDir string, cursors *cursorStore, chunkBuf []byte) ([
 				st.lastTotalCached = 0
 				st.lastTotalOutput = 0
 				st.lastTotalReasoning = 0
+				st.accountTag = ""
+				st.accountTagResetMs = 0
 			},
 			isRelevantCodexLineBytes,
 			func(line []byte) {
@@ -441,6 +467,8 @@ func scanCodexLogs(sessionsDir string, cursors *cursorStore, chunkBuf []byte) ([
 			LastTotalCached:    st.lastTotalCached,
 			LastTotalOutput:    st.lastTotalOutput,
 			LastTotalReasoning: st.lastTotalReasoning,
+			AccountTag:         st.accountTag,
+			AccountTagResetMs:  st.accountTagResetMs,
 		})
 	}
 

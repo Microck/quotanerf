@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -46,13 +47,42 @@ func TestCollectReportsMigratesPendingState(t *testing.T) {
 
 func TestTaggedBinsStaySeparate(t *testing.T) {
 	const tag = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	sample := Quota{Provider: "codex", TimestampMs: 1797343200000, WindowType: "5h", DetectedPlanTier: "pro_100", ResetsAtIso: "2026-12-15T19:00:00Z", AccountTag: tag}
-	turn := Turn{TimestampMs: sample.TimestampMs, InputTokens: 100000, AccountTag: tag}
+	const start int64 = 1797343200000
+	const minute = 60000
+	sample := Quota{Provider: "codex", TimestampMs: start, WindowType: "5h", DetectedPlanTier: "pro_100", ResetsAtIso: "2026-12-15T19:00:00Z", AccountTag: tag}
+	turn := Turn{Provider: "codex", TimestampMs: start, Model: "gpt-5.3-codex", ReasoningEffort: "high", CliVersion: "0.1.0", InputTokens: 100000, Turns: 1, AccountTag: tag}
 	other := turn
 	other.AccountTag = ""
-	reports, _, _, _ := buildReports("codex", "", "11111111-1111-4111-8111-111111111111", []Turn{turn, other}, []Quota{sample}, sample.TimestampMs+300000, true, nil)
+	reports, _, _, _ := buildReports("codex", "", "11111111-1111-4111-8111-111111111111", []Turn{turn, other}, []Quota{sample}, start+300000, true, nil)
 	if len(reports) != 2 || reports[0].Payload.AccountTag != "" || reports[1].Payload.AccountTag != tag || len(reports[1].Payload.Readings) != 1 || reports[1].Payload.Bins[0].InputTokens != 100000 {
 		t.Fatal(reports)
+	}
+
+	// State-level check: tagged reports never mark V2Streams, isolate emitted_bins per tag,
+	// and non-Codex turns without simultaneous readings inherit ActiveAccountTags.
+	c := Config{MachineID: "11111111-1111-4111-8111-111111111111"}
+	s := State{Version: 1}
+	claudeQ := Quota{Provider: "claude", TimestampMs: start, WindowType: "7d", UsedPercent: 12, DetectedPlanTier: "claude_max_200", ResetsAtIso: "2026-12-22T17:20:00Z", AccountTag: tag}
+	claudeT1 := Turn{Provider: "claude", TimestampMs: start + minute + 5000, Model: "claude-sonnet-4-6", ReasoningEffort: "high", CliVersion: "0.1.0", InputTokens: 1000, Turns: 1}
+	claudeT2 := Turn{Provider: "claude", TimestampMs: start + minute + 35000, Model: "claude-sonnet-4-6", ReasoningEffort: "high", CliVersion: "0.1.0", InputTokens: 2500, Turns: 1}
+	s.collectReports(c, []Turn{claudeT1}, []Quota{claudeQ}, start+10*minute)
+	if len(s.V2Streams) != 0 || len(s.PendingReports) != 1 || s.PendingReports[0].Payload.AccountTag != tag || s.PendingReports[0].Payload.Restart {
+		t.Fatalf("unexpected tagged claude state: streams=%v reports=%+v", s.V2Streams, s.PendingReports)
+	}
+	// Late turn in same minute with no quota reading inherits tag and carries cumulative bin total.
+	s.collectReports(c, []Turn{claudeT2}, nil, start+12*minute)
+	if len(s.PendingReports) != 2 || s.PendingReports[1].Payload.AccountTag != tag || s.PendingReports[1].Payload.Bins[0].InputTokens != 3500 {
+		t.Fatalf("expected active-tag carryover and cumulative bin: %+v", s.PendingReports)
+	}
+	// Subsequent untagged reading clears ActiveAccountTags, gets Restart: true, and isolates bins.
+	untaggedQ := Quota{Provider: "claude", TimestampMs: start + 20*minute, WindowType: "5h", UsedPercent: 15, DetectedPlanTier: "claude_max_200", ResetsAtIso: "2026-12-15T19:00:00Z"}
+	untaggedT := Turn{Provider: "claude", TimestampMs: start + minute + 45000, Model: "claude-sonnet-4-6", ReasoningEffort: "high", CliVersion: "0.1.0", InputTokens: 400, Turns: 1}
+	s.collectReports(c, []Turn{untaggedT}, []Quota{untaggedQ}, start+25*minute)
+	if len(s.PendingReports) != 3 || s.PendingReports[2].Payload.AccountTag != "" || !s.PendingReports[2].Payload.Restart || s.PendingReports[2].Payload.Bins[0].InputTokens != 400 {
+		t.Fatalf("expected isolated untagged report with restart: %+v", s.PendingReports[2])
+	}
+	if !slices.Contains(s.V2Streams, "claude") {
+		t.Fatalf("expected untagged report to register claude in V2Streams: %v", s.V2Streams)
 	}
 }
 

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
@@ -703,4 +703,116 @@ it("partitions simultaneous readings and identical bins before deduplication", (
     expect(payload.bins[0]?.input_tokens).toBe(turns[0]?.input_tokens);
   }
   expect(previewBursts(reports)).toEqual([]);
+});
+
+describe("Account stream client isolation and tag carryover", () => {
+  it("carries Codex account_tag across rate_limits-free turns, keeps non-Codex turns tagged without simultaneous readings, isolates emitted_bins per tag, and keeps v2_streams untagged-only", async () => {
+    const paths = await freshHome();
+    const tagA = "a".repeat(64);
+    const weeklyResetMs = Date.parse("2026-12-22T17:20:00Z");
+
+    // 1. Codex rollout: first line has 7d reset + creator_user_id, resumed line has info only (no rate_limits).
+    const codexDir = path.join(paths.codexSessionsDir, "2026", "12", "15");
+    await mkdir(codexDir, { recursive: true });
+    const rollout = path.join(codexDir, "rollout-carry.jsonl");
+    await writeFile(
+      rollout,
+      [
+        JSON.stringify({ timestamp: "2026-12-15T14:00:00Z", type: "session_meta", payload: { cli_version: "0.173.0", creator_user_id: "user-CarryTest0001" } }),
+        JSON.stringify({
+          timestamp: "2026-12-15T14:01:00Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: { last_token_usage: { input_tokens: 1_000, cached_input_tokens: 0, output_tokens: 100, reasoning_output_tokens: 0 } },
+            rate_limits: {
+              plan_type: "pro",
+              primary: { used_percent: 10, window_minutes: 300, resets_at: 1797361200 },
+              secondary: { used_percent: 3, window_minutes: 10080, resets_at: Math.floor(weeklyResetMs / 1000) },
+            },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const s1 = await scanLocalProviders({ paths, providers: ["codex"], nowMs: Date.parse("2026-12-15T14:05:00Z") });
+    expect(s1.reports).toHaveLength(1);
+    const codexTag = s1.reports[0]!.payload.account_tag;
+    expect(codexTag).toMatch(/^[a-f0-9]{64}$/);
+    // Tagged-only reports must NOT mark v2_streams (which tracks untagged server chains).
+    expect(s1.state.v2_streams).toEqual([]);
+    expect(s1.reports[0]!.payload).not.toHaveProperty("restart");
+    expect(JSON.stringify(s1.state.cursors)).not.toContain("CarryTest0001");
+
+    // Append a late turn in the SAME minute (14:01:40Z) with rate_limits: null.
+    await writeFile(
+      rollout,
+      await readFile(rollout, "utf8") + JSON.stringify({
+        timestamp: "2026-12-15T14:01:40Z",
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          info: { last_token_usage: { input_tokens: 2_500, cached_input_tokens: 0, output_tokens: 200, reasoning_output_tokens: 0 } },
+        },
+      }) + "\n",
+      "utf8",
+    );
+    const s2 = await scanLocalProviders({ paths, providers: ["codex"], nowMs: Date.parse("2026-12-15T14:06:00Z") });
+    expect(s2.reports).toHaveLength(1);
+    const carryPayload = s2.reports[0]!.payload;
+    expect(carryPayload.schema_version === 2 && carryPayload.account_tag).toBe(codexTag);
+    // Cumulative bin total for the tagged stream (1000 + 2500 = 3500) carried without polluting untagged stream!
+    expect(carryPayload.schema_version === 2 && carryPayload.bins[0]?.input_tokens).toBe(3_500);
+    expect(s2.state.v2_streams).toEqual([]);
+
+    // First untagged Codex report afterward still gets restart: true and its own isolated bin total.
+    await writeState(paths, {
+      ...(await readState(paths)),
+      pending_anchors: [anchor(Date.parse("2026-12-15T14:01:00Z"), 10)],
+      pending_turns: [turn(Date.parse("2026-12-15T14:01:50Z"), 400)],
+    });
+    const s3 = await scanLocalProviders({ paths, providers: ["codex"], nowMs: Date.parse("2026-12-15T14:07:00Z") });
+    expect(s3.reports).toHaveLength(1);
+    expect(s3.reports[0]!.payload).toMatchObject({ schema_version: 2, restart: true });
+    expect(s3.reports[0]!.payload.account_tag).toBeUndefined();
+    expect(s3.reports[0]!.payload.schema_version === 2 && s3.reports[0]!.payload.bins[0]?.input_tokens).toBe(400);
+    expect(s3.state.v2_streams).toEqual(["codex"]);
+
+    // 2. Non-Codex (Claude) turns without simultaneous quota readings inherit active_account_tags until an untagged reading arrives.
+    const claudeAnchor = {
+      provider: "claude" as const,
+      timestamp_ms: T0,
+      timestamp_iso: iso(T0),
+      window_type: "7d" as const,
+      used_percent: 12,
+      resets_at_iso: "2026-12-22T17:20:00Z",
+      detected_plan_tier: "claude_max_200" as const,
+      account_tag: tagA,
+    };
+    const claudeTurn = (ms: number, input: number) => ({
+      ...turn(ms, input),
+      provider: "claude" as const,
+      model: "claude-sonnet-4-6",
+    });
+    await writeState(paths, {
+      ...createEmptyState(),
+      pending_anchors: [claudeAnchor],
+      pending_turns: [claudeTurn(T0 + MINUTE, 1_000)],
+    });
+    const c1 = await scanLocalProviders({ paths, providers: ["claude"], nowMs: T0 + 10 * MINUTE });
+    expect(c1.reports).toHaveLength(1);
+    expect(c1.reports[0]!.payload.account_tag).toBe(tagA);
+    expect(c1.state.active_account_tags?.["claude"]).toEqual({ tag: tagA, reset_ms: weeklyResetMs });
+    expect(c1.state.v2_streams).toEqual([]);
+
+    // Next sync has ONLY Claude turns (no new quota reading): must still route to tagA!
+    await writeState(paths, {
+      ...(await readState(paths)),
+      pending_turns: [claudeTurn(T0 + 5 * MINUTE, 2_000)],
+    });
+    const c2 = await scanLocalProviders({ paths, providers: ["claude"], nowMs: T0 + 12 * MINUTE });
+    expect(c2.reports).toHaveLength(1);
+    expect(c2.reports[0]!.payload.account_tag).toBe(tagA);
+    expect(c2.reports[0]!.payload.schema_version === 2 && c2.reports[0]!.payload.bins[0]?.input_tokens).toBe(2_000);
+  });
 });

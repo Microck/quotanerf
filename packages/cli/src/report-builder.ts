@@ -15,6 +15,7 @@ import {
   type TelemetryPayloadV2,
   type TokenMinuteBin,
 } from "@quotanerf/shared";
+import type { ActiveAccountTag } from "./config.ts";
 import type { QuotaSnapshotEvent, TokenTurnEvent } from "./parsers/types.ts";
 
 // Keep these rules in sync with reports.go. The benchmark compares both
@@ -55,11 +56,15 @@ export interface ReportBuildOptions {
    */
   readonly streaming: boolean;
   /**
-   * Previously emitted minute bins for this provider. When late turns arrive for an
-   * already-emitted minute, their tokens are added to the prior bin so the server's
-   * upsert receives the cumulative minute total.
+   * Previously emitted minute bins for this provider's untagged stream. When late turns
+   * arrive for an already-emitted minute, their tokens are added to the prior bin so the
+   * server's upsert receives the cumulative minute total.
    */
   readonly priorBins?: ReadonlyArray<TokenMinuteBin> | undefined;
+  /** Previously emitted minute bins keyed by account_tag ("" for untagged). */
+  readonly priorTaggedBins?: ReadonlyMap<string, ReadonlyArray<TokenMinuteBin>> | undefined;
+  /** Last recognized weekly account tag for this provider (used for non-Codex turns without readings). */
+  readonly activeAccountTag?: ActiveAccountTag | undefined;
 }
 
 interface ReportChunk { readings: Array<QuotaReading>; bins: Array<TokenMinuteBin> }
@@ -74,8 +79,12 @@ export interface ReportBuildResult {
   /** Turns and readings too recent to send. They stay in local state. */
   readonly heldTurns: ReadonlyArray<TokenTurnEvent>;
   readonly heldQuotas: ReadonlyArray<QuotaSnapshotEvent>;
-  /** Bounded set of recently emitted minute bins to carry into the next sync. */
+  /** Bounded set of recently emitted untagged minute bins. */
   readonly emittedBins: ReadonlyArray<TokenMinuteBin>;
+  /** Bounded set of recently emitted minute bins keyed by account_tag ("" for untagged). */
+  readonly taggedEmittedBins: ReadonlyMap<string, ReadonlyArray<TokenMinuteBin>>;
+  /** Updated active weekly account tag for this provider, if recognized and still valid. */
+  readonly activeAccountTag: ActiveAccountTag | undefined;
 }
 
 function compareText(a: string, b: string): number {
@@ -183,10 +192,59 @@ function makePayload(provider: Provider, machineId: string, restart: boolean, ch
  * time order, and a minute's bins always travel with or before that minute's readings,
  * so the server has every bin a burst needs when it sees the burst's closing reading.
  */
-export function buildReports(options: ReportBuildOptions): ReportBuildResult {
-  // Partition before deduplication and binning. Codex tags turns at the source
-  // (Pi/OMP turns must stay untagged). Other providers sample quota separately.
-  const priorBins = options.priorBins ?? [];
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+function validActiveTag(active: ActiveAccountTag | undefined): ActiveAccountTag | undefined {
+  if (!active || !ACCOUNT_TAG_PATTERN.test(active.tag) || !Number.isFinite(active.reset_ms)) return undefined;
+  return active;
+}
+
+function nextActiveAccountTag(
+  options: ReportBuildOptions,
+  prior: ActiveAccountTag | undefined,
+): ActiveAccountTag | undefined {
+  const validPrior = validActiveTag(prior);
+  if (options.quotas.length === 0) {
+    return validPrior && validPrior.reset_ms > options.nowMs ? validPrior : undefined;
+  }
+  const tags = new Set(options.quotas.map(q => (q.account_tag && ACCOUNT_TAG_PATTERN.test(q.account_tag) ? q.account_tag : "")));
+  if (tags.size !== 1) return undefined;
+  const [tag] = tags;
+  if (!tag) return undefined;
+  let planned = validPrior?.tag === tag;
+  let weeklyResetMs = Number.POSITIVE_INFINITY;
+  let latestMs = 0;
+  for (const q of options.quotas) {
+    latestMs = Math.max(latestMs, q.timestamp_ms);
+    const reading = toQuotaReading(options.provider, options.planTier, q);
+    if (reading?.plan_tier !== null && reading !== undefined) planned = true;
+    if (q.window_type === "7d") {
+      const ms = Date.parse(q.resets_at_iso);
+      if (!Number.isNaN(ms)) weeklyResetMs = Math.min(weeklyResetMs, ms);
+    }
+  }
+  if (!planned) return undefined;
+  const resetMs = Number.isFinite(weeklyResetMs)
+    ? weeklyResetMs
+    : validPrior?.tag === tag ? validPrior.reset_ms : latestMs + WEEK_MS;
+  return { tag, reset_ms: resetMs };
+}
+
+function initialTaggedBins(options: ReportBuildOptions): Map<string, ReadonlyArray<TokenMinuteBin>> {
+  const out = new Map<string, ReadonlyArray<TokenMinuteBin>>();
+  if (options.priorTaggedBins) {
+    for (const [tag, bins] of options.priorTaggedBins) {
+      const pruned = pruneEmittedBins(bins, options.nowMs);
+      if (pruned.length > 0) out.set(tag, pruned);
+    }
+  } else if (options.priorBins) {
+    const pruned = pruneEmittedBins(options.priorBins, options.nowMs);
+    if (pruned.length > 0) out.set("", pruned);
+  }
+  return out;
+}
+
+function groupByAccountTag(options: ReportBuildOptions, priorActive: ActiveAccountTag | undefined) {
   const groups = new Map<string, { turns: TokenTurnEvent[]; quotas: QuotaSnapshotEvent[] }>();
   const group = (tag?: string) => {
     const key = tag && ACCOUNT_TAG_PATTERN.test(tag) ? tag : "";
@@ -196,31 +254,66 @@ export function buildReports(options: ReportBuildOptions): ReportBuildResult {
   };
   for (const q of options.quotas) group(q.account_tag).quotas.push(q);
   const sampled = options.provider !== "codex" && groups.size === 1 ? [...groups.keys()][0] : undefined;
+  const useActiveFallback = options.provider !== "codex" && groups.size === 0 && priorActive !== undefined;
   for (const t of options.turns) {
-    const tag = t.account_tag ?? sampled;
+    const fallback = useActiveFallback && t.timestamp_ms < priorActive.reset_ms ? priorActive.tag : undefined;
+    const tag = t.account_tag ?? sampled ?? fallback;
     group(tag).turns.push(tag && ACCOUNT_TAG_PATTERN.test(tag) ? { ...t, account_tag: tag } : t);
   }
+  return groups;
+}
+
+export function buildReports(options: ReportBuildOptions): ReportBuildResult {
+  // Partition before deduplication and binning. Codex tags turns at the source
+  // (Pi/OMP turns must stay untagged). Other providers sample quota separately.
+  const taggedEmittedBins = initialTaggedBins(options);
+  const priorActive = validActiveTag(options.activeAccountTag);
+  const groups = groupByAccountTag(options, priorActive);
+  const activeAccountTag = nextActiveAccountTag(options, priorActive);
   if (groups.size === 0) {
     return {
       reports: [],
       heldTurns: [],
       heldQuotas: [],
-      emittedBins: pruneEmittedBins(priorBins, options.nowMs),
+      emittedBins: taggedEmittedBins.get("") ?? [],
+      taggedEmittedBins,
+      activeAccountTag,
     };
   }
-  const results = [...groups.keys()].sort().map(tag =>
-    buildStream({ ...options, ...groups.get(tag)!, priorBins: tag === "" ? priorBins : [] }, tag),
-  );
-  const untaggedEmitted = results.find((_, i) => [...groups.keys()].sort()[i] === "")?.emittedBins ?? priorBins;
+  const sortedTags = [...groups.keys()].sort();
+  const reports: Array<BuiltReportEntry> = [];
+  const heldTurns: Array<TokenTurnEvent> = [];
+  const heldQuotas: Array<QuotaSnapshotEvent> = [];
+  for (const tag of sortedTags) {
+    const streamActive = tag === "" ? options.streaming : (options.streaming || priorActive?.tag === tag);
+    const result = buildStream(
+      { ...options, ...groups.get(tag)!, streaming: streamActive, priorBins: taggedEmittedBins.get(tag) ?? [] },
+      tag,
+    );
+    reports.push(...result.reports);
+    heldTurns.push(...result.heldTurns);
+    heldQuotas.push(...result.heldQuotas);
+    if (result.emittedBins.length > 0) taggedEmittedBins.set(tag, result.emittedBins);
+    else taggedEmittedBins.delete(tag);
+  }
   return {
-    reports: results.flatMap(r => r.reports),
-    heldTurns: results.flatMap(r => r.heldTurns),
-    heldQuotas: results.flatMap(r => r.heldQuotas),
-    emittedBins: pruneEmittedBins(untaggedEmitted, options.nowMs),
+    reports,
+    heldTurns,
+    heldQuotas,
+    emittedBins: taggedEmittedBins.get("") ?? [],
+    taggedEmittedBins,
+    activeAccountTag,
   };
 }
 
-function buildStream(options: ReportBuildOptions, tag: string): ReportBuildResult {
+interface StreamBuildResult {
+  readonly reports: ReadonlyArray<BuiltReportEntry>;
+  readonly heldTurns: ReadonlyArray<TokenTurnEvent>;
+  readonly heldQuotas: ReadonlyArray<QuotaSnapshotEvent>;
+  readonly emittedBins: ReadonlyArray<TokenMinuteBin>;
+}
+
+function buildStream(options: ReportBuildOptions, tag: string): StreamBuildResult {
   const priorBins = options.priorBins ?? [];
   const holdFrom = floorToMinuteMs(options.nowMs) - REPORT_HOLD_BACK_MS;
   const sendable = (ms: number) => floorToMinuteMs(ms) < holdFrom;
@@ -258,7 +351,8 @@ function buildStream(options: ReportBuildOptions, tag: string): ReportBuildResul
   // the retention boundary. Account replay deduplicates simultaneous readings.
   const weekly = tag ? readings.find(r => r.window_type === "7d") : undefined;
   let current: ReportChunk = { readings: [], bins: [] };
-  let restartPending = !options.streaming;
+  // Tagged streams replay from account_inputs on the server; restart applies only to untagged streams.
+  let restartPending = !tag && !options.streaming;
   const flush = () => {
     if (current.readings.length === 0 && current.bins.length === 0) return;
     if (weekly && !current.readings.some(r => r.window_type === "7d")) {

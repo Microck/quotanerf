@@ -164,7 +164,9 @@ func (s *State) boundPendingQueues() {
 	}
 	droppedProviders := map[string]bool{}
 	for _, entry := range s.PendingReports[:dropReports] {
-		droppedProviders[entry.Payload.Provider] = true
+		if entry.Payload.AccountTag == "" {
+			droppedProviders[entry.Payload.Provider] = true
+		}
 	}
 	s.PendingReports = append([]EntryV2(nil), s.PendingReports[dropReports:]...)
 	s.markDroppedReportRestarts(droppedProviders)
@@ -177,7 +179,7 @@ func (s *State) markDroppedReportRestarts(droppedProviders map[string]bool) {
 	restarted := map[string]bool{}
 	for i := range s.PendingReports {
 		provider := s.PendingReports[i].Payload.Provider
-		if !droppedProviders[provider] || restarted[provider] || len(s.PendingReports[i].Payload.Readings) == 0 {
+		if s.PendingReports[i].Payload.AccountTag != "" || !droppedProviders[provider] || restarted[provider] || len(s.PendingReports[i].Payload.Readings) == 0 {
 			continue
 		}
 		restarted[provider] = true
