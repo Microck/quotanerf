@@ -74,6 +74,24 @@ function makeSqliteExecutor(db: DatabaseSync): SqlExecutor {
             message: cause instanceof Error ? cause.message : String(cause),
           }),
       }),
+    batch: (statements) =>
+      Effect.try({
+        try: () => {
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            for (const stmt of statements) getStmt(stmt.sql).run(...stmt.binds);
+            db.exec("COMMIT");
+          } catch (error) {
+            db.exec("ROLLBACK");
+            throw error;
+          }
+        },
+        catch: (cause) =>
+          new StorageError({
+            operation: "sqlite.batch",
+            message: cause instanceof Error ? cause.message : String(cause),
+          }),
+      }),
   };
 }
 

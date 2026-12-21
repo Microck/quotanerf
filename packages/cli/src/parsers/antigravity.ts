@@ -96,6 +96,10 @@ function matchingPlan(
   return matches ? cached : undefined;
 }
 
+function statusLineTier(plan: typeof PlanJson.Type | undefined) {
+  return plan?.tier === "google_ai_ultra_ambiguous" ? undefined : plan?.tier;
+}
+
 /** The account tag the status-line hook derived for this weekly window, if any. */
 function statusLineTag(plan: typeof PlanJson.Type | undefined) {
   const tag = plan?.account_tag;
@@ -160,7 +164,7 @@ export function parseAgyUsageOutput(
   const label = usage?.plan ?? usage?.tier;
   const tsMs = Date.parse(observedAtIso);
   const matched = matchingPlan(groups, cached, tsMs);
-  const tier = label == null ? matched?.tier : googlePlan(label);
+  const tier = label == null ? statusLineTier(matched) : googlePlan(label);
   const tag = statusLineTag(matched);
   if (Number.isNaN(tsMs)) return [];
 
@@ -201,6 +205,7 @@ const PlanJson = Schema.fromJsonString(Schema.Struct({
     "google_ai_pro_20",
     "google_ai_ultra_100",
     "google_ai_ultra_200",
+    "google_ai_ultra_ambiguous",
   ]),
   reset: Schema.String,
   account_tag: Schema.optionalKey(Schema.String),

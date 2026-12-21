@@ -96,6 +96,7 @@ export interface BurstStoreInterface {
   /** Reports from other installations with this tag whose span may touch [sinceIso, untilIso]. */
   readonly findAccountBursts: (params: {
     readonly accountTag: string;
+    readonly provider: Provider;
     readonly excludeContributor: string;
     readonly sinceIso: string;
     readonly untilIso: string;

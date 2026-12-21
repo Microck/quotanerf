@@ -4,6 +4,7 @@ import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { vi } from "vitest";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import { Effect, Layer, Option, Schema } from "effect";
 import {
@@ -129,6 +130,8 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
   it("enforces signed reports, Sybil 1-vote/hr cap, overlap filtering, strict allowlist, and immediate 1-person summaries", async () => {
     const sqlite = createSqliteBurstStore(":memory:");
 
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-15T18:00:00Z"));
     try {
       const appLayer = Layer.mergeAll(
         sqlite.layer,
@@ -207,9 +210,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(ingestJson.diagnostics).toBe(1);
       expect(ingestJson.excluded).toBe(2);
       expect(ingestJson.outcomes[1]?.reason).toContain("Sybil cap");
-      // A second machine_id under the same installation key is just another vote in that hour.
-      expect(ingestJson.outcomes[2]?.status).toBe("outlier_excluded");
-      expect(ingestJson.outcomes[2]?.reason).toContain("Sybil cap");
+      expect(ingestJson.outcomes[2]?.status).toBe("overlap_excluded");
       expect(ingestJson.outcomes[3]?.status).toBe("web_bleed_diagnostic");
 
       sqlite.db.prepare("UPDATE raw_bursts SET received_at = ?").run(new Date(Date.now() - 60_000).toISOString());
@@ -330,6 +331,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       );
       expect(redirectedIngest.accepted).toBe(1);
     } finally {
+      vi.useRealTimers();
       sqlite.close();
     }
   });
@@ -918,6 +920,54 @@ describe("Account tag", () => {
         expect(body).not.toContain(TAG);
         expect(body).not.toContain("account_tag");
       }
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("scopes overlap checks by provider and status, excludes canary/rejected from tag windows, and invalidates stale hourly aggregates on retirement", async () => {
+    const { sqlite, appLayer, upload, statusOf } = setup();
+    try {
+      const laptop = newKey();
+      const desktop = newKey();
+      expect((await upload(laptop, [makeBurstPayload({ account_tag: TAG })])).outcomes[0]?.status).toBe("accepted");
+
+      // A rejected burst on the same account must not poison an accepted burst.
+      const rejected = await upload(desktop, [makeBurstPayload({
+        machine_id: DESKTOP, account_tag: TAG, start_ts: "2026-12-15T14:25:00Z", end_ts: "2026-12-15T14:05:00Z",
+      })]);
+      expect(rejected.outcomes[0]?.status).toBe("monotonicity_rejected");
+      expect(statusOf("2026-12-15T14:05:00Z", LAPTOP)).toBe("accepted");
+
+      // A different provider carrying the same tag must not trigger cross-provider overlap exclusion.
+      const otherProvider = await upload(desktop, [makeBurstPayload({
+        provider: "claude", plan_tier: "claude_pro_20", model: "claude-sonnet-4-6",
+        machine_id: DESKTOP, account_tag: TAG, start_ts: "2026-12-15T14:10:00Z", end_ts: "2026-12-15T14:20:00Z",
+      })]);
+      expect(otherProvider.outcomes[0]?.status).toBe("accepted");
+      expect(statusOf("2026-12-15T14:05:00Z", LAPTOP)).toBe("accepted");
+
+      // Canary and rejected rows must be ignored by accountTagWindows.
+      sqlite.db.prepare(`INSERT INTO raw_bursts
+        (id, contributor_hash, machine_id, is_canary, status, provider, plan_tier, model, reasoning_effort, cli_version, window_type,
+         window_resets_at_bucket, bucket_utc, start_ts, end_ts, delta_pct, delta_input_tokens, delta_cached_tokens,
+         delta_output_tokens, delta_reasoning_tokens, turns, received_at, account_tag)
+        VALUES ('canary-row', 'canary', 'm-c', 1, 'accepted', 'codex', 'pro_200', 'gpt-5.3-codex', 'high', '0.173.0', '7d',
+                '2026-12-10T00:00:00Z', '2026-12-09T14:00:00Z', '2026-12-09T14:05:00Z', '2026-12-09T14:25:00Z',
+                5, 100000, 0, 10000, 0, 5, '2026-12-09T14:26:00Z', ?)`).run(TAG);
+      const windows = await Effect.runPromise(
+        Effect.gen(function* () {
+          const store = yield* BurstStore;
+          return yield* store.accountTagWindows();
+        }).pipe(Effect.provide(appLayer)),
+      );
+      expect(windows).toEqual([{ account_tag: TAG, first_start_ts: "2026-12-15T14:05:00Z", weekly_reset: null }]);
+
+      // Retiring a tag invalidates cached hourly_aggregates (>48h included) for affected slices.
+      await Effect.runPromise(runHourlyAggregation("2026-12-15T20:00:00Z").pipe(Effect.provide(appLayer)));
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM hourly_aggregates WHERE bucket_utc = '2026-12-15T14:00:00Z'").get()).toEqual({ n: 2 });
+      expect(await Effect.runPromise(runAccountTagRetention("2026-12-25T00:00:00Z").pipe(Effect.provide(appLayer)))).toBe(1);
+      expect(sqlite.db.prepare("SELECT COUNT(*) AS n FROM hourly_aggregates WHERE bucket_utc = '2026-12-15T14:00:00Z'").get()).toEqual({ n: 0 });
     } finally {
       sqlite.close();
     }

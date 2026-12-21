@@ -3,6 +3,7 @@ import { totalTokensOf } from "./pricing.ts";
 import { floorToUtcHourIso, type BurstStatus, type Provider, type TelemetryPayload } from "./schemas.ts";
 
 export interface ExistingBurstInterval {
+  readonly machine_id?: string;
   readonly window_resets_at_bucket: string;
   readonly start_ts: string;
   readonly end_ts: string;
@@ -103,15 +104,31 @@ export function classifyIncomingBurst(
     };
   }
 
-  return checkExistingIntervals(incoming, existingForContributor);
+  return checkExistingIntervals(incoming, startMs, endMs, existingForContributor);
 }
 
 function checkExistingIntervals(
   incoming: TelemetryPayload,
+  startMs: number,
+  endMs: number,
   existingForContributor: ReadonlyArray<ExistingBurstInterval>,
 ): BurstClassification {
   let sameWindowPct = incoming.delta_pct;
   for (const prev of existingForContributor) {
+    if (
+      prev.machine_id !== undefined &&
+      prev.machine_id !== incoming.machine_id &&
+      prev.status !== "monotonicity_rejected"
+    ) {
+      const prevStart = Date.parse(prev.start_ts);
+      const prevEnd = Date.parse(prev.end_ts);
+      if (!Number.isNaN(prevStart) && !Number.isNaN(prevEnd) && startMs < prevEnd && prevStart < endMs) {
+        return {
+          status: "overlap_excluded",
+          reason: "overlaps another machine interval for same contributor",
+        };
+      }
+    }
     if (
       prev.status === "accepted" &&
       prev.window_resets_at_bucket === incoming.window_resets_at_bucket

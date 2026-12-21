@@ -175,7 +175,12 @@ func recordAgyPlan(dir string, input io.Reader) {
 // this usage reading.
 func matchingAgyPlan(dir string, groups []agyUsageGroup, now int64) agyPlan {
 	var plan agyPlan
-	if dir == "" || readJSON(filepath.Join(dir, "agy-plan.json"), &plan) != nil || !slices.Contains(providerPlans["antigravity"], plan.Tier) {
+	if dir == "" || readJSON(filepath.Join(dir, "agy-plan.json"), &plan) != nil {
+		return agyPlan{}
+	}
+	if plan.Tier == agyAmbiguousUltra {
+		plan.Tier = ""
+	} else if !slices.Contains(providerPlans["antigravity"], plan.Tier) {
 		return agyPlan{}
 	}
 	reset, ok := parseTimestampMs(plan.Reset)

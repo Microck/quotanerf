@@ -36,6 +36,9 @@ export interface SqlExecutor {
   ) => Effect.Effect<T | null, StorageError>;
   readonly exists: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<boolean, StorageError>;
   readonly run: (sql: string, binds: ReadonlyArray<SqlPrimitive>) => Effect.Effect<number, StorageError>;
+  readonly batch: (
+    statements: ReadonlyArray<{ readonly sql: string; readonly binds: ReadonlyArray<SqlPrimitive> }>,
+  ) => Effect.Effect<void, StorageError>;
 }
 
 export function decodeSqlRows<T>(
@@ -51,6 +54,7 @@ export function decodeSqlRows<T>(
 }
 
 const ExistingIntervalRowSchema = Schema.Struct({
+  machine_id: Schema.String,
   window_resets_at_bucket: Schema.String,
   start_ts: Schema.String,
   end_ts: Schema.String,
@@ -186,7 +190,7 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
 
     findRecentIntervalsForContributor: (params) =>
       sql.all(
-        `SELECT window_resets_at_bucket, start_ts, end_ts, delta_pct, status
+        `SELECT machine_id, window_resets_at_bucket, start_ts, end_ts, delta_pct, status
          FROM raw_bursts
          WHERE contributor_hash = ?
            AND provider = ?
@@ -252,25 +256,48 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
                 delta_input_tokens + delta_cached_tokens + delta_cache_write_tokens
                   + delta_output_tokens + delta_reasoning_tokens AS local_tokens
          FROM raw_bursts
-         WHERE account_tag = ? AND start_ts <= ? AND end_ts >= ? AND contributor_hash != ? AND is_canary = 0`,
-        [params.accountTag, params.untilIso, params.sinceIso, params.excludeContributor],
+         WHERE account_tag = ?
+           AND provider = ?
+           AND status != 'monotonicity_rejected'
+           AND start_ts <= ?
+           AND end_ts >= ?
+           AND contributor_hash != ?
+           AND is_canary = 0`,
+        [params.accountTag, params.provider, params.untilIso, params.sinceIso, params.excludeContributor],
         AccountBurstRowSchema,
       ),
 
-    excludeAccountOverlaps: (ids, relabel) =>
-      sql.run(
-        `UPDATE raw_bursts SET status = 'overlap_excluded'
-         WHERE id IN (SELECT value FROM json_each(?))
-           AND (status = 'accepted' OR (id = ? AND status = 'outlier_excluded'))`,
-        [JSON.stringify(ids), relabel],
-      ).pipe(Effect.asVoid),
+    excludeAccountOverlaps: (ids, relabel) => {
+      const encodedIds = JSON.stringify(ids);
+      return sql.batch([
+        {
+          sql: `UPDATE raw_bursts SET status = 'overlap_excluded'
+                WHERE id IN (SELECT value FROM json_each(?))
+                  AND (status = 'accepted' OR (id = ? AND status = 'outlier_excluded'))`,
+          binds: [encodedIds, relabel],
+        },
+        {
+          sql: `DELETE FROM hourly_aggregates
+                WHERE EXISTS (
+                  SELECT 1 FROM raw_bursts rb
+                  WHERE rb.id IN (SELECT value FROM json_each(?))
+                    AND rb.provider = hourly_aggregates.provider
+                    AND rb.plan_tier = hourly_aggregates.plan_tier
+                    AND rb.window_type = hourly_aggregates.window_type
+                    AND hourly_aggregates.bucket_utc >= rb.bucket_utc
+                    AND hourly_aggregates.bucket_utc <= strftime('%Y-%m-%dT%H:%M:%SZ', datetime(rb.bucket_utc, '+24 hours'))
+                )`,
+          binds: [encodedIds],
+        },
+      ]);
+    },
 
     accountTagMembers: () =>
       sql.all(
         `SELECT m.account_tag, m.contributor_hash,
-                (SELECT MIN(f.received_at) FROM raw_bursts f WHERE f.contributor_hash = m.contributor_hash) AS first_seen
+                (SELECT MIN(f.received_at) FROM raw_bursts f WHERE f.contributor_hash = m.contributor_hash AND f.is_canary = 0) AS first_seen
          FROM (SELECT DISTINCT account_tag, contributor_hash FROM raw_bursts
-               WHERE account_tag IS NOT NULL AND is_canary = 0) m`,
+               WHERE account_tag IS NOT NULL AND is_canary = 0 AND status != 'monotonicity_rejected') m`,
         [],
         AccountTagMemberSchema,
       ),
@@ -279,23 +306,39 @@ export function createSqlBurstStore(sql: SqlExecutor): BurstStoreInterface {
       sql.all(
         `SELECT account_tag, MIN(start_ts) AS first_start_ts,
                 MIN(CASE WHEN window_type = '7d' THEN window_resets_at_bucket END) AS weekly_reset
-         FROM raw_bursts WHERE account_tag IS NOT NULL GROUP BY account_tag`,
+         FROM raw_bursts
+         WHERE account_tag IS NOT NULL AND is_canary = 0 AND status != 'monotonicity_rejected'
+         GROUP BY account_tag`,
         [],
         AccountTagWindowSchema,
       ),
 
     retireAccountTag: (accountTag, owner) =>
-      Effect.gen(function* () {
-        yield* sql.run(REASSIGN_ACCOUNT_SQL, [owner, accountTag]);
-        // Left behind only by a vote collision: one account keeps one vote per hour.
-        yield* sql.run(
-          `UPDATE raw_bursts SET status = 'outlier_excluded'
-           WHERE account_tag = ? AND contributor_hash != ? AND status = 'accepted'`,
-          [accountTag, owner],
-        );
-        yield* sql.run(REASSIGN_ACCOUNT_SQL, [owner, accountTag]);
-        yield* sql.run("UPDATE raw_bursts SET account_tag = NULL WHERE account_tag = ?", [accountTag]);
-      }),
+      sql.batch([
+        {
+          // Invalidate cached hourly rows (>48h included) whose 24h trailing window saw this tag.
+          sql: `DELETE FROM hourly_aggregates
+                WHERE EXISTS (
+                  SELECT 1 FROM raw_bursts rb
+                  WHERE rb.account_tag = ? AND rb.is_canary = 0
+                    AND rb.provider = hourly_aggregates.provider
+                    AND rb.plan_tier = hourly_aggregates.plan_tier
+                    AND rb.window_type = hourly_aggregates.window_type
+                    AND hourly_aggregates.bucket_utc >= rb.bucket_utc
+                    AND hourly_aggregates.bucket_utc <= strftime('%Y-%m-%dT%H:%M:%SZ', datetime(rb.bucket_utc, '+24 hours'))
+                )`,
+          binds: [accountTag],
+        },
+        { sql: REASSIGN_ACCOUNT_SQL, binds: [owner, accountTag] },
+        {
+          // Left behind only by a vote collision: one account keeps one vote per hour.
+          sql: `UPDATE raw_bursts SET status = 'outlier_excluded'
+                WHERE account_tag = ? AND contributor_hash != ? AND status = 'accepted'`,
+          binds: [accountTag, owner],
+        },
+        { sql: REASSIGN_ACCOUNT_SQL, binds: [owner, accountTag] },
+        { sql: "UPDATE raw_bursts SET account_tag = NULL WHERE account_tag = ?", binds: [accountTag] },
+      ]),
 
     queryBursts: (slice: BurstQuerySlice) => {
       const clauses: Array<string> = ["is_canary = 0"];
