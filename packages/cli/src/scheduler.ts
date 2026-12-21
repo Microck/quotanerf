@@ -232,8 +232,11 @@ export async function writeSchedulerFiles(
   paths: CliPaths,
   invocation: SchedulerInvocation,
   artifact: SchedulerArtifact,
+  options?: { readonly keepRunner?: boolean },
 ): Promise<void> {
-  await refreshScheduledRunner(paths, invocation);
+  if (options?.keepRunner !== true) {
+    await refreshScheduledRunner(paths, invocation);
+  }
   for (const file of artifact.files) {
     await mkdir(path.dirname(file.path), { recursive: true });
     await writeFile(file.path, file.content, "utf8");
@@ -326,6 +329,7 @@ export async function installScheduledRunner(
     readonly dryRun?: boolean;
     readonly platform?: SchedulerPlatform;
     readonly invocation?: SchedulerInvocation;
+    readonly keepRunner?: boolean;
   },
 ): Promise<{ readonly artifact: SchedulerArtifact; readonly activated: boolean }> {
   const platform = options?.platform ?? detectSchedulerPlatform();
@@ -336,7 +340,7 @@ export async function installScheduledRunner(
     return { artifact, activated: false };
   }
 
-  await writeSchedulerFiles(paths, invocation, artifact);
+  await writeSchedulerFiles(paths, invocation, artifact, { keepRunner: options?.keepRunner === true });
 
   const [cmd, ...args] = artifact.enableCommand;
   if (cmd === undefined) return { artifact, activated: false };

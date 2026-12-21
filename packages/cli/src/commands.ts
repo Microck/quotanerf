@@ -262,12 +262,18 @@ async function configureClaude(paths: CliPaths, existing: CliConfig, io: CliIo) 
 
 // launchd can start the native runner as soon as the job is loaded.
 async function configureChecks(
-  paths: CliPaths, config: CliConfig, install: boolean, detected: readonly DetectedProviderCli[], io: CliIo,
+  paths: CliPaths,
+  config: CliConfig,
+  install: boolean,
+  detected: readonly DetectedProviderCli[],
+  io: CliIo,
+  options?: { readonly keepRunner?: boolean },
 ) {
   await writeConfig(paths, config);
   if (!install) return config.scheduler_installed;
   const invocation = resolveSchedulerInvocation(paths);
-  const { activated } = await installScheduledRunner(paths, { invocation });
+  const keepRunner = options?.keepRunner === true;
+  const { activated } = await installScheduledRunner(paths, { invocation, keepRunner });
   if (detected.some(d => d.provider === "antigravity" && d.source === "cli")) {
     try {
       if (!await configureAgyStatus(paths.antigravitySettingsFile, invocation.argv[0]!, true)) {
@@ -280,7 +286,7 @@ async function configureChecks(
   if (activated !== config.scheduler_installed) {
     await writeConfig(paths, { ...config, scheduler_installed: activated });
   }
-  if (activated && config.auto_updates === false) {
+  if (activated && config.auto_updates === false && !keepRunner) {
     io.stdout(`Installed QuotaNerf ${CLI_VERSION} as the scheduled runner. Automatic updates are off, so it stays on this version.`);
   }
   return activated;
@@ -644,7 +650,20 @@ async function runShareCommand(
   const detected = await detectInstalledClis(paths);
   showHarnesses(io, detected);
   enabled = await configureSources(paths, enabled, detected, io, options);
-  const schedulerInstalled = await configureChecks(paths, enabled, !options.skipScheduler, detected, io);
+  const launcher = await readInstalledLauncher(paths);
+  const keepFrozenRunner =
+    config.auto_updates === false &&
+    options.updates === undefined &&
+    launcher.installed &&
+    launcher.version !== undefined;
+  const schedulerInstalled = await configureChecks(
+    paths,
+    enabled,
+    !options.skipScheduler,
+    detected,
+    io,
+    { keepRunner: keepFrozenRunner },
+  );
 
   io.stdout("Community sharing enabled.");
   if (!options.skipScheduler && !schedulerInstalled) reportScheduleFailure(io);
@@ -769,21 +788,30 @@ async function describeInstallation(paths: CliPaths, config: CliConfig) {
   // Older unversioned launchers (0.1.23 and earlier) lack the updates-off freeze and may still launch an active release.
   const runsRelease = updates && release !== undefined && (launcher.version === undefined || newerVersion(release, launcher.version));
   const unversionedWithRelease = !updates && release !== undefined && launcher.version === undefined;
-  const runner = (target: string | undefined): HookTarget => target === launcher.path ? "installed_runner" : "custom";
+  const samePath = (a: string, b: string) => {
+    const left = path.resolve(a);
+    const right = path.resolve(b);
+    return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+  };
+  const runner = (target: string | undefined): HookTarget =>
+    target !== undefined && samePath(target, launcher.path) ? "installed_runner" : "custom";
   const claudeHook: HookTarget = claude === undefined ? null
     : claude.kind === "local" ? runner(claude.runner)
     : claude.kind === "npx" ? "npx"
+    : "custom";
+  const agyHook: HookTarget = agy === undefined ? null
+    : agy.kind === "local" ? runner(agy.runner)
     : "custom";
   return {
     cli_version: CLI_VERSION,
     auto_updates: updates,
     launcher: { installed: launcher.installed, version: launcher.version ?? null },
     downloaded_release: release ?? null,
-    scheduled_collector: !launcher.installed ? null
+    scheduled_collector: !config.scheduler_installed || !launcher.installed ? null
       : runsRelease ? { source: "signed_release", version: release }
       : unversionedWithRelease ? { source: "unknown", version: null }
       : { source: "launcher", version: launcher.version ?? null },
-    hooks: { claude: claudeHook, antigravity: agy === undefined ? null : runner(agy) },
+    hooks: { claude: claudeHook, antigravity: agyHook },
   };
 }
 

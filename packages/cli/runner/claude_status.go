@@ -160,11 +160,15 @@ func claudeStatusHook(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 	if chain != "" {
 		cmd := shellCommand(chain)
 		cmd.Stdout, cmd.Stderr = stdout, stderr
-		if pipe, err := cmd.StdinPipe(); err == nil && cmd.Start() == nil {
-			// Static status lines can exit before reading stdin. Still wait for their output.
-			pipe.Write(input)
-			pipe.Close()
-			cmd.Wait()
+		if pipe, err := cmd.StdinPipe(); err == nil {
+			if cmd.Start() == nil {
+				// Static status lines can exit before reading stdin. Still wait for their output.
+				pipe.Write(input)
+				pipe.Close()
+				cmd.Wait()
+			} else {
+				pipe.Close()
+			}
 		}
 	}
 	wg.Wait()

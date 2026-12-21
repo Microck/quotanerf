@@ -935,6 +935,32 @@ describe("Update freeze", () => {
     });
   });
 
+  it("reports null scheduled_collector without a scheduler, recognizes custom Antigravity hooks, and preserves a frozen runner on share enable", async () => {
+    const paths = testPaths(await makeTempWorkspace());
+    await mkdir(path.dirname(paths.antigravitySettingsFile), { recursive: true });
+    await writeFile(
+      paths.antigravitySettingsFile,
+      JSON.stringify({ statusLine: { type: "command", command: "FOO=1 '/opt/quotanerf-sync' --agy-status" } }),
+    );
+    await installFakeRunner(paths, "#!/bin/sh\necho frozen\n");
+    await writeConfig(paths, { ...createDefaultConfig(), sharing_enabled: false, auto_updates: false, scheduler_installed: false });
+
+    const before = createBufferedIo();
+    await runCli(["share", "status"], { paths, io: before.io });
+    expect(JSON.parse(before.out.join("")).installation).toMatchObject({
+      auto_updates: false,
+      launcher: { installed: true, version: CLI_VERSION },
+      scheduled_collector: null,
+      hooks: { antigravity: "custom" },
+    });
+
+    // Re-enabling sharing or updating a tier with updates already off must not overwrite the frozen runner.
+    const enable = createBufferedIo();
+    await runCli(["share", "enable", "--provider", "codex", "--tier", "plus_20"], { paths, io: enable.io });
+    expect(await readFile(resolveSchedulerInvocation(paths).argv[0]!, "utf8")).toBe("#!/bin/sh\necho frozen\n");
+    expect((await readConfig(paths)).plan_tiers.codex).toBe("plus_20");
+  });
+
   it("proxy status never replaces the runner and sync asks before replacing it with updates off", async () => {
     const paths = testPaths(await makeTempWorkspace());
     const key_file = path.join(paths.homeDir, "management");
