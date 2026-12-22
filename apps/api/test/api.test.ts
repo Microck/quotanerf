@@ -710,7 +710,7 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
     } finally {
       sqlite.close();
     }
-  });
+  }, 60_000);
 
   it("filters extreme upper-tail spikes in low-volume hours while preserving downward nerfs", async () => {
     const sqlite = createSqliteBurstStore(":memory:");

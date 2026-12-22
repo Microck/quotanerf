@@ -5,6 +5,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { copyFile, appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { configureAgyStatus, managedBrain, managedUsageHome, resolveAgyCommand } from "../src/parsers/antigravity.ts";
+import { scanSingleProvider } from "../src/scanner.ts";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -658,6 +659,123 @@ describe("Harness detection", () => {
     }
   });
 
+  it("keeps Antigravity quota and tokens on one account when two logins differ", async () => {
+    if (process.platform === "win32") return;
+    const homeDir = await makeTempWorkspace();
+    const paths = testPaths(homeDir);
+    const profileDir = path.join(homeDir, ".t3", "userdata", "providers", "antigravity", "d".repeat(64));
+    const usageHome = path.join(profileDir, "usage-home");
+    await mkdir(usageHome, { recursive: true });
+
+    const usage = (remaining: number, weekly: string) => JSON.stringify({
+      command: { data: { plan: "Google AI Pro", groups: [{ buckets: [
+        { id: "gemini-weekly", remaining_fraction: remaining, reset_time: weekly },
+      ] }] } },
+    });
+    const setLogins = (standalone: string, managed: string) => writeFile(path.join(homeDir, "agy"), [
+      "#!/bin/sh",
+      `out='${standalone}'`,
+      `[ "$HOME" = '${usageHome}' ] && out='${managed}'`,
+      `[ "$1" = usage ] && [ -n "$out" ] && printf '%s' "$out" && exit 0`,
+      "exit 1",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    for (const [brain, tokens] of [
+      [paths.antigravityBrainDir, 100],
+      [path.join(profileDir, "antigravity-acp", "brain"), 7000],
+    ] as const) {
+      await mkdir(path.join(brain, "conv"), { recursive: true });
+      await writeFile(path.join(brain, "conv", "transcript_full.jsonl"), JSON.stringify({
+        type: "PLANNER_RESPONSE", created_at: "2026-12-19T12:00:00Z", model: "gemini-4-neon", input_tokens: tokens,
+      }) + "\n");
+    }
+
+    const cursors = new Map<string, FileCursor>();
+    const scan = async (options: { readonly pollAgy: boolean; readonly ignoreCursors?: boolean }) => {
+      const result = await scanSingleProvider({
+        provider: "antigravity", paths, cursors, watermarks: new Map(), ompSeen: new OmpSeenStore([], 0),
+        ignoreCursors: options.ignoreCursors === true, pollAgy: options.pollAgy, pollOmp: false,
+      });
+      return { tokens: result.turns.map((t) => t.input_tokens), used: result.quotas.map((q) => q.used_percent) };
+    };
+    const resetA = "2026-12-26T00:00:00Z";
+    const resetB = "2026-12-24T09:30:00Z";
+    const prevPath = process.env["PATH"];
+    try {
+      process.env["PATH"] = homeDir;
+      // Nobody answers: leave both transcripts for a later sync.
+      await setLogins("", "");
+      expect(await scan({ pollAgy: true })).toEqual({ tokens: [], used: [] });
+      // Different accounts: only the standalone login is read, also by later unpolled scans.
+      await setLogins(usage(0.75, resetA), usage(0.5, resetB));
+      expect(await scan({ pollAgy: true })).toEqual({ tokens: [100], used: [25] });
+      expect((await scan({ pollAgy: false, ignoreCursors: true })).tokens).toEqual([100]);
+      // Standalone signs out: the T3 backlog predates its first reading, so skip it.
+      await setLogins("", usage(0.5, resetB));
+      expect(await scan({ pollAgy: true })).toEqual({ tokens: [], used: [50] });
+      const addTurn = async (brain: string, tokens: number) => {
+        await mkdir(path.join(brain, "later"), { recursive: true });
+        await writeFile(path.join(brain, "later", "transcript_full.jsonl"), JSON.stringify({
+          type: "PLANNER_RESPONSE", created_at: new Date(Date.now() + 3_600_000).toISOString(),
+          model: "gemini-4-neon", input_tokens: tokens,
+        }) + "\n");
+      };
+      await addTurn(path.join(profileDir, "antigravity-acp", "brain"), 30);
+      expect((await scan({ pollAgy: true })).tokens).toEqual([30]);
+      expect(await scan({ pollAgy: false, ignoreCursors: true })).toEqual({ tokens: [30], used: [50, 50] });
+      // Same weekly reset means one account, so new turns from both count.
+      await setLogins(usage(0.5, resetB), usage(0.5, resetB));
+      await scan({ pollAgy: true });
+      await addTurn(paths.antigravityBrainDir, 4);
+      expect((await scan({ pollAgy: false, ignoreCursors: true })).tokens.toSorted((a, b) => a - b)).toEqual([4, 30]);
+      // A new week starts while the T3 login fails to answer: stop counting it, but keep its date.
+      const nextWeek = "2026-12-31T09:30:00Z";
+      const poll = async (now: string) =>
+        (await pollAgyUsageCli(paths.antigravityQuotaFile, new Date(now), homeDir)).logins;
+      const before = await poll("2026-12-23T10:00:00Z");
+      expect(before).toMatchObject({ standalone: true, managed: true });
+      await setLogins(usage(0.9, nextWeek), "");
+      expect(await poll("2026-12-24T10:00:00Z")).toEqual({ ...before, managed: false, weekly_reset: nextWeek });
+      // It comes back on the same account, so its unread turns still count.
+      await setLogins(usage(0.9, nextWeek), usage(0.9, nextWeek));
+      expect(await poll("2026-12-24T10:15:00Z")).toEqual({ ...before, weekly_reset: nextWeek });
+      // It comes back on another account, so they never will.
+      await setLogins(usage(0.9, nextWeek), usage(0.9, resetA));
+      expect(await poll("2026-12-24T10:30:00Z")).toMatchObject({ managed: false, managed_since_ms: -1 });
+      // Never confirmed: a first match after a failed first poll admits no backlog.
+      const fresh = path.join(homeDir, "fresh", "quota-antigravity.jsonl");
+      await setLogins(usage(0.9, nextWeek), "");
+      await pollAgyUsageCli(fresh, new Date("2026-12-24T10:00:00Z"), homeDir);
+      await setLogins(usage(0.9, nextWeek), usage(0.9, nextWeek));
+      const matched = new Date("2026-12-24T10:15:00Z");
+      expect((await pollAgyUsageCli(fresh, matched, homeDir)).logins).toMatchObject({
+        standalone: true, managed: true, standalone_since_ms: 0, managed_since_ms: matched.getTime(),
+      });
+      // A poll that starts just before the reset and answers just after it is a normal new week.
+      const weekAfter = "2027-01-07T09:30:00Z";
+      await setLogins(usage(1, weekAfter), usage(1, weekAfter));
+      expect((await pollAgyUsageCli(fresh, new Date("2026-12-31T09:29:50Z"), homeDir)).logins).toMatchObject({
+        standalone: true, managed: true, standalone_since_ms: 0, managed_since_ms: matched.getTime(),
+      });
+      // The T3 login's reset moves before it is due: it signed in to another account.
+      await setLogins("", usage(0.5, resetB));
+      const moved = new Date("2026-12-24T09:00:00Z");
+      expect((await pollAgyUsageCli(fresh, moved, homeDir)).logins).toEqual({
+        standalone: false, managed: true, weekly_reset: resetB, standalone_since_ms: -1, managed_since_ms: moved.getTime(),
+      });
+      // A decision that cannot be saved must not leave the new account's readings behind.
+      const loginsFile = path.join(path.dirname(fresh), "agy-logins.json");
+      await rm(loginsFile);
+      await mkdir(path.join(loginsFile, "blocker"), { recursive: true });
+      const recorded = await readFile(fresh, "utf8");
+      await expect(pollAgyUsageCli(fresh, moved, homeDir)).rejects.toThrow();
+      expect(await readFile(fresh, "utf8")).toBe(recorded);
+    } finally {
+      if (prevPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = prevPath;
+    }
+  });
+
   it("polls T3-managed and standalone Antigravity via T3 usage-home with isolated env", async () => {
     if (process.platform === "win32") return;
     const homeDir = await makeTempWorkspace();
@@ -719,7 +837,7 @@ describe("Harness detection", () => {
       process.env["ANTIGRAVITY_APP_DATA_DIR"] = "/stale/app-data";
 
       // 1. T3-managed `antigravity` succeeds via usage-home with GEMINI_HOME & ANTIGRAVITY_APP_DATA_DIR unset.
-      const managedReadings = await pollAgyUsageCli(
+      const { readings: managedReadings } = await pollAgyUsageCli(
         paths.antigravityQuotaFile,
         new Date("2026-12-19T12:00:00Z"),
         homeDir,
@@ -740,7 +858,7 @@ describe("Harness detection", () => {
       // 2. Standalone `agy` on PATH whose default HOME is signed out falls back to usage-home.
       await writeFile(path.join(homeDir, "agy"), fakeCliScript, { mode: 0o755 });
       const standaloneQuotaFile = path.join(paths.dataDir, "quota-antigravity-standalone.jsonl");
-      const fallbackReadings = await pollAgyUsageCli(
+      const { readings: fallbackReadings } = await pollAgyUsageCli(
         standaloneQuotaFile,
         new Date("2026-12-19T12:05:00Z"),
         homeDir,
@@ -763,7 +881,7 @@ describe("Harness detection", () => {
       ].join("\n");
       await writeFile(path.join(homeDir, "agy"), fallbackOnlyScript, { mode: 0o755 });
       const slashQuotaFile = path.join(paths.dataDir, "quota-antigravity-slash.jsonl");
-      const slashReadings = await pollAgyUsageCli(slashQuotaFile, new Date("2026-12-19T12:10:00Z"), homeDir);
+      const { readings: slashReadings } = await pollAgyUsageCli(slashQuotaFile, new Date("2026-12-19T12:10:00Z"), homeDir);
       expect(slashReadings).toHaveLength(2);
       expect(slashReadings[0]?.used_percent).toBe(25);
 
@@ -1943,7 +2061,7 @@ describe("Bounded chunked JSONL parser streaming", () => {
     const prevPath = process.env["PATH"];
     process.env["PATH"] = "";
     try {
-      expect(await pollAgyUsageCli(paths.antigravityQuotaFile)).toEqual([]);
+      expect((await pollAgyUsageCli(paths.antigravityQuotaFile)).readings).toEqual([]);
     } finally {
       if (prevPath === undefined) delete process.env["PATH"];
       else process.env["PATH"] = prevPath;

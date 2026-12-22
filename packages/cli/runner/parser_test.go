@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -382,8 +383,8 @@ exit 1
 
 	// 1. Managed `antigravity` polls via usage-home with GEMINI_HOME & ANTIGRAVITY_APP_DATA_DIR unset.
 	quotaFile := filepath.Join(home, "data", "quota-antigravity.jsonl")
-	if err := pollAgyUsageCliForHome(quotaFile, home); err != nil {
-		t.Fatalf("pollAgyUsageCliForHome failed: %v", err)
+	if _, err := pollAgyUsageCli(quotaFile, home); err != nil {
+		t.Fatalf("pollAgyUsageCli failed: %v", err)
 	}
 	quotas, err := readStoredQuotaFile("antigravity", quotaFile, newCursorStore(nil), make([]byte, 8192))
 	if err != nil {
@@ -398,8 +399,8 @@ exit 1
 		t.Fatal(err)
 	}
 	standaloneQuotaFile := filepath.Join(home, "data", "quota-antigravity-standalone.jsonl")
-	if err := pollAgyUsageCliForHome(standaloneQuotaFile, home); err != nil {
-		t.Fatalf("standalone fallback pollAgyUsageCliForHome failed: %v", err)
+	if _, err := pollAgyUsageCli(standaloneQuotaFile, home); err != nil {
+		t.Fatalf("standalone fallback pollAgyUsageCli failed: %v", err)
 	}
 	fallbackQuotas, err := readStoredQuotaFile("antigravity", standaloneQuotaFile, newCursorStore(nil), make([]byte, 8192))
 	if err != nil {
@@ -422,8 +423,8 @@ exit 1
 		t.Fatal(err)
 	}
 	slashQuotaFile := filepath.Join(home, "data", "quota-antigravity-slash.jsonl")
-	if err := pollAgyUsageCliForHome(slashQuotaFile, home); err != nil {
-		t.Fatalf("slash fallback pollAgyUsageCliForHome failed: %v", err)
+	if _, err := pollAgyUsageCli(slashQuotaFile, home); err != nil {
+		t.Fatalf("slash fallback pollAgyUsageCli failed: %v", err)
 	}
 	slashQuotas, err := readStoredQuotaFile("antigravity", slashQuotaFile, newCursorStore(nil), make([]byte, 8192))
 	if err != nil {
@@ -447,7 +448,7 @@ exit 1
 	}
 	paths := emptyTestPaths(filepath.Join(home, "isolated"))
 	paths.HomeDir = home
-	turns, _, err := scanAntigravityLogs(paths, newCursorStore(nil), make([]byte, 8192))
+	turns, _, err := scanAntigravityLogs(paths, newCursorStore(nil), make([]byte, 8192), agyLogins{Standalone: true, Managed: true})
 	if err != nil {
 		t.Fatalf("scanAntigravityLogs failed: %v", err)
 	}
@@ -465,6 +466,210 @@ exit 1
 	}
 	if got := managedUsageHome(home); got != "" {
 		t.Fatalf("expected symlinked usage-home to be rejected, got %q", got)
+	}
+}
+
+func agyTestQuotas(weekly string) []Quota {
+	return []Quota{{WindowType: "5h", ResetsAtIso: "2026-12-19T17:00:00Z"}, {WindowType: "7d", ResetsAtIso: weekly}}
+}
+
+func TestChooseAgyLogin(t *testing.T) {
+	const resetA, resetB = "2026-12-26T00:00:00Z", "2026-12-24T09:30:00Z"
+	both := agyLogins{Standalone: true, Managed: true}
+	nowMs := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC).UnixMilli()
+	for _, test := range []struct {
+		name                string
+		standalone, managed string
+		managedFirst        bool
+		prior               agyLogins
+		want                agyLogins
+	}{
+		{"different accounts", resetA, resetB, false, both, agyLogins{Standalone: true, Managed: false, WeeklyReset: resetA}},
+		{"different accounts, T3 first", resetA, resetB, true, both, agyLogins{Standalone: false, Managed: true, WeeklyReset: resetB}},
+		{"same account", resetA, "2026-12-26T00:00:01Z", false, agyLogins{}, agyLogins{Standalone: true, Managed: true, WeeklyReset: resetA}},
+		{"standalone signed out", "", resetB, false, both, agyLogins{Standalone: false, Managed: true, WeeklyReset: resetB}},
+		{"known match survives a failed poll", resetA, "", false, agyLogins{Standalone: true, Managed: true, WeeklyReset: resetA}, agyLogins{Standalone: true, Managed: true, WeeklyReset: resetA}},
+		{"a new week leaves a silent login unproven", resetA, "", false, agyLogins{Standalone: true, Managed: true, WeeklyReset: "2026-12-19T00:00:00Z"}, agyLogins{Standalone: true, WeeklyReset: resetA}},
+		{"unproven match does not", resetA, "", false, both, agyLogins{Standalone: true, WeeklyReset: resetA}},
+		{"account switch before the reset does not", resetA, "", false, agyLogins{Standalone: true, Managed: true, WeeklyReset: resetB}, agyLogins{Standalone: true, Managed: false, WeeklyReset: resetA}},
+		{"no answer", "", "", false, both, agyLogins{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			standalone, managed := &agyLogin{}, &agyLogin{managed: true}
+			if test.standalone != "" {
+				standalone.quotas = agyTestQuotas(test.standalone)
+			}
+			if test.managed != "" {
+				managed.quotas = agyTestQuotas(test.managed)
+			}
+			logins := []*agyLogin{standalone, managed}
+			if test.managedFirst {
+				slices.Reverse(logins)
+			}
+			if _, got, _ := chooseAgyLogin(logins, test.prior, nowMs); got != test.want {
+				t.Fatalf("got %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
+// A login that fails to answer as a new week starts is not counted, but what happens to
+// its unread turns depends on the account it proves to use later.
+func TestAgyLoginRecovery(t *testing.T) {
+	const oldWeek, newWeek, otherWeek = "2026-12-19T00:00:00Z", "2026-12-26T00:00:00Z", "2026-12-24T09:30:00Z"
+	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC).UnixMilli()
+	poll := func(prior agyLogins, standalone, managed string, nowMs int64) agyLogins {
+		a, b := &agyLogin{}, &agyLogin{managed: true}
+		if standalone != "" {
+			a.quotas = agyTestQuotas(standalone)
+		}
+		if managed != "" {
+			b.quotas = agyTestQuotas(managed)
+		}
+		_, covered, match := chooseAgyLogin([]*agyLogin{a, b}, prior, nowMs)
+		covered.startFrom(prior, match, nowMs)
+		return covered
+	}
+	silent := poll(agyLogins{Standalone: true, Managed: true, WeeklyReset: oldWeek, StandaloneSinceMs: 5, ManagedSinceMs: 7}, newWeek, "", now)
+	if want := (agyLogins{Standalone: true, WeeklyReset: newWeek, StandaloneSinceMs: 5, ManagedSinceMs: 7}); silent != want {
+		t.Fatalf("silent: got %+v, want %+v", silent, want)
+	}
+	same := poll(silent, newWeek, newWeek, now+1)
+	if want := (agyLogins{true, true, newWeek, 5, 7}); same != want {
+		t.Fatalf("same account: got %+v, want %+v", same, want)
+	}
+	separate := poll(silent, newWeek, otherWeek, now+1)
+	if want := (agyLogins{true, false, newWeek, 5, agySeparate}); separate != want {
+		t.Fatalf("separate account: got %+v, want %+v", separate, want)
+	}
+	// Known to be separate: even a later match only counts from then on.
+	if got, want := poll(separate, newWeek, newWeek, now+2), (agyLogins{true, true, newWeek, 5, now + 2}); got != want {
+		t.Fatalf("joined later: got %+v, want %+v", got, want)
+	}
+	// The silent login becomes the source without proof of a shared account.
+	if got, want := poll(silent, "", newWeek, now+1), (agyLogins{false, true, newWeek, agySeparate, now + 1}); got != want {
+		t.Fatalf("source moved: got %+v, want %+v", got, want)
+	}
+	// Never confirmed: a first match after a failed first poll admits no backlog.
+	first := poll(agyLogins{Standalone: true, Managed: true}, newWeek, "", now)
+	if got, want := poll(first, newWeek, newWeek, now+1), (agyLogins{true, true, newWeek, 0, now + 1}); got != want {
+		t.Fatalf("first match: got %+v, want %+v", got, want)
+	}
+	// A former source that went silent as the other took over was not confirmed either.
+	moved := poll(agyLogins{Standalone: true, WeeklyReset: otherWeek, ManagedSinceMs: agySeparate}, "", newWeek, now)
+	if got, want := poll(moved, newWeek, newWeek, now+1), (agyLogins{true, true, newWeek, now + 1, now}); got != want {
+		t.Fatalf("former source: got %+v, want %+v", got, want)
+	}
+	// The same login answers, but its reset moved early: it signed in to another account.
+	confirmed := agyLogins{true, true, newWeek, 5, 7}
+	if got, want := poll(confirmed, "", otherWeek, now), (agyLogins{false, true, otherWeek, agySeparate, now}); got != want {
+		t.Fatalf("switched in place: got %+v, want %+v", got, want)
+	}
+	if got, want := poll(confirmed, otherWeek, otherWeek, now), (agyLogins{true, true, otherWeek, now, now}); got != want {
+		t.Fatalf("both switched: got %+v, want %+v", got, want)
+	}
+	// A poll that starts just before the reset and answers just after it is a normal new week.
+	due := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC).UnixMilli()
+	const weekAfter = "2027-01-02T00:00:00Z"
+	if got, want := poll(confirmed, weekAfter, weekAfter, due-10_000), (agyLogins{true, true, weekAfter, 5, 7}); got != want {
+		t.Fatalf("poll across the reset: got %+v, want %+v", got, want)
+	}
+	if got, want := poll(confirmed, weekAfter, "", due-10_000), (agyLogins{true, false, weekAfter, 5, 7}); got != want {
+		t.Fatalf("poll across the reset beside a silent login: got %+v, want %+v", got, want)
+	}
+	// A silent login confirmed on the previous account does not carry over to the new one.
+	if got, want := poll(silent, otherWeek, "", now+1), (agyLogins{true, false, otherWeek, now + 1, agySeparate}); got != want {
+		t.Fatalf("switched beside a silent login: got %+v, want %+v", got, want)
+	}
+}
+
+// Two logins on different accounts: quota and tokens must come from the same one, and
+// the other login only counts from the moment it becomes the source.
+func TestAgyTwoAccounts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake CLI requires Unix")
+	}
+	home := t.TempDir()
+	profile := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", strings.Repeat("d", 64))
+	usageHome := filepath.Join(profile, "usage-home")
+	if err := os.MkdirAll(usageHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	usage := func(remaining, weekly string) string {
+		return `{"command":{"data":{"plan":"Google AI Pro","groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":` + remaining + `,"reset_time":"` + weekly + `"}]}]}}}`
+	}
+	setLogins := func(standalone, managed string) {
+		t.Helper()
+		script := "#!/bin/sh\nout='" + standalone + "'\n[ \"$HOME\" = '" + usageHome + "' ] && out='" + managed + "'\n" +
+			"[ \"$1\" = usage ] && [ -n \"$out\" ] && printf '%s' \"$out\" && exit 0\nexit 1\n"
+		if err := os.WriteFile(filepath.Join(home, "agy"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := emptyTestPaths(filepath.Join(home, "isolated"))
+	p.HomeDir = home
+	turn := `{"type":"PLANNER_RESPONSE","created_at":"2026-12-19T12:00:00Z","model":"gemini-4-neon","input_tokens":%d}` + "\n"
+	mustWriteFile(t, filepath.Join(p.AntigravityBrainDir, "a", "transcript_full.jsonl"), fmt.Sprintf(turn, 100))
+	mustWriteFile(t, filepath.Join(profile, "antigravity-acp", "brain", "b", "transcript_full.jsonl"), fmt.Sprintf(turn, 7000))
+
+	state := &State{}
+	scan := func(wantTokens int64, wantUsed ...float64) {
+		t.Helper()
+		turns, quotas, _, err := scanSources(p, state, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tokens int64
+		for _, turn := range turns {
+			tokens += turn.InputTokens
+		}
+		var used []float64
+		for _, q := range quotas {
+			used = append(used, q.UsedPercent)
+		}
+		if tokens != wantTokens || !slices.Equal(used, wantUsed) {
+			t.Fatalf("got %d tokens and quota %v, want %d and %v", tokens, used, wantTokens, wantUsed)
+		}
+	}
+	const resetA, resetB = "2026-12-26T00:00:00Z", "2026-12-24T09:30:00Z"
+	setLogins("", "")
+	scan(0)
+	setLogins(usage("0.75", resetA), usage("0.5", resetB))
+	scan(100, 25)
+	// The T3 backlog predates its first reading, so it must not join the standalone quota.
+	setLogins("", usage("0.5", resetB))
+	// Work held from the standalone account is dropped. Other providers keep theirs.
+	held := time.Now().Add(-time.Second).UnixMilli()
+	state.PendingTurns = []Turn{{Provider: "antigravity", TimestampMs: held}, {Provider: "claude", TimestampMs: held}}
+	state.PendingAnchors = []Quota{{Provider: "antigravity", TimestampMs: held}, {Provider: "claude", TimestampMs: held}}
+	scan(0, 50)
+	if len(state.PendingTurns) != 1 || state.PendingTurns[0].Provider != "claude" || len(state.PendingAnchors) != 1 || state.PendingAnchors[0].Provider != "claude" {
+		t.Fatalf("held work crossed accounts: %+v %+v", state.PendingTurns, state.PendingAnchors)
+	}
+	later := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	mustWriteFile(t, filepath.Join(profile, "antigravity-acp", "brain", "c", "transcript_full.jsonl"),
+		`{"type":"PLANNER_RESPONSE","created_at":"`+later+`","model":"gemini-4-neon","input_tokens":30}`+"\n")
+	scan(30, 50)
+	// A full rescan with the stored decision skips the standalone quota too.
+	turns, quotas, err := scanAntigravityLogs(p, newCursorStore(nil), make([]byte, 8192), storedAgyLogins(filepath.Dir(p.AntigravityQuotaFile)))
+	if err != nil || len(turns) != 1 || len(quotas) != 2 || quotas[0].UsedPercent != 50 {
+		t.Fatalf("rescan mixed accounts: %+v %+v %v", turns, quotas, err)
+	}
+	// A decision that cannot be saved must not leave the new account's readings behind.
+	loginsPath := filepath.Join(filepath.Dir(p.AntigravityQuotaFile), agyLoginsFile)
+	if err := os.Remove(loginsPath); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(loginsPath, "blocker"), "")
+	before, _ := os.ReadFile(p.AntigravityQuotaFile)
+	setLogins(usage("0.75", resetA), "")
+	if _, err := pollAgyUsageCli(p.AntigravityQuotaFile, home); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(p.AntigravityQuotaFile); !bytes.Equal(before, after) {
+		t.Fatal("recorded readings without their decision")
 	}
 }
 
@@ -718,7 +923,7 @@ func TestScanAntigravityDedupeSettingsAndAgyPolling(t *testing.T) {
 	}
 
 	// 2. Empty PATH skips agy polling without creating AntigravityQuotaFile.
-	if err := pollAgyUsageCli(p.AntigravityQuotaFile); err != nil {
+	if _, err := pollAgyUsageCli(p.AntigravityQuotaFile, ""); err != nil {
 		t.Fatalf("pollAgyUsageCli with empty PATH failed: %v", err)
 	}
 	if _, err := os.Stat(p.AntigravityQuotaFile); !errors.Is(err, os.ErrNotExist) {
