@@ -9,6 +9,8 @@ try {
   const page = await browser.newPage({ reducedMotion: "reduce" });
   await page.goto(new URL("/proto.html", server.resolvedUrls.local[0]).href);
   const failures = [];
+  // In the 5-hour demo data every provider's headline has a figure to measure.
+  await page.getByRole("button", { name: "5 hours", exact: true }).click();
   await page.getByRole("button", { name: "History", exact: true }).click();
   for (const width of [1440, 390, 320]) {
     await page.setViewportSize({ width, height: 900 });

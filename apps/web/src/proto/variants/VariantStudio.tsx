@@ -1,6 +1,5 @@
 import { ModelCosts } from "../../components/ModelCosts.tsx";
 import { fetchMethodology, fetchSnapshots, snapshotDownloadUrl } from "../../api.ts";
-import { animate, stagger } from "animejs";
 import { flushSync } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -46,22 +45,25 @@ const PROVIDERS: ReadonlyArray<Provider> = ["claude", "codex", "antigravity"];
 // This is deliberately not React.lazy + Suspense: renderToString cannot wait for a lazy
 // component, so the boundary would ship as a client-rendered fallback and hydration would
 // report a recoverable error. Instead, server and first client render both emit the same
-// placeholder, and the real canvas swaps in after mount.
+// placeholder, and the real canvas swaps in once the usage figures are on screen.
 const sculptureModule = !globalThis.document ? null : import("../Sculpture3DCanvas.tsx");
 
 /** Holds the sculpture's exact footprint until the Three.js chunk arrives, so there is no layout shift. */
-function SculptureSlot(props: Parameters<typeof Sculpture3DCanvasComponent>[0]) {
+function SculptureSlot({ ready, ...props }: Parameters<typeof Sculpture3DCanvasComponent>[0] & { ready: boolean }) {
   const [Canvas, setCanvas] = useState<typeof Sculpture3DCanvasComponent | null>(null);
   useEffect(() => {
+    if (!ready) return;
     let active = true;
+    // Starting WebGL can block the page for a second on slow machines, so let the figures paint
+    // first: the timeout runs after the next frame.
     // A failed chunk load leaves the placeholder in place, like a missing WebGL context.
-    sculptureModule?.then((mod) => {
+    sculptureModule?.then((mod) => requestAnimationFrame(() => setTimeout(() => {
       if (active) setCanvas(() => mod.Sculpture3DCanvas);
-    }, () => {});
+    })), () => {});
     return () => {
       active = false;
     };
-  }, []);
+  }, [ready]);
   if (Canvas) return <Canvas {...props} />;
   const size = props.size ?? 240;
   // Mirrors Sculpture3DCanvas's wrapper and resting shadow; keep the two in sync.
@@ -457,29 +459,27 @@ function usePlotMotion(
     const root = plot.current;
     if (!root || !visible || root.closest("[data-stress]") || prefersReducedMotion()) return;
 
+    // "backwards" holds each element at its first keyframe until its staggered turn.
+    const play = (
+      selector: string,
+      keyframes: PropertyIndexedKeyframes,
+      duration: number,
+      easing: string,
+      delay: (index: number) => number,
+    ) => Array.from(root.querySelectorAll(selector), (element, index) =>
+      element.animate(keyframes, { duration, easing, delay: delay(index), fill: "backwards" }));
+
     const motion =
       panel === "history"
-        ? animate(root.querySelectorAll("path[stroke]"), {
-            strokeDashoffset: [1, 0],
-            duration: 440,
-            delay: stagger(46),
-            ease: "outCubic",
-          })
+        ? play("path[stroke]", { strokeDashoffset: [1, 0] }, 440, "cubic-bezier(.215,.61,.355,1)", i => i * 46)
         : panel === "busy"
-          ? animate(root.querySelectorAll("button"), {
-              scale: [0.1, 1],
-              delay: stagger(14, { grid: [24, 7], from: "center" }),
-              duration: 230,
-              ease: "outBack",
-            })
-          : animate(root.querySelectorAll("tbody tr"), {
-              clipPath: ["inset(0 100% 0 0)", "inset(0 0% 0 0)"],
-              duration: 245,
-              delay: stagger(32),
-              ease: "outQuart",
-            });
+          // Spread out from the middle of the 24-hour by 7-day grid.
+          ? play("button", { scale: [0.1, 1] }, 230, "cubic-bezier(.34,1.56,.64,1)",
+              i => 14 * Math.hypot(i % 24 - 11.5, Math.floor(i / 24) - 3))
+          : play("tbody tr", { clipPath: ["inset(0 100% 0 0)", "inset(0 0% 0 0)"] }, 245,
+              "cubic-bezier(.165,.84,.44,1)", i => i * 32);
     return () => {
-      motion.revert();
+      for (const animation of motion) animation.cancel();
     };
   }, [panel, series, visible]);
   return plot;
@@ -657,12 +657,13 @@ interface Selection {
   userPicked: boolean;
 }
 
-// Before the first user choice, prefer a populated tier from the initial provider.
+// Before the first user choice, show the initial provider's plan with the most reporters,
+// so one unusual installation does not become the headline.
 function resolveSelection(selection: Selection, rows: readonly ProviderTierSummary[]) {
   if (selection.userPicked || !rows.length) return selection;
-  const row = rows.find(r => r.provider === selection.provider && r.plan_tier === selection.tier)
-    ?? rows.find(r => r.provider === selection.provider)
-    ?? rows[0]!;
+  const own = rows.filter(row => row.provider === selection.provider);
+  const row = (own.length ? own : rows).reduce((best, next) =>
+    next.unique_contributors_7d > best.unique_contributors_7d ? next : best);
   return { provider: row.provider, tier: row.plan_tier };
 }
 
@@ -670,7 +671,7 @@ export function VariantStudio(props: StudioProps) {
   const { initialTakeover = false, live } = props;
   const { request, demoSeries } = studioSource(props);
   const summaries = request.status === "ready" ? request.summaries : [];
-  const [windowType, setWindowType] = useState<WindowType>("5h");
+  const [windowType, setWindowType] = useState<WindowType>("7d");
   const [selection, setSelection] = useState<Selection>({
     provider: "claude",
     tier: "claude_max_200",
@@ -750,6 +751,11 @@ export function VariantStudio(props: StudioProps) {
     };
   }, [activeSummary, range, demoSeries, charts.series]);
   const showTierPicker = takeover && providerRows.length > 1;
+  // Not every plan has a 5-hour limit, so that view lists only plans with a 5-hour estimate.
+  // The weekly view also keeps the main plans that are still waiting for data.
+  const listedPlans = (provider: Provider) => getPlanTiersForProvider(provider).filter((meta) =>
+    summariesForWindow.some((row) => row.plan_tier === meta.tier) ||
+    (windowType === "7d" && (!meta.hiddenUntilData || summaries.some((row) => row.plan_tier === meta.tier))));
 
   const selectTier = (provider: Provider, tier: PlanTier) => {
     setSelection({ provider, tier, userPicked: true });
@@ -833,6 +839,7 @@ export function VariantStudio(props: StudioProps) {
 
             <div className="qn-sculpture -mt-4 mb-1">
               <SculptureSlot
+                ready={request.status !== "loading"}
                 provider={selectedProvider}
                 isNerf={Boolean(selected?.verdict.isNerf)}
                 size={242}
@@ -890,9 +897,7 @@ export function VariantStudio(props: StudioProps) {
 
                 {showTierPicker && (
                   <div className="qn-tier-strip mt-3 flex flex-wrap justify-center gap-2">
-                    {getPlanTiersForProvider(selectedProvider)
-                      .filter((meta) => !meta.hiddenUntilData || summaries.some((s) => s.plan_tier === meta.tier))
-                      .map((meta) => {
+                    {listedPlans(selectedProvider).map((meta) => {
                       const row = providerRows.find((r) => r.plan_tier === meta.tier);
                       const sel = meta.tier === selectedTier;
                       const rm = row ? getConsistentMetrics(row) : null;
@@ -999,18 +1004,16 @@ export function VariantStudio(props: StudioProps) {
                   ))}
                 </div>
               </div>
-              <PlanHeading state={request} empty={false} />
+              <PlanHeading state={request} empty={summariesForWindow.length === 0 && windowType === "5h"} />
               {request.status === "ready" && (
                 <div className="flex flex-col gap-5">
-                  {PROVIDERS.map((provider) => (
+                  {PROVIDERS.filter((provider) => listedPlans(provider).length > 0).map((provider) => (
                     <div key={provider}>
                       <div className="mb-1.5 text-[13px]" style={{ color: "var(--qn-ink-muted)" }}>
                         {PROVIDER_META[provider].name}
                       </div>
                       <div className="flex flex-col gap-0.5">
-                        {getPlanTiersForProvider(provider)
-                          .filter((meta) => !meta.hiddenUntilData || summaries.some((s) => s.plan_tier === meta.tier))
-                          .map((meta) => {
+                        {listedPlans(provider).map((meta) => {
                           const row = summariesForWindow.find(
                             (s) => s.provider === provider && s.plan_tier === meta.tier,
                           );
