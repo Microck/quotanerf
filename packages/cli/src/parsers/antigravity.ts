@@ -452,8 +452,6 @@ const AgyLogins = Schema.Struct({
 export type AgyLogins = typeof AgyLogins.Type;
 const AgyLoginsJson = Schema.fromJsonString(AgyLogins);
 const AGY_SEPARATE = -1;
-/** Covers a poll that spans the reset and a local clock that runs slow. */
-const AGY_RESET_SLACK_MS = 5 * 60_000;
 
 /** What a poll showed about the login that was not chosen. */
 type AgyMatch = "unknown" | "same" | "separate";
@@ -533,9 +531,35 @@ function sameWeeklyReset(a: string, b: string): boolean {
   return Math.abs(Date.parse(a) - Date.parse(b)) <= 1000;
 }
 
-/** Whether the stored weekly reset is still ahead, so that only an account change can have moved it. */
-function resetNotDue(prior: AgyLogins, nowMs: number): boolean {
-  return Date.parse(prior.weekly_reset) > nowMs + AGY_RESET_SLACK_MS;
+/**
+ * Whether next is the reset of the week after prev on one account. A new week keeps
+ * the time of the old one, so this is as strict as sameWeeklyReset.
+ */
+function newWeekAfter(prev: string, next: string): boolean {
+  const weekMs = 7 * 24 * 60 * 60_000;
+  return Math.abs(Date.parse(next) - Date.parse(prev) - weekMs) <= 1000;
+}
+
+/**
+ * Whether a new week began between two answers of one poll, in either order. The older
+ * reset must be close to the poll. Five minutes covers the time the poll takes and a
+ * local clock that is slightly off.
+ */
+function newWeekBetween(a: string, b: string, nowMs: number): boolean {
+  const slackMs = 5 * 60_000;
+  return (newWeekAfter(a, b) && Math.abs(Date.parse(a) - nowMs) <= slackMs)
+    || (newWeekAfter(b, a) && Math.abs(Date.parse(b) - nowMs) <= slackMs);
+}
+
+/**
+ * Whether the quota moved to another account since the last decision. A weekly reset
+ * only moves once it is due, so an earlier move means a different account, even when
+ * the same login answered. A move one week ahead is a new week that began during the poll
+ * or ahead of a slow local clock.
+ */
+function changedAccount(reset: string, prior: AgyLogins, nowMs: number): boolean {
+  return reset !== "" && Date.parse(prior.weekly_reset) > nowMs
+    && !sameWeeklyReset(reset, prior.weekly_reset) && !newWeekAfter(prior.weekly_reset, reset);
 }
 
 export interface AgyPollResult {
@@ -560,13 +584,13 @@ function matchOtherLogin(
 ): AgyMatch {
   if (!other) return "unknown";
   if (other.readings.length > 0) {
-    return sameWeeklyReset(reset, weeklyReset(other.readings)) ? "same" : "separate";
+    const otherReset = weeklyReset(other.readings);
+    return sameWeeklyReset(reset, otherReset) || newWeekBetween(reset, otherReset, nowMs) ? "same" : "separate";
   }
   if (!confirmedSame(prior)) return "unknown";
   // Keep a known match through a failed poll.
   if (sameWeeklyReset(reset, prior.weekly_reset)) return "same";
-  // If the reset moved before it was due, the chosen login changed accounts.
-  return resetNotDue(prior, nowMs) ? "separate" : "unknown";
+  return changedAccount(reset, prior, nowMs) ? "separate" : "unknown";
 }
 
 /**
@@ -588,15 +612,6 @@ function chooseAgyLogin(answers: ReadonlyArray<AgyLoginAnswer>, prior: AgyLogins
     weekly_reset: reset,
     match,
   };
-}
-
-/**
- * Whether the quota moved to another account since the last decision. A weekly reset
- * only moves once it is due, so an earlier move means a different account, even when
- * the same login answered.
- */
-function changedAccount(reset: string, prior: AgyLogins, nowMs: number): boolean {
-  return reset !== "" && resetNotDue(prior, nowMs) && !sameWeeklyReset(reset, prior.weekly_reset);
 }
 
 /**

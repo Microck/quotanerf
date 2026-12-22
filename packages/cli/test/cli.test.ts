@@ -751,11 +751,44 @@ describe("Harness detection", () => {
       expect((await pollAgyUsageCli(fresh, matched, homeDir)).logins).toMatchObject({
         standalone: true, managed: true, standalone_since_ms: 0, managed_since_ms: matched.getTime(),
       });
-      // A poll that starts just before the reset and answers just after it is a normal new week.
+      // A new week that begins between the two answers does not split one account.
       const weekAfter = "2027-01-07T09:30:00Z";
+      await setLogins(usage(0.9, nextWeek), usage(1, weekAfter));
+      expect((await pollAgyUsageCli(fresh, new Date("2026-12-31T09:29:45Z"), homeDir)).logins).toMatchObject({
+        standalone: true, managed: true, standalone_since_ms: 0, managed_since_ms: matched.getTime(),
+      });
+      // A poll that starts just before the reset and answers just after it is a normal new week.
       await setLogins(usage(1, weekAfter), usage(1, weekAfter));
       expect((await pollAgyUsageCli(fresh, new Date("2026-12-31T09:29:50Z"), homeDir)).logins).toMatchObject({
         standalone: true, managed: true, standalone_since_ms: 0, managed_since_ms: matched.getTime(),
+      });
+      // Just after a new week, another account's reset can be almost one week earlier.
+      const early = path.join(homeDir, "early", "quota-antigravity.jsonl");
+      await pollAgyUsageCli(early, new Date("2026-12-31T09:30:05Z"), homeDir);
+      const earlySwitch = new Date("2026-12-31T09:30:10Z");
+      await setLogins(usage(0.9, "2026-12-31T09:32:00Z"), usage(1, weekAfter));
+      expect((await pollAgyUsageCli(early, earlySwitch, homeDir)).logins).toMatchObject({
+        standalone: true, managed: false, standalone_since_ms: earlySwitch.getTime(), managed_since_ms: -1,
+      });
+      // Resets one week apart with no reset near the poll are two accounts.
+      const apart = path.join(homeDir, "apart", "quota-antigravity.jsonl");
+      await setLogins(usage(0.9, nextWeek), usage(0.9, nextWeek));
+      await pollAgyUsageCli(apart, new Date("2026-12-25T10:00:00Z"), homeDir);
+      await setLogins(usage(0.9, nextWeek), usage(0.9, resetB));
+      expect((await pollAgyUsageCli(apart, new Date("2026-12-25T10:15:00Z"), homeDir)).logins).toMatchObject({
+        standalone: true, managed: false, standalone_since_ms: 0, managed_since_ms: -1,
+      });
+      // A new week never moves the reset back.
+      const back = new Date("2026-12-25T10:30:00Z");
+      await setLogins(usage(0.9, resetB), usage(0.9, resetB));
+      expect((await pollAgyUsageCli(apart, back, homeDir)).logins).toMatchObject({
+        standalone: true, managed: true, standalone_since_ms: back.getTime(), managed_since_ms: back.getTime(),
+      });
+      // An account switch just before the reset is still a switch.
+      const lateSwitch = new Date("2027-01-07T09:28:00Z");
+      await setLogins(usage(0.9, "2027-01-10T00:00:00Z"), usage(0.2, weekAfter));
+      expect((await pollAgyUsageCli(fresh, lateSwitch, homeDir)).logins).toMatchObject({
+        standalone: true, managed: false, standalone_since_ms: lateSwitch.getTime(), managed_since_ms: -1,
       });
       // The T3 login's reset moves before it is due: it signed in to another account.
       await setLogins("", usage(0.5, resetB));

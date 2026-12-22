@@ -685,21 +685,14 @@ func (l agyLogins) confirmedSame() bool {
 	return l.Standalone && l.Managed && l.WeeklyReset != ""
 }
 
-// agyResetSlackMs covers a poll that spans the reset and a local clock that runs slow.
-const agyResetSlackMs = 5 * 60_000
-
-// resetNotDue reports whether the stored weekly reset is still ahead, so that only an
-// account change can have moved it.
-func (l agyLogins) resetNotDue(nowMs int64) bool {
-	dueMs, ok := parseTimestampMs(l.WeeklyReset)
-	return ok && dueMs > nowMs+agyResetSlackMs
-}
-
 // changedAccount reports whether the quota moved to another account since prior. A
 // weekly reset only moves once it is due, so an earlier move means a different account,
-// even when the same login answered.
+// even when the same login answered. A move one week ahead is a new week that began during
+// the poll or ahead of a slow local clock.
 func (l agyLogins) changedAccount(prior agyLogins, nowMs int64) bool {
-	return prior.resetNotDue(nowMs) && l.WeeklyReset != "" && !sameWeeklyReset(l.WeeklyReset, prior.WeeklyReset)
+	dueMs, ok := parseTimestampMs(prior.WeeklyReset)
+	return ok && dueMs > nowMs && l.WeeklyReset != "" &&
+		!sameWeeklyReset(l.WeeklyReset, prior.WeeklyReset) && !newWeekAfter(prior.WeeklyReset, l.WeeklyReset)
 }
 
 // startFrom sets the dates after a poll. A login that joins the covered ones counts
@@ -768,6 +761,28 @@ func sameWeeklyReset(a, b string) bool {
 	return ok1 && ok2 && max(first, second)-min(first, second) <= 1000
 }
 
+// newWeekAfter reports whether next is the reset of the week after prev on one account.
+// A new week keeps the time of the old one, so this is as strict as sameWeeklyReset.
+func newWeekAfter(prev, next string) bool {
+	const weekMs = 7 * 24 * 60 * 60_000
+	prevMs, ok1 := parseTimestampMs(prev)
+	nextMs, ok2 := parseTimestampMs(next)
+	offMs := nextMs - prevMs - weekMs
+	return ok1 && ok2 && max(offMs, -offMs) <= 1000
+}
+
+// newWeekBetween reports whether a new week began between two answers of one poll, in
+// either order. The older reset must be close to the poll. Five minutes covers the time
+// the poll takes and a local clock that is slightly off.
+func newWeekBetween(a, b string, nowMs int64) bool {
+	const slackMs = 5 * 60_000
+	if newWeekAfter(b, a) {
+		a, b = b, a
+	}
+	dueMs, _ := parseTimestampMs(a)
+	return newWeekAfter(a, b) && max(dueMs-nowMs, nowMs-dueMs) <= slackMs
+}
+
 type agyLogin struct {
 	managed bool
 	env     []string
@@ -813,16 +828,16 @@ func chooseAgyLogin(logins []*agyLogin, prior agyLogins, nowMs int64) (*agyLogin
 		if other == chosen {
 			continue
 		}
+		otherReset := weeklyReset(other.quotas)
 		switch {
-		case len(other.quotas) > 0 && sameWeeklyReset(reset, weeklyReset(other.quotas)):
+		case len(other.quotas) > 0 && (sameWeeklyReset(reset, otherReset) || newWeekBetween(reset, otherReset, nowMs)):
 			match = agyMatchSame
 		case len(other.quotas) > 0:
 			match = agyMatchSeparate
 		case prior.confirmedSame() && sameWeeklyReset(reset, prior.WeeklyReset):
 			// Keep a known match through a failed poll.
 			match = agyMatchSame
-		case prior.confirmedSame() && prior.resetNotDue(nowMs):
-			// The reset moved before it was due, so the chosen login changed accounts.
+		case prior.confirmedSame() && covered.changedAccount(prior, nowMs):
 			match = agyMatchSeparate
 		}
 	}
