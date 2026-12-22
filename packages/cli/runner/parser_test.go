@@ -577,6 +577,25 @@ func TestAgyLoginRecovery(t *testing.T) {
 	if got, want := poll(confirmed, weekAfter, "", due-10_000), (agyLogins{true, false, weekAfter, 5, 7}); got != want {
 		t.Fatalf("poll across the reset beside a silent login: got %+v, want %+v", got, want)
 	}
+	if got, want := poll(confirmed, newWeek, weekAfter, due-1_000), (agyLogins{true, true, newWeek, 5, 7}); got != want {
+		t.Fatalf("new week between the two answers: got %+v, want %+v", got, want)
+	}
+	// An account switch just before the reset is still a switch.
+	if got, want := poll(confirmed, otherWeek, newWeek, due-120_000), (agyLogins{true, false, otherWeek, due - 120_000, agySeparate}); got != want {
+		t.Fatalf("switched just before the reset: got %+v, want %+v", got, want)
+	}
+	if got, want := poll(confirmed, otherWeek, "", due-120_000), (agyLogins{true, false, otherWeek, due - 120_000, agySeparate}); got != want {
+		t.Fatalf("switched just before the reset beside a silent login: got %+v, want %+v", got, want)
+	}
+	// Just after a new week, another account's reset can be almost one week earlier.
+	const almostWeekBefore = "2026-12-26T00:02:00Z"
+	next := agyLogins{true, true, weekAfter, 5, 7}
+	if got, want := poll(next, almostWeekBefore, weekAfter, due+10_000), (agyLogins{true, false, almostWeekBefore, due + 10_000, agySeparate}); got != want {
+		t.Fatalf("switched just after the reset: got %+v, want %+v", got, want)
+	}
+	if got, want := poll(next, almostWeekBefore, "", due+10_000), (agyLogins{true, false, almostWeekBefore, due + 10_000, agySeparate}); got != want {
+		t.Fatalf("switched just after the reset beside a silent login: got %+v, want %+v", got, want)
+	}
 	// A silent login confirmed on the previous account does not carry over to the new one.
 	if got, want := poll(silent, otherWeek, "", now+1), (agyLogins{true, false, otherWeek, now + 1, agySeparate}); got != want {
 		t.Fatalf("switched beside a silent login: got %+v, want %+v", got, want)
