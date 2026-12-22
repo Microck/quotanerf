@@ -770,6 +770,20 @@ describe("Harness detection", () => {
       expect((await pollAgyUsageCli(early, earlySwitch, homeDir)).logins).toMatchObject({
         standalone: true, managed: false, standalone_since_ms: earlySwitch.getTime(), managed_since_ms: -1,
       });
+      // Resets one week apart with no reset near the poll are two accounts.
+      const apart = path.join(homeDir, "apart", "quota-antigravity.jsonl");
+      await setLogins(usage(0.9, nextWeek), usage(0.9, nextWeek));
+      await pollAgyUsageCli(apart, new Date("2026-12-25T10:00:00Z"), homeDir);
+      await setLogins(usage(0.9, nextWeek), usage(0.9, resetB));
+      expect((await pollAgyUsageCli(apart, new Date("2026-12-25T10:15:00Z"), homeDir)).logins).toMatchObject({
+        standalone: true, managed: false, standalone_since_ms: 0, managed_since_ms: -1,
+      });
+      // A new week never moves the reset back.
+      const back = new Date("2026-12-25T10:30:00Z");
+      await setLogins(usage(0.9, resetB), usage(0.9, resetB));
+      expect((await pollAgyUsageCli(apart, back, homeDir)).logins).toMatchObject({
+        standalone: true, managed: true, standalone_since_ms: back.getTime(), managed_since_ms: back.getTime(),
+      });
       // An account switch just before the reset is still a switch.
       const lateSwitch = new Date("2027-01-07T09:28:00Z");
       await setLogins(usage(0.9, "2027-01-10T00:00:00Z"), usage(0.2, weekAfter));

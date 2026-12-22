@@ -532,23 +532,34 @@ function sameWeeklyReset(a: string, b: string): boolean {
 }
 
 /**
- * Whether two resets are one account's before and after a new week. A new week keeps
+ * Whether next is the reset of the week after prev on one account. A new week keeps
  * the time of the old one, so this is as strict as sameWeeklyReset.
  */
-function oneWeekApart(a: string, b: string): boolean {
+function newWeekAfter(prev: string, next: string): boolean {
   const weekMs = 7 * 24 * 60 * 60_000;
-  return Math.abs(Math.abs(Date.parse(a) - Date.parse(b)) - weekMs) <= 1000;
+  return Math.abs(Date.parse(next) - Date.parse(prev) - weekMs) <= 1000;
+}
+
+/**
+ * Whether a new week began between two answers of one poll, in either order. The older
+ * reset must be close to the poll. Five minutes covers the time the poll takes and a
+ * local clock that is slightly off.
+ */
+function newWeekBetween(a: string, b: string, nowMs: number): boolean {
+  const slackMs = 5 * 60_000;
+  return (newWeekAfter(a, b) && Math.abs(Date.parse(a) - nowMs) <= slackMs)
+    || (newWeekAfter(b, a) && Math.abs(Date.parse(b) - nowMs) <= slackMs);
 }
 
 /**
  * Whether the quota moved to another account since the last decision. A weekly reset
  * only moves once it is due, so an earlier move means a different account, even when
- * the same login answered. A move of one week is a new week that began during the poll
+ * the same login answered. A move one week ahead is a new week that began during the poll
  * or ahead of a slow local clock.
  */
 function changedAccount(reset: string, prior: AgyLogins, nowMs: number): boolean {
   return reset !== "" && Date.parse(prior.weekly_reset) > nowMs
-    && !sameWeeklyReset(reset, prior.weekly_reset) && !oneWeekApart(reset, prior.weekly_reset);
+    && !sameWeeklyReset(reset, prior.weekly_reset) && !newWeekAfter(prior.weekly_reset, reset);
 }
 
 export interface AgyPollResult {
@@ -574,8 +585,7 @@ function matchOtherLogin(
   if (!other) return "unknown";
   if (other.readings.length > 0) {
     const otherReset = weeklyReset(other.readings);
-    // One week apart: a new week began between the two answers.
-    return sameWeeklyReset(reset, otherReset) || oneWeekApart(reset, otherReset) ? "same" : "separate";
+    return sameWeeklyReset(reset, otherReset) || newWeekBetween(reset, otherReset, nowMs) ? "same" : "separate";
   }
   if (!confirmedSame(prior)) return "unknown";
   // Keep a known match through a failed poll.

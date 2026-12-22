@@ -580,6 +580,17 @@ func TestAgyLoginRecovery(t *testing.T) {
 	if got, want := poll(confirmed, newWeek, weekAfter, due-1_000), (agyLogins{true, true, newWeek, 5, 7}); got != want {
 		t.Fatalf("new week between the two answers: got %+v, want %+v", got, want)
 	}
+	if got, want := poll(confirmed, weekAfter, newWeek, due+1_000), (agyLogins{true, true, weekAfter, 5, 7}); got != want {
+		t.Fatalf("new week between the two answers, newer first: got %+v, want %+v", got, want)
+	}
+	// Resets one week apart with no reset near the poll are two accounts.
+	if got, want := poll(confirmed, newWeek, oldWeek, now), (agyLogins{true, false, newWeek, 5, agySeparate}); got != want {
+		t.Fatalf("one week apart far from a reset: got %+v, want %+v", got, want)
+	}
+	// A new week never moves the reset back.
+	if got, want := poll(confirmed, oldWeek, oldWeek, now), (agyLogins{true, true, oldWeek, now, now}); got != want {
+		t.Fatalf("both switched one week back: got %+v, want %+v", got, want)
+	}
 	// An account switch just before the reset is still a switch.
 	if got, want := poll(confirmed, otherWeek, newWeek, due-120_000), (agyLogins{true, false, otherWeek, due - 120_000, agySeparate}); got != want {
 		t.Fatalf("switched just before the reset: got %+v, want %+v", got, want)

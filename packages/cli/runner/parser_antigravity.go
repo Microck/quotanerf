@@ -687,12 +687,12 @@ func (l agyLogins) confirmedSame() bool {
 
 // changedAccount reports whether the quota moved to another account since prior. A
 // weekly reset only moves once it is due, so an earlier move means a different account,
-// even when the same login answered. A move of one week is a new week that began during
+// even when the same login answered. A move one week ahead is a new week that began during
 // the poll or ahead of a slow local clock.
 func (l agyLogins) changedAccount(prior agyLogins, nowMs int64) bool {
 	dueMs, ok := parseTimestampMs(prior.WeeklyReset)
 	return ok && dueMs > nowMs && l.WeeklyReset != "" &&
-		!sameWeeklyReset(l.WeeklyReset, prior.WeeklyReset) && !oneWeekApart(l.WeeklyReset, prior.WeeklyReset)
+		!sameWeeklyReset(l.WeeklyReset, prior.WeeklyReset) && !newWeekAfter(prior.WeeklyReset, l.WeeklyReset)
 }
 
 // startFrom sets the dates after a poll. A login that joins the covered ones counts
@@ -761,14 +761,26 @@ func sameWeeklyReset(a, b string) bool {
 	return ok1 && ok2 && max(first, second)-min(first, second) <= 1000
 }
 
-// oneWeekApart reports whether two resets are one account's before and after a new week.
+// newWeekAfter reports whether next is the reset of the week after prev on one account.
 // A new week keeps the time of the old one, so this is as strict as sameWeeklyReset.
-func oneWeekApart(a, b string) bool {
+func newWeekAfter(prev, next string) bool {
 	const weekMs = 7 * 24 * 60 * 60_000
-	first, ok1 := parseTimestampMs(a)
-	second, ok2 := parseTimestampMs(b)
-	offMs := max(first, second) - min(first, second) - weekMs
+	prevMs, ok1 := parseTimestampMs(prev)
+	nextMs, ok2 := parseTimestampMs(next)
+	offMs := nextMs - prevMs - weekMs
 	return ok1 && ok2 && max(offMs, -offMs) <= 1000
+}
+
+// newWeekBetween reports whether a new week began between two answers of one poll, in
+// either order. The older reset must be close to the poll. Five minutes covers the time
+// the poll takes and a local clock that is slightly off.
+func newWeekBetween(a, b string, nowMs int64) bool {
+	const slackMs = 5 * 60_000
+	if newWeekAfter(b, a) {
+		a, b = b, a
+	}
+	dueMs, _ := parseTimestampMs(a)
+	return newWeekAfter(a, b) && max(dueMs-nowMs, nowMs-dueMs) <= slackMs
 }
 
 type agyLogin struct {
@@ -818,8 +830,7 @@ func chooseAgyLogin(logins []*agyLogin, prior agyLogins, nowMs int64) (*agyLogin
 		}
 		otherReset := weeklyReset(other.quotas)
 		switch {
-		case len(other.quotas) > 0 && (sameWeeklyReset(reset, otherReset) || oneWeekApart(reset, otherReset)):
-			// One week apart: a new week began between the two answers.
+		case len(other.quotas) > 0 && (sameWeeklyReset(reset, otherReset) || newWeekBetween(reset, otherReset, nowMs)):
 			match = agyMatchSame
 		case len(other.quotas) > 0:
 			match = agyMatchSeparate
