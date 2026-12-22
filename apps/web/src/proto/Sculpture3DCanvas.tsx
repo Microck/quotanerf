@@ -4,15 +4,26 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { Provider } from "@quotanerf/shared";
 import { PROVIDER_META } from "./fixtureData.ts";
+import antigravityModel from "./models/antigravity.glb.gz?url";
+import claudeModel from "./models/claude.glb.gz?url";
+import codexModel from "./models/codex.glb.gz?url";
 import { createLogoMorph, LOGO_MORPH_SECONDS, prepareOutline } from "./logo-morph.ts";
 
 // The GLBs carry only POSITION and indices: loadProviderGeometry recomputes normals and no
 // material samples UVs. Re-export with TEXCOORD_0 if a textured material is ever added.
+// Hosts don't compress .glb responses, so the files are gzipped here (`gzip -9n`, about 2x
+// smaller) and unpacked in the browser. Importing them gives hashed, long-cached URLs.
 const MODEL_PATHS = {
-  claude: "/proto-3d/claude.glb",
-  codex: "/proto-3d/codex.glb",
-  antigravity: "/proto-3d/antigravity.glb",
+  claude: claudeModel,
+  codex: codexModel,
+  antigravity: antigravityModel,
 } satisfies Record<Provider, string>;
+
+async function fetchModel(url: string): Promise<ArrayBuffer> {
+  const response = await fetch(url);
+  if (!response.ok || !response.body) throw new Error(`Could not load ${url}: ${response.status}`);
+  return new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+}
 
 const geometryCache = new Map<Provider, THREE.BufferGeometry>();
 const pendingLoads = new Map<Provider, Promise<THREE.BufferGeometry>>();
@@ -24,39 +35,32 @@ function loadProviderGeometry(provider: Provider): Promise<THREE.BufferGeometry>
   const existing = pendingLoads.get(provider);
   if (existing) return existing;
 
-  const promise = new Promise<THREE.BufferGeometry>((resolve, reject) => {
-    gltfLoader.load(
-      MODEL_PATHS[provider],
-      (gltf) => {
-        const found = gltf.scene.getObjectByProperty("isMesh", true);
-        if (!(found instanceof THREE.Mesh)) {
-          reject(new Error(`No mesh found in ${MODEL_PATHS[provider]}`));
-          return;
-        }
-        const geom: THREE.BufferGeometry = found.geometry.clone();
-        // Blender glTF exports Z-up -> Y-up (-90deg X); rotate +90deg X so logos stand upright
-        geom.rotateX(Math.PI / 2);
-        geom.computeBoundingBox();
-        if (geom.boundingBox) {
-          const center = new THREE.Vector3();
-          const size = new THREE.Vector3();
-          geom.boundingBox.getCenter(center);
-          geom.boundingBox.getSize(size);
-          geom.translate(-center.x, -center.y, -center.z);
-          const maxDim = Math.max(size.x, size.y, 1e-6);
-          const norm = 2.0 / maxDim;
-          geom.scale(norm, norm, norm);
-        }
-        geom.computeVertexNormals();
-        geometryCache.set(provider, geom);
-        resolve(geom);
-      },
-      undefined,
-      (err) => reject(err),
-    );
-  }).finally(() => {
-    pendingLoads.delete(provider);
-  });
+  const promise = fetchModel(MODEL_PATHS[provider])
+    .then((buffer) => gltfLoader.parseAsync(buffer, ""))
+    .then((gltf) => {
+      const found = gltf.scene.getObjectByProperty("isMesh", true);
+      if (!(found instanceof THREE.Mesh)) throw new Error(`No mesh found in ${MODEL_PATHS[provider]}`);
+      const geom: THREE.BufferGeometry = found.geometry.clone();
+      // Blender glTF exports Z-up -> Y-up (-90deg X); rotate +90deg X so logos stand upright
+      geom.rotateX(Math.PI / 2);
+      geom.computeBoundingBox();
+      if (geom.boundingBox) {
+        const center = new THREE.Vector3();
+        const size = new THREE.Vector3();
+        geom.boundingBox.getCenter(center);
+        geom.boundingBox.getSize(size);
+        geom.translate(-center.x, -center.y, -center.z);
+        const maxDim = Math.max(size.x, size.y, 1e-6);
+        const norm = 2.0 / maxDim;
+        geom.scale(norm, norm, norm);
+      }
+      geom.computeVertexNormals();
+      geometryCache.set(provider, geom);
+      return geom;
+    })
+    .finally(() => {
+      pendingLoads.delete(provider);
+    });
 
   pendingLoads.set(provider, promise);
   return promise;
@@ -254,14 +258,16 @@ export function Sculpture3DCanvas({
   const changeRef = useRef<((geometry: THREE.BufferGeometry) => void) | null>(null);
   const renderOnceRef = useRef<(() => void) | null>(null);
 
-  // Preload all 3 GLBs once so switching providers has zero latency
+  // Once the visible logo has loaded, fetch the other two so switching providers has no wait.
   useEffect(() => {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    for (const id of ["claude", "codex", "antigravity"] as const) {
-      void loadProviderGeometry(id).then((geometry) => {
-        window.requestIdleCallback?.(() => prepareOutline(geometry));
-      }).catch(() => {});
-    }
+    const prepare = async (id: Provider) => {
+      const geometry = await loadProviderGeometry(id);
+      window.requestIdleCallback?.(() => prepareOutline(geometry));
+    };
+    void prepare(propsRef.current.provider)
+      .then(() => Promise.all((["claude", "codex", "antigravity"] as const).map(prepare)))
+      .catch(() => {});
   }, []);
 
   // Single authoritative geometry loader (race-safe on rapid provider clicks)

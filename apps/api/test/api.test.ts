@@ -595,6 +595,8 @@ describe("QuotaNerf API end-to-end against real SQLite D1 schema", () => {
       expect(JSON.stringify(activity)).not.toContain("machine_id");
       const sumRes = await call(new Request("http://local/api/v1/dashboard/summary"));
       expect(sumRes.status).toBe(200);
+      expect(sumRes.headers.get("cache-control")).toBe("public, max-age=60, stale-while-revalidate=300");
+      expect(sumRes.headers.get("netlify-cdn-cache-control")).toBe("public, max-age=60, stale-while-revalidate=3600");
       const sumJson = await decodeResponse(sumRes, DashboardSummaryResponse);
       expect(sumJson.summaries.length).toBeGreaterThanOrEqual(6);
       const claudeAlert = sumJson.active_alerts.find(

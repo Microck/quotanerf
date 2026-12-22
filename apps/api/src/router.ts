@@ -134,7 +134,13 @@ function dispatchGetRoute(url: URL): Effect.Effect<Response, StorageError, ApiSe
 
   if (pathname === "/api/v1/dashboard/summary") {
     return getDashboardSummary().pipe(
-      Effect.map((data) => jsonResponse(data, 200, "public, max-age=60, stale-while-revalidate=300")),
+      Effect.map((data) => {
+        const response = jsonResponse(data, 200, "public, max-age=60, stale-while-revalidate=300");
+        // Netlify's edge answers at once with a copy up to an hour old and refreshes it behind the
+        // scenes. Estimates only change hourly. Browsers never see this header.
+        response.headers.set("netlify-cdn-cache-control", "public, max-age=60, stale-while-revalidate=3600");
+        return response;
+      }),
     );
   }
 

@@ -221,9 +221,6 @@ importers:
       '@quotanerf/shared':
         specifier: workspace:*
         version: link:../../packages/shared
-      animejs:
-        specifier: 5.0.1
-        version: 5.0.1(@types/three@0.187.0)(three@0.187.0)
       effect:
         specifier: 4.2.1
         version: 4.2.1
@@ -1492,17 +1489,6 @@ packages:
       vite:
         optional: true
       ws:
-        optional: true
-
-  animejs@5.0.1:
-    resolution: {integrity: sha512-GHtCu9uDUcVxDjGFiZ5VGN5OZSt3KExdMrtITnRXYQIZXt8GmHeImjI5uno6lDXhdEQ0SIoWbqX73m1kFaDYhw==}
-    peerDependencies:
-      '@types/three': '>=0.150.0'
-      three: '>=0.150.0'
-    peerDependenciesMeta:
-      '@types/three':
-        optional: true
-      three:
         optional: true
 
   ansi-regex@6.6.0:
@@ -2899,11 +2885,6 @@ snapshots:
     transitivePeerDependencies:
       - '@types/react'
       - react-devtools-core
-
-  animejs@5.0.1(@types/three@0.187.0)(three@0.187.0):
-    optionalDependencies:
-      '@types/three': 0.187.0
-      three: 0.187.0
 
   ansi-regex@6.6.0: {}
 

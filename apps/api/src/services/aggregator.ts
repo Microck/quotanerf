@@ -840,15 +840,19 @@ const HeatmapJsonCodec = Schema.fromJsonString(HeatmapResponse);
 
 export const getDashboardSummary = Effect.fn("Aggregator.getDashboardSummary")(function* () {
   const cache = yield* CacheStore;
-  const catalog = yield* loadCatalog();
-  // Receipts change between hourly estimates and include reports still awaiting trust.
   const store = yield* BurstStore;
   const now = new Date().toISOString();
-  const [cached, activity_24h] = yield* Effect.all([
-    readCachedJson(cache, summaryKey(catalog.version), SummaryJsonCodec),
+  const loadEstimates = Effect.gen(function* () {
+    const catalog = yield* loadCatalog();
+    const cached = yield* readCachedJson(cache, summaryKey(catalog.version), SummaryJsonCodec);
+    return cached ?? (yield* runHourlyAggregation(undefined, catalog, { fitModelCosts: false })).summaryPayload;
+  });
+  // Every visit waits for this response, so the independent database reads run side by side.
+  // Receipts change between hourly estimates and include reports still awaiting trust.
+  const [estimates, activity_24h] = yield* Effect.all([
+    loadEstimates,
     store.providerActivity(shiftIsoHours(now, -24), now),
   ], { concurrency: 2 });
-  const estimates = cached ?? (yield* runHourlyAggregation(undefined, catalog, { fitModelCosts: false })).summaryPayload;
   return { ...estimates, activity_24h };
 });
 
