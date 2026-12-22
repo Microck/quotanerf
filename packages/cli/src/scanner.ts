@@ -339,9 +339,9 @@ export async function scanSingleProvider(
       ignoreCursors: options.ignoreCursors,
     });
   }
-  if (options.pollAgy) {
-    await pollAgyUsageCli(options.paths.antigravityQuotaFile, undefined, options.paths.homeDir).catch(() => []);
-  }
+  const polled = options.pollAgy
+    ? await pollAgyUsageCli(options.paths.antigravityQuotaFile, undefined, options.paths.homeDir).catch(() => undefined)
+    : undefined;
   return scanAntigravityLogs({
     homeDir: options.paths.homeDir,
     brainDir: options.paths.antigravityBrainDir,
@@ -349,6 +349,7 @@ export async function scanSingleProvider(
     quotaFilePath: options.paths.antigravityQuotaFile,
     cursors: options.cursors,
     ignoreCursors: options.ignoreCursors,
+    ...(polled && { logins: polled.logins }),
   });
 }
 
@@ -423,13 +424,15 @@ function collectProvider(
 ) {
   // Pending readings and turns were never uploaded. Before schema v2 they were the
   // burst anchors and unconsumed turns, so the first v2 report continues from them.
+  // Those held from a previous account must not join the new one's stream.
+  const since = scan.since_ms ?? 0;
   const mergedQuotas = dedupeQuotas(
-    state.pending_anchors.filter((a) => a.provider === scan.provider),
+    state.pending_anchors.filter((a) => a.provider === scan.provider && a.timestamp_ms >= since),
     scan.quotas,
   );
   // All provider parsers advance byte cursors and message watermarks, so newly read
   // turns are disjoint from prior pending_turns and must keep full event multiplicity.
-  const mergedTurns = [...state.pending_turns.filter((t) => t.provider === scan.provider), ...scan.turns];
+  const mergedTurns = [...state.pending_turns.filter((t) => t.provider === scan.provider && t.timestamp_ms > since), ...scan.turns];
   const priorTaggedBins = new Map<string, Array<EmittedMinuteBin["bin"]>>();
   for (const entry of state.emitted_bins ?? []) {
     if (entry.provider !== scan.provider) continue;

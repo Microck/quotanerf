@@ -309,7 +309,8 @@ func managedCandidateNames(dir string) ([]string, bool) {
 				return nil, false
 			}
 			if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
-				return []string{name, name + ".exe"}, true
+				// Windows runs name.exe for a bare name, so check that exact file.
+				return []string{name + ".exe"}, true
 			}
 			return []string{name}, true
 		}
@@ -375,7 +376,8 @@ func resolveAgyTarget(home string) (string, bool) {
 		if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
 			continue
 		}
-		if bin, err := exec.LookPath(candidate); err == nil {
+		// LookPath may append a PATHEXT suffix. Only accept the file checked above.
+		if bin, err := exec.LookPath(candidate); err == nil && bin == candidate {
 			return bin, true
 		}
 	}
@@ -651,130 +653,271 @@ func runAgyOutput(ctx context.Context, agyBin string, env []string, args ...stri
 	return cmd.Output()
 }
 
-// pollAgyUsageCli queries the local agy CLI for current quota usage and appends
-// settled samples to quotaFilePath. Absent or failing CLIs are ignored cleanly;
-// only safePath violations are returned as errors.
-func pollAgyUsageCli(quotaFilePath string) error {
-	return pollAgyUsageCliForHome(quotaFilePath, "")
+// agyLogins says which Antigravity logins the recorded quota covers. Tokens must
+// come from the same account as the quota, so only these transcripts are counted.
+// Both are set when they share an account or cannot be told apart. The TypeScript
+// CLI reads and writes the same file.
+type agyLogins struct {
+	Standalone  bool   `json:"standalone"`
+	Managed     bool   `json:"managed"`
+	WeeklyReset string `json:"weekly_reset"`
+	// When each login became covered. Its older turns belong to no recorded quota and
+	// could otherwise land next to the previous account's last readings. An uncovered
+	// login keeps its date only while a confirmed match is in doubt, else agySeparate.
+	StandaloneSinceMs int64 `json:"standalone_since_ms"`
+	ManagedSinceMs    int64 `json:"managed_since_ms"`
 }
 
-func pollAgyUsageCliForHome(quotaFilePath, homeDir string) error {
-	if quotaFilePath == "" || strings.TrimSpace(os.Getenv("PATH")) == "" {
-		return nil
+const agySeparate = -1
+
+// agyMatch is what a poll showed about the login that was not chosen.
+type agyMatch int
+
+const (
+	agyMatchUnknown agyMatch = iota
+	agyMatchSame
+	agyMatchSeparate
+)
+
+// confirmedSame reports whether a poll has shown both logins on one account. The
+// default before the first poll covers both too, but has no reset.
+func (l agyLogins) confirmedSame() bool {
+	return l.Standalone && l.Managed && l.WeeklyReset != ""
+}
+
+// agyResetSlackMs covers a poll that spans the reset and a local clock that runs slow.
+const agyResetSlackMs = 5 * 60_000
+
+// resetNotDue reports whether the stored weekly reset is still ahead, so that only an
+// account change can have moved it.
+func (l agyLogins) resetNotDue(nowMs int64) bool {
+	dueMs, ok := parseTimestampMs(l.WeeklyReset)
+	return ok && dueMs > nowMs+agyResetSlackMs
+}
+
+// changedAccount reports whether the quota moved to another account since prior. A
+// weekly reset only moves once it is due, so an earlier move means a different account,
+// even when the same login answered.
+func (l agyLogins) changedAccount(prior agyLogins, nowMs int64) bool {
+	return prior.resetNotDue(nowMs) && l.WeeklyReset != "" && !sameWeeklyReset(l.WeeklyReset, prior.WeeklyReset)
+}
+
+// startFrom sets the dates after a poll. A login that joins the covered ones counts
+// from nowMs, unless it was confirmed before, only failed to answer and matches again.
+// After an account change every date starts over.
+func (l *agyLogins) startFrom(prior agyLogins, match agyMatch, nowMs int64) {
+	changed := l.changedAccount(prior, nowMs)
+	since := func(covered, wasCovered, otherWasCovered bool, priorMs int64) int64 {
+		switch {
+		case covered && changed:
+			return nowMs
+		case !covered && !changed && match == agyMatchUnknown && (prior.confirmedSame() || !wasCovered):
+			return priorMs
+		case !covered:
+			return agySeparate
+		case wasCovered:
+			return priorMs
+		case match == agyMatchSame && otherWasCovered && priorMs != agySeparate:
+			return priorMs
+		}
+		return nowMs
+	}
+	l.StandaloneSinceMs = since(l.Standalone, prior.Standalone, prior.Managed, prior.StandaloneSinceMs)
+	l.ManagedSinceMs = since(l.Managed, prior.Managed, prior.Standalone, prior.ManagedSinceMs)
+}
+
+// quotaSinceMs is when the current account became the source of the quota log, or 0
+// when no login is covered.
+func (l agyLogins) quotaSinceMs() int64 {
+	switch {
+	case l.Standalone && l.Managed:
+		return min(l.StandaloneSinceMs, l.ManagedSinceMs)
+	case l.Managed:
+		return l.ManagedSinceMs
+	case l.Standalone:
+		return l.StandaloneSinceMs
+	}
+	return 0
+}
+
+const agyLoginsFile = "agy-logins.json"
+
+// storedAgyLogins returns the last decision, or both logins before the first one.
+func storedAgyLogins(dataDir string) agyLogins {
+	var logins agyLogins
+	if readJSON(filepath.Join(dataDir, agyLoginsFile), &logins) != nil || (!logins.Standalone && !logins.Managed) {
+		return agyLogins{Standalone: true, Managed: true}
+	}
+	return logins
+}
+
+func weeklyReset(quotas []Quota) string {
+	for _, q := range quotas {
+		if q.WindowType == "7d" {
+			return q.ResetsAtIso
+		}
+	}
+	return ""
+}
+
+// sameWeeklyReset is how two logins are matched to one account. agy exposes no
+// opaque account ID, but each account has its own weekly reset time.
+func sameWeeklyReset(a, b string) bool {
+	first, ok1 := parseTimestampMs(a)
+	second, ok2 := parseTimestampMs(b)
+	return ok1 && ok2 && max(first, second)-min(first, second) <= 1000
+}
+
+type agyLogin struct {
+	managed bool
+	env     []string
+	out     []byte
+	quotas  []Quota
+}
+
+// query asks one login for its quota. A signed-out or failing CLI leaves it empty.
+func (l *agyLogin) query(agyBin, nowIso, dataDir string) {
+	for _, attempt := range []struct {
+		timeout time.Duration
+		args    []string
+	}{
+		{12 * time.Second, []string{"usage", "--json"}},
+		{8 * time.Second, []string{"-p", "/usage", "--output-format", "json"}},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), attempt.timeout)
+		out, err := runAgyOutput(ctx, agyBin, l.env, attempt.args...)
+		cancel()
+		if err != nil {
+			continue
+		}
+		if quotas := parseAgyUsageOutput(out, nowIso, "", dataDir); len(quotas) > 0 {
+			l.out, l.quotas = out, quotas
+			return
+		}
+	}
+}
+
+// chooseAgyLogin picks the first login that answered and decides whose transcripts
+// match it. With two logins and no answer it returns nil and no logins, which leaves
+// new transcripts for a later sync.
+func chooseAgyLogin(logins []*agyLogin, prior agyLogins, nowMs int64) (*agyLogin, agyLogins, agyMatch) {
+	i := slices.IndexFunc(logins, func(l *agyLogin) bool { return len(l.quotas) > 0 })
+	if i < 0 {
+		return nil, agyLogins{}, agyMatchUnknown
+	}
+	chosen := logins[i]
+	reset := weeklyReset(chosen.quotas)
+	covered := agyLogins{Standalone: !chosen.managed, Managed: chosen.managed, WeeklyReset: reset}
+	match := agyMatchUnknown
+	for _, other := range logins {
+		if other == chosen {
+			continue
+		}
+		switch {
+		case len(other.quotas) > 0 && sameWeeklyReset(reset, weeklyReset(other.quotas)):
+			match = agyMatchSame
+		case len(other.quotas) > 0:
+			match = agyMatchSeparate
+		case prior.confirmedSame() && sameWeeklyReset(reset, prior.WeeklyReset):
+			// Keep a known match through a failed poll.
+			match = agyMatchSame
+		case prior.confirmedSame() && prior.resetNotDue(nowMs):
+			// The reset moved before it was due, so the chosen login changed accounts.
+			match = agyMatchSeparate
+		}
+	}
+	if match == agyMatchSame {
+		covered.Standalone, covered.Managed = true, true
+	}
+	return chosen, covered, match
+}
+
+// pollAgyUsageCli asks each Antigravity login for its quota, appends the readings of
+// one login to quotaFilePath and returns the logins that quota covers. Absent or
+// failing CLIs are ignored cleanly; only safePath violations are returned as errors.
+func pollAgyUsageCli(quotaFilePath, homeDir string) (agyLogins, error) {
+	if quotaFilePath == "" {
+		return agyLogins{Standalone: true, Managed: true}, nil
+	}
+	dataDir := filepath.Dir(quotaFilePath)
+	if strings.TrimSpace(os.Getenv("PATH")) == "" {
+		return storedAgyLogins(dataDir), nil
 	}
 	if err := safePath(quotaFilePath); err != nil {
-		return err
+		return agyLogins{}, err
 	}
-
 	agyBin, managed := resolveAgyTarget(homeDir)
 	if agyBin == "" {
-		return nil
+		return storedAgyLogins(dataDir), nil
 	}
 
-	home := resolveAgyHomeDir(homeDir)
-	usageHome := managedUsageHome(home)
-	var candidateEnvs [][]string
-	if usageHome != "" {
-		usageEnv := agyUsageEnv(usageHome)
+	logins := []*agyLogin{{}}
+	if usageHome := managedUsageHome(resolveAgyHomeDir(homeDir)); usageHome != "" {
+		logins = append(logins, &agyLogin{managed: true, env: agyUsageEnv(usageHome)})
 		if managed {
-			candidateEnvs = [][]string{usageEnv, nil}
-		} else {
-			candidateEnvs = [][]string{nil, usageEnv}
+			slices.Reverse(logins)
 		}
-	} else {
-		candidateEnvs = [][]string{nil}
 	}
 
-	nowIso := formatUtcIsoMs(time.Now().UnixMilli())
-	dataDir := filepath.Dir(quotaFilePath)
-
-	var (
-		verOut   []byte
-		verErr   error
-		usageOut []byte
-		usageErr error
-		wg       sync.WaitGroup
-	)
-	wg.Add(2)
+	nowMs := time.Now().UnixMilli()
+	nowIso := formatUtcIsoMs(nowMs)
+	cliVersion := "unknown"
+	var wg sync.WaitGroup
+	wg.Add(1 + len(logins))
 	go func() {
 		defer wg.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		verOut, verErr = backgroundCommand(ctx, agyBin, "--version").Output()
+		if out, err := backgroundCommand(ctx, agyBin, "--version").Output(); err == nil {
+			cliVersion = normalizeCliVersion(string(out))
+		}
 	}()
-	go func() {
-		defer wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer cancel()
-		usageOut, usageErr = runAgyOutput(ctx, agyBin, candidateEnvs[0], "usage", "--json")
-	}()
+	for _, login := range logins {
+		go func() {
+			defer wg.Done()
+			login.query(agyBin, nowIso, dataDir)
+		}()
+	}
 	wg.Wait()
 
-	cliVersion := "unknown"
-	if verErr == nil {
-		cliVersion = normalizeCliVersion(string(verOut))
+	prior := storedAgyLogins(dataDir)
+	chosen, covered, match := chooseAgyLogin(logins, prior, nowMs)
+	if len(logins) == 1 {
+		// T3 has no login of its own to ask. Its binary then uses the default login.
+		covered.Standalone, covered.Managed = true, managed || managedBrain(homeDir) == ""
+		covered.WeeklyReset = "" // Nothing was compared, so this confirms no match.
 	}
-
-	var (
-		quotas     []Quota
-		winningOut []byte
-		winningEnv []string
-	)
-	for i, env := range candidateEnvs {
-		out, err := usageOut, usageErr
-		if i > 0 {
-			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-			out, err = runAgyOutput(ctx, agyBin, env, "usage", "--json")
-			cancel()
-		}
-		if err != nil {
-			if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			continue
-		}
-		if parsed := parseAgyUsageOutput(out, nowIso, cliVersion, dataDir); len(parsed) > 0 {
-			quotas = parsed
-			winningOut = out
-			winningEnv = env
-			break
-		}
+	covered.startFrom(prior, match, nowMs)
+	if chosen == nil {
+		return covered, nil
 	}
-
-	if len(quotas) == 0 {
-		for _, env := range candidateEnvs {
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			fallbackOut, fallbackErr := runAgyOutput(ctx, agyBin, env, "-p", "/usage", "--output-format", "json")
-			cancel()
-			if fallbackErr != nil {
-				if errors.Is(fallbackErr, exec.ErrNotFound) || errors.Is(fallbackErr, os.ErrNotExist) {
-					return nil
-				}
-				continue
-			}
-			if parsed := parseAgyUsageOutput(fallbackOut, nowIso, cliVersion, dataDir); len(parsed) > 0 {
-				quotas = parsed
-				winningOut = fallbackOut
-				winningEnv = env
-				break
-			}
+	quotas := chosen.quotas
+	if quotas[0].DetectedPlanTier == "" {
+		tier := ""
+		// A running language server does not say which login it belongs to.
+		if covered.Standalone && covered.Managed {
+			tier = probeAgyLocalServerTier()
 		}
-	}
-
-	if len(quotas) > 0 && quotas[0].DetectedPlanTier == "" {
-		tier := probeAgyLocalServerTier()
 		if tier == "" {
-			probeAgyStatusLinePlan(agyBin, dataDir, winningEnv)
-			if reparsed := parseAgyUsageOutput(winningOut, nowIso, cliVersion, dataDir); len(reparsed) > 0 && reparsed[0].DetectedPlanTier != "" {
-				quotas = reparsed
-			}
-		} else {
-			for i := range quotas {
-				quotas[i].DetectedPlanTier = tier
+			probeAgyStatusLinePlan(agyBin, dataDir, chosen.env)
+			if reparsed := parseAgyUsageOutput(chosen.out, nowIso, "", dataDir); len(reparsed) > 0 {
+				tier = reparsed[0].DetectedPlanTier
 			}
 		}
+		for i := range quotas {
+			quotas[i].DetectedPlanTier = tier
+		}
 	}
-	return appendQuotaLog(quotaFilePath, quotas)
+	for i := range quotas {
+		quotas[i].CliVersion = cliVersion
+	}
+	// Save the decision before the readings it explains. If either write fails, no reading
+	// is left next to the previous account's decision. The scan's readers rely on this order.
+	_ = os.MkdirAll(dataDir, 0o755)
+	if saveJSON(filepath.Join(dataDir, agyLoginsFile), covered) != nil {
+		return prior, nil
+	}
+	return covered, appendQuotaLog(quotaFilePath, quotas)
 }
 
 // appendQuotaLog appends polled quota windows (agy or omp) to a QuotaNerf quota log.
@@ -980,23 +1123,35 @@ func managedSettingsFile(home string) string {
 
 // scanAntigravityLogs incrementally scans Antigravity conversation transcripts,
 // preferring transcript_full.jsonl over transcript.jsonl per directory, and
-// reads stored Antigravity quota snapshots.
+// reads stored Antigravity quota snapshots. Transcripts of a login outside logins
+// stay unread, so they still count if it proves to share the account. Turns and quota from before a login became covered are skipped.
 func scanAntigravityLogs(
 	p Paths,
 	cursors *cursorStore,
 	chunkBuf []byte,
+	logins agyLogins,
 ) ([]Turn, []Quota, error) {
 	var allTranscripts []string
-	appBrain := ""
-	if p.HomeDir != "" {
-		appBrain = filepath.Join(p.HomeDir, ".gemini", "antigravity", "brain")
+	sinceByRoot := map[string]int64{}
+	if logins.Managed {
+		sinceByRoot[managedBrain(p.HomeDir)] = logins.ManagedSinceMs
 	}
-	for _, root := range slices.Compact([]string{p.AntigravityBrainDir, appBrain, managedBrain(p.HomeDir)}) {
+	if logins.Standalone {
+		sinceByRoot[p.AntigravityBrainDir] = logins.StandaloneSinceMs
+		if p.HomeDir != "" {
+			sinceByRoot[filepath.Join(p.HomeDir, ".gemini", "antigravity", "brain")] = logins.StandaloneSinceMs
+		}
+	}
+	sinceByFile := map[string]int64{}
+	for root, since := range sinceByRoot {
 		files, err := walkMatchingFiles(root, func(_ string, name string) bool { return name == "transcript_full.jsonl" || name == "transcript.jsonl" })
 		if err != nil {
 			return nil, nil, err
 		}
 		allTranscripts = append(allTranscripts, files...)
+		for _, file := range files {
+			sinceByFile[file] = since
+		}
 	}
 
 	// Deduplicate per parent directory, preferring transcript_full.jsonl.
@@ -1016,11 +1171,13 @@ func scanAntigravityLogs(
 	defaultModel := "unknown"
 	if len(files) > 0 {
 		var err error
-		defaultModel, err = readDefaultAgyModel(p.AntigravitySettingsFile)
-		if err != nil {
-			return nil, nil, err
+		if logins.Standalone {
+			defaultModel, err = readDefaultAgyModel(p.AntigravitySettingsFile)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
-		if defaultModel == "unknown" {
+		if defaultModel == "unknown" && logins.Managed {
 			if managedSettings := managedSettingsFile(p.HomeDir); managedSettings != "" {
 				defaultModel, err = readDefaultAgyModel(managedSettings)
 				if err != nil {
@@ -1033,6 +1190,7 @@ func scanAntigravityLogs(
 	var turns []Turn
 	for _, filePath := range files {
 		prev, _ := cursors.get(filePath)
+		var fileTurns []Turn
 		res, err := streamAppendedLines(
 			filePath,
 			prev.Offset,
@@ -1040,7 +1198,7 @@ func scanAntigravityLogs(
 			nil,
 			isRelevantAgyLineBytes,
 			func(line []byte) {
-				processAgyTranscriptLine(line, defaultModel, &turns)
+				processAgyTranscriptLine(line, defaultModel, &fileTurns)
 			},
 		)
 		if err != nil {
@@ -1051,6 +1209,11 @@ func scanAntigravityLogs(
 		}
 		if res.bytesRead == 0 {
 			continue
+		}
+		for _, turn := range fileTurns {
+			if turn.TimestampMs > sinceByFile[filePath] {
+				turns = append(turns, turn)
+			}
 		}
 
 		cursors.set(Cursor{
@@ -1064,5 +1227,6 @@ func scanAntigravityLogs(
 	if err != nil {
 		return nil, nil, err
 	}
+	quotas = slices.DeleteFunc(quotas, func(q Quota) bool { return q.TimestampMs < logins.quotaSinceMs() })
 	return turns, quotas, nil
 }

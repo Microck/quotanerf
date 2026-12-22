@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, appendFile, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -341,7 +341,8 @@ async function managedCandidateNames(dir: string): Promise<ReadonlyArray<string>
     if (configured !== undefined) {
       if (!isValidExecutableBasename(configured)) return undefined;
       if (process.platform === "win32" && !configured.toLowerCase().endsWith(".exe")) {
-        return [configured, `${configured}.exe`];
+        // Windows runs name.exe for a bare name, so check that exact file.
+        return [`${configured}.exe`];
       }
       return [configured];
     }
@@ -425,78 +426,243 @@ async function execAgyCommand(
   args: ReadonlyArray<string>,
   env: NodeJS.ProcessEnv,
   timeout: number,
-): Promise<{ readonly stdout?: string; readonly enoent: boolean }> {
+): Promise<string | undefined> {
   try {
-    const res = await execFileAsync(binary, args, { env, timeout, windowsHide: true });
-    return { stdout: res.stdout, enoent: false };
-  } catch (error) {
-    return { enoent: isEnoentError(error) };
+    return (await execFileAsync(binary, args, { env, timeout, windowsHide: true })).stdout;
+  } catch {
+    return undefined;
   }
 }
 
-async function queryAgyUsageReadings(
+/**
+ * Which Antigravity logins the recorded quota covers. Tokens must come from the same
+ * account as the quota, so only these transcripts are counted. Both are set when they
+ * share an account or cannot be told apart. The Go runner reads and writes the same file.
+ */
+const AgyLogins = Schema.Struct({
+  standalone: Schema.Boolean,
+  managed: Schema.Boolean,
+  weekly_reset: Schema.String,
+  // When each login became covered. Its older turns belong to no recorded quota and
+  // could otherwise land next to the previous account's last readings. An uncovered
+  // login keeps its date only while a confirmed match is in doubt, else AGY_SEPARATE.
+  standalone_since_ms: Schema.Finite,
+  managed_since_ms: Schema.Finite,
+});
+export type AgyLogins = typeof AgyLogins.Type;
+const AgyLoginsJson = Schema.fromJsonString(AgyLogins);
+const AGY_SEPARATE = -1;
+/** Covers a poll that spans the reset and a local clock that runs slow. */
+const AGY_RESET_SLACK_MS = 5 * 60_000;
+
+/** What a poll showed about the login that was not chosen. */
+type AgyMatch = "unknown" | "same" | "separate";
+
+function agyLoginsPath(quotaFilePath: string): string {
+  const file = path.join(path.dirname(quotaFilePath), "agy-logins.json");
+  assertPathNotCredential(file);
+  return file;
+}
+
+/** The last decision, or both logins before the first one. */
+async function storedAgyLogins(quotaFilePath: string): Promise<AgyLogins> {
+  const raw = await readFile(agyLoginsPath(quotaFilePath), "utf8").catch(() => "");
+  const stored = Option.getOrUndefined(Schema.decodeUnknownOption(AgyLoginsJson)(raw));
+  return stored && (stored.standalone || stored.managed)
+    ? stored
+    : { standalone: true, managed: true, weekly_reset: "", standalone_since_ms: 0, managed_since_ms: 0 };
+}
+
+/** When the current account became the source of the quota log, or 0 when no login is covered. */
+function quotaSinceMs(logins: AgyLogins): number {
+  if (logins.standalone && logins.managed) return Math.min(logins.standalone_since_ms, logins.managed_since_ms);
+  if (logins.managed) return logins.managed_since_ms;
+  return logins.standalone ? logins.standalone_since_ms : 0;
+}
+
+/** Replace the decision in one step, so a failed write keeps the previous one. */
+async function saveAgyLogins(quotaFilePath: string, logins: AgyLogins): Promise<void> {
+  const file = agyLoginsPath(quotaFilePath);
+  const staging = `${file}.${process.pid}.tmp`;
+  try {
+    await writeFile(staging, JSON.stringify(logins) + "\n", { mode: 0o600 });
+    await rename(staging, file);
+  } finally {
+    await rm(staging, { force: true });
+  }
+}
+
+interface AgyLogin {
+  readonly managed: boolean;
+  readonly env: NodeJS.ProcessEnv;
+}
+
+interface AgyLoginAnswer {
+  readonly managed: boolean;
+  readonly readings: ReadonlyArray<QuotaSnapshotEvent>;
+}
+
+/** Ask one login for its quota. A signed-out or failing CLI gives no readings. */
+async function queryAgyLogin(
   binary: string,
-  candidateEnvs: ReadonlyArray<NodeJS.ProcessEnv>,
+  login: AgyLogin,
   nowIso: string,
   cachedPlan: typeof PlanJson.Type | undefined,
-): Promise<ReadonlyArray<QuotaSnapshotEvent>> {
-  const firstEnv = candidateEnvs[0];
-  if (!firstEnv) return [];
-
-  const [verRes, firstUsage] = await Promise.all([
-    execAgyCommand(binary, ["--version"], process.env, 3_000),
-    execAgyCommand(binary, ["usage", "--json"], firstEnv, 12_000),
-  ]);
-  const cliVersion = verRes.stdout !== undefined ? normalizeCliVersion(verRes.stdout) : "unknown";
-
-  for (let i = 0; i < candidateEnvs.length; i++) {
-    const result = i === 0
-      ? firstUsage
-      : await execAgyCommand(binary, ["usage", "--json"], candidateEnvs[i]!, 12_000);
-    if (result.enoent) return [];
-    if (result.stdout) {
-      const readings = parseAgyUsageOutput(result.stdout, nowIso, cliVersion, cachedPlan);
-      if (readings.length > 0) return readings;
-    }
+): Promise<AgyLoginAnswer> {
+  const attempts = [
+    { args: ["usage", "--json"], timeout: 12_000 },
+    { args: ["-p", "/usage", "--output-format", "json"], timeout: 8_000 },
+  ];
+  for (const { args, timeout } of attempts) {
+    const stdout = await execAgyCommand(binary, args, login.env, timeout);
+    const readings = stdout ? parseAgyUsageOutput(stdout, nowIso, undefined, cachedPlan) : [];
+    if (readings.length > 0) return { managed: login.managed, readings };
   }
-
-  for (const env of candidateEnvs) {
-    const fallback = await execAgyCommand(binary, ["-p", "/usage", "--output-format", "json"], env, 8_000);
-    if (fallback.enoent) return [];
-    if (fallback.stdout) {
-      const readings = parseAgyUsageOutput(fallback.stdout, nowIso, cliVersion, cachedPlan);
-      if (readings.length > 0) return readings;
-    }
-  }
-
-  return [];
+  return { managed: login.managed, readings: [] };
 }
 
+function weeklyReset(readings: ReadonlyArray<QuotaSnapshotEvent>): string {
+  return readings.find((r) => r.window_type === "7d")?.resets_at_iso ?? "";
+}
+
+/**
+ * How two logins are matched to one account. agy exposes no opaque account ID, but
+ * each account has its own weekly reset time.
+ */
+function sameWeeklyReset(a: string, b: string): boolean {
+  return Math.abs(Date.parse(a) - Date.parse(b)) <= 1000;
+}
+
+/** Whether the stored weekly reset is still ahead, so that only an account change can have moved it. */
+function resetNotDue(prior: AgyLogins, nowMs: number): boolean {
+  return Date.parse(prior.weekly_reset) > nowMs + AGY_RESET_SLACK_MS;
+}
+
+export interface AgyPollResult {
+  readonly readings: ReadonlyArray<QuotaSnapshotEvent>;
+  readonly logins: AgyLogins;
+}
+
+/**
+ * Whether a poll has shown both logins on one account. The default before the first
+ * poll covers both too, but has no reset.
+ */
+function confirmedSame(logins: AgyLogins): boolean {
+  return logins.standalone && logins.managed && logins.weekly_reset !== "";
+}
+
+/** Compare the login that was not chosen with the reset of the one that was. */
+function matchOtherLogin(
+  other: AgyLoginAnswer | undefined,
+  reset: string,
+  prior: AgyLogins,
+  nowMs: number,
+): AgyMatch {
+  if (!other) return "unknown";
+  if (other.readings.length > 0) {
+    return sameWeeklyReset(reset, weeklyReset(other.readings)) ? "same" : "separate";
+  }
+  if (!confirmedSame(prior)) return "unknown";
+  // Keep a known match through a failed poll.
+  if (sameWeeklyReset(reset, prior.weekly_reset)) return "same";
+  // If the reset moved before it was due, the chosen login changed accounts.
+  return resetNotDue(prior, nowMs) ? "separate" : "unknown";
+}
+
+/**
+ * Pick the first login that answered and decide whose transcripts match it. With two
+ * logins and no answer nothing is covered, which leaves new transcripts for a later sync.
+ */
+function chooseAgyLogin(answers: ReadonlyArray<AgyLoginAnswer>, prior: AgyLogins, nowMs: number) {
+  const chosen = answers.find((a) => a.readings.length > 0);
+  if (!chosen) {
+    const match: AgyMatch = "unknown";
+    return { readings: [], standalone: false, managed: false, weekly_reset: "", match };
+  }
+  const reset = weeklyReset(chosen.readings);
+  const match = matchOtherLogin(answers.find((a) => a !== chosen), reset, prior, nowMs);
+  return {
+    readings: chosen.readings,
+    standalone: match === "same" || !chosen.managed,
+    managed: match === "same" || chosen.managed,
+    weekly_reset: reset,
+    match,
+  };
+}
+
+/**
+ * Whether the quota moved to another account since the last decision. A weekly reset
+ * only moves once it is due, so an earlier move means a different account, even when
+ * the same login answered.
+ */
+function changedAccount(reset: string, prior: AgyLogins, nowMs: number): boolean {
+  return reset !== "" && resetNotDue(prior, nowMs) && !sameWeeklyReset(reset, prior.weekly_reset);
+}
+
+/**
+ * When a login counts from after a poll. One that joins the covered ones counts from
+ * now, unless it was confirmed before, only failed to answer and matches again. After
+ * an account change every date starts over.
+ */
+function sinceMs(
+  login: { readonly covered: boolean; readonly wasCovered: boolean; readonly otherWasCovered: boolean; readonly priorMs: number },
+  match: AgyMatch,
+  wasSame: boolean,
+  changed: boolean,
+  nowMs: number,
+): number {
+  if (changed) return login.covered ? nowMs : AGY_SEPARATE;
+  if (!login.covered) return match === "unknown" && (wasSame || !login.wasCovered) ? login.priorMs : AGY_SEPARATE;
+  if (login.wasCovered) return login.priorMs;
+  return match === "same" && login.otherWasCovered && login.priorMs !== AGY_SEPARATE ? login.priorMs : nowMs;
+}
+
+/** Ask each Antigravity login for its quota and append the readings of one of them. */
 export async function pollAgyUsageCli(
   quotaFilePath: string,
   nowDate?: Date,
   homeDir = homedir(),
-): Promise<ReadonlyArray<QuotaSnapshotEvent>> {
+): Promise<AgyPollResult> {
   assertPathNotCredential(quotaFilePath);
+  const prior = await storedAgyLogins(quotaFilePath);
   const resolved = await resolveAgyCommand(homeDir);
-  if (!resolved) return [];
+  if (!resolved) return { readings: [], logins: prior };
 
   const nowIso = formatUtcIso(nowDate ?? new Date());
+  const nowMs = Date.parse(nowIso);
   const usageHome = await managedUsageHome(homeDir);
-  const defaultEnv = process.env;
-  const usageEnv = usageHome ? agyUsageEnv(usageHome) : undefined;
-  const candidateEnvs = resolved.managed && usageEnv
-    ? [usageEnv, defaultEnv]
-    : usageEnv
-      ? [defaultEnv, usageEnv]
-      : [defaultEnv];
+  const candidates: AgyLogin[] = [{ managed: false, env: process.env }];
+  if (usageHome) {
+    candidates.push({ managed: true, env: agyUsageEnv(usageHome) });
+    if (resolved.managed) candidates.reverse();
+  }
 
-  const readings = await queryAgyUsageReadings(
-    resolved.binary,
-    candidateEnvs,
-    nowIso,
-    await readAgyPlan(quotaFilePath),
-  );
+  const cachedPlan = await readAgyPlan(quotaFilePath);
+  const [version, ...answers] = await Promise.all([
+    execAgyCommand(resolved.binary, ["--version"], process.env, 3_000),
+    ...candidates.map((login) => queryAgyLogin(resolved.binary, login, nowIso, cachedPlan)),
+  ]);
+  const chosen = chooseAgyLogin(answers, prior, nowMs);
+  // T3 has no login of its own to ask. Its binary then uses the default login.
+  const covered = usageHome ? chosen : {
+    standalone: true,
+    managed: resolved.managed || await managedBrain(homeDir) === undefined,
+    weekly_reset: "", // Nothing was compared, so this confirms no match.
+  };
+  const changed = changedAccount(covered.weekly_reset, prior, nowMs);
+  const logins: AgyLogins = {
+    standalone: covered.standalone,
+    managed: covered.managed,
+    weekly_reset: covered.weekly_reset,
+    standalone_since_ms: sinceMs({
+      covered: covered.standalone, wasCovered: prior.standalone, otherWasCovered: prior.managed, priorMs: prior.standalone_since_ms,
+    }, chosen.match, confirmedSame(prior), changed, nowMs),
+    managed_since_ms: sinceMs({
+      covered: covered.managed, wasCovered: prior.managed, otherWasCovered: prior.standalone, priorMs: prior.managed_since_ms,
+    }, chosen.match, confirmedSame(prior), changed, nowMs),
+  };
+  const cliVersion = version === undefined ? "unknown" : normalizeCliVersion(version);
+  const readings = chosen.readings.map((r) => ({ ...r, cli_version: cliVersion }));
   if (readings.length > 0) {
     await mkdir(path.dirname(quotaFilePath), { recursive: true });
     const lines = readings.map((s) =>
@@ -509,9 +675,12 @@ export async function pollAgyUsageCli(
         cli_version: s.cli_version,
       }),
     );
+    // Save the decision before the readings it explains. If either write fails, no reading
+    // is left next to the previous account's decision. scanAntigravityLogs relies on this order.
+    await saveAgyLogins(quotaFilePath, logins);
     await appendFile(quotaFilePath, lines.join("\n") + "\n", "utf8");
   }
-  return readings;
+  return { readings, logins };
 }
 
 async function readDefaultAgyModel(settingsFilePath: string): Promise<string> {
@@ -535,6 +704,8 @@ export interface AntigravityScanOptions {
   readonly quotaFilePath: string;
   readonly cursors: Map<string, FileCursor>;
   readonly ignoreCursors?: boolean;
+  /** Logins covered by the quota readings. Defaults to the last stored decision. */
+  readonly logins?: AgyLogins;
 }
 
 function processAgyTranscriptLine(
@@ -627,22 +798,22 @@ async function managedSettingsFile(home: string): Promise<string | undefined> {
 }
 
 /**
- * Scan Antigravity CLI local conversation transcripts incrementally.
- * Picks transcript_full.jsonl over transcript.jsonl inside each conversation folder
- * so steps are never double-counted.
+ * List the transcripts of the logins the quota covers, with the model to assume for
+ * unlabeled turns. Picks transcript_full.jsonl over transcript.jsonl inside each
+ * conversation folder so steps are never double-counted.
  */
-export async function scanAntigravityLogs(
-  options: AntigravityScanOptions,
-): Promise<ProviderScanResult> {
-  const chunkBuffer = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-  const ignore = options.ignoreCursors === true;
-  const managed = options.homeDir && await managedBrain(options.homeDir);
+async function coveredTranscripts(options: AntigravityScanOptions, logins: AgyLogins) {
+  const standalone = logins.standalone ? options.brainDir : undefined;
+  const managed = logins.managed && options.homeDir ? await managedBrain(options.homeDir) : undefined;
   const allTranscripts: string[] = [];
-  for (const root of new Set([options.brainDir, managed])) {
+  const sinceByFile = new Map<string, number>();
+  for (const root of new Set([standalone, managed])) {
     if (!root) continue;
     const files = await walkMatchingFiles(root, (_full, name) =>
       name === "transcript_full.jsonl" || name === "transcript.jsonl");
     allTranscripts.push(...files);
+    const since = root === standalone ? logins.standalone_since_ms : logins.managed_since_ms;
+    for (const file of files) sinceByFile.set(file, since);
   }
 
   // Deduplicate per parent directory, preferring transcript_full.jsonl.
@@ -656,25 +827,51 @@ export async function scanAntigravityLogs(
   }
   const files = [...byDir.values()].sort();
 
-  const turns: Array<TokenTurnEvent> = [];
-  let totalBytes = 0;
-  let defaultModel = files.length ? await readDefaultAgyModel(options.settingsFilePath) : "unknown";
-  if (defaultModel === "unknown" && files.length && options.homeDir) {
+  let defaultModel = files.length && logins.standalone ? await readDefaultAgyModel(options.settingsFilePath) : "unknown";
+  if (defaultModel === "unknown" && files.length && logins.managed && options.homeDir) {
     const managedSettings = await managedSettingsFile(options.homeDir);
     if (managedSettings) defaultModel = await readDefaultAgyModel(managedSettings);
   }
+  return { files, defaultModel, sinceByFile };
+}
+
+/**
+ * Scan Antigravity CLI local conversation transcripts incrementally. Transcripts of an
+ * uncovered login stay unread, so they still count if it proves to share the account.
+ * Turns and quota from before a login became covered are skipped.
+ */
+export async function scanAntigravityLogs(
+  options: AntigravityScanOptions,
+): Promise<ProviderScanResult> {
+  const chunkBuffer = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  const ignore = options.ignoreCursors === true;
+  // Stats and dry runs take no lock. A poll saves its decision before its readings, so
+  // reading them in the opposite order never pairs new readings with an old decision.
+  const quotas = await readStoredQuotaFile("antigravity", options.quotaFilePath, {
+    cursors: options.cursors,
+    ignoreCursors: ignore,
+    chunkBuffer,
+  });
+  const logins = options.logins ?? await storedAgyLogins(options.quotaFilePath);
+  const { files, defaultModel, sinceByFile } = await coveredTranscripts(options, logins);
+
+  const turns: Array<TokenTurnEvent> = [];
+  let totalBytes = 0;
 
   for (const filePath of files) {
     const prev = ignore ? undefined : options.cursors.get(filePath);
+    const fileTurns: Array<TokenTurnEvent> = [];
+    const since = sinceByFile.get(filePath) ?? 0;
     const { bytesRead, nextOffset, fileSize } = await scanAppendedLines({
       filePath,
       previousOffset: prev?.offset ?? 0,
       chunkBuffer,
       shouldDecodeLine: isRelevantAgyLineBytes,
       onLine: (line) => {
-        processAgyTranscriptLine(line, defaultModel, turns);
+        processAgyTranscriptLine(line, defaultModel, fileTurns);
       },
     });
+    for (const turn of fileTurns) if (turn.timestamp_ms > since) turns.push(turn);
     if (bytesRead === 0) continue;
     totalBytes += bytesRead;
 
@@ -687,16 +884,12 @@ export async function scanAntigravityLogs(
     }
   }
 
-  const quotas = await readStoredQuotaFile("antigravity", options.quotaFilePath, {
-    cursors: options.cursors,
-    ignoreCursors: ignore,
-    chunkBuffer,
-  });
-
+  const sinceMs = quotaSinceMs(logins);
   return {
     provider: "antigravity",
     turns,
-    quotas,
+    quotas: quotas.filter((q) => q.timestamp_ms >= sinceMs),
+    since_ms: sinceMs,
     filesScanned: files.length,
     bytesRead: totalBytes,
   };

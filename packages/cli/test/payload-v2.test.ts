@@ -350,6 +350,24 @@ describe("Collector state migration to schema v2", () => {
     expect(result.state.pending_turns).toEqual([late]);
   });
 
+  it("drops held Antigravity data from before an account switch", async () => {
+    const paths = await freshHome();
+    const switched = T0 + 5 * MINUTE;
+    await mkdir(path.dirname(paths.antigravityQuotaFile), { recursive: true });
+    await writeFile(path.join(path.dirname(paths.antigravityQuotaFile), "agy-logins.json"), JSON.stringify({
+      standalone: false, managed: true, weekly_reset: "2026-12-24T09:30:00Z", standalone_since_ms: -1, managed_since_ms: switched,
+    }));
+    const { detected_plan_tier: _plan, ...unplanned } = anchor(T0, 10);
+    const reading = { ...unplanned, provider: "antigravity" as const };
+    const held = { ...turn(T0 + 2 * MINUTE, 100), provider: "antigravity" as const };
+    const next = { ...turn(T0 + 7 * MINUTE, 30), provider: "antigravity" as const };
+    const codexTurn = turn(T0 + 2 * MINUTE, 100);
+    await writeState(paths, { ...createEmptyState(), pending_anchors: [reading], pending_turns: [held, next, codexTurn] });
+    const { state } = await scanLocalProviders({ paths, providers: ["antigravity"], nowMs: T0 + 60 * MINUTE });
+    expect(state.pending_anchors).toEqual([]);
+    expect(state.pending_turns).toEqual([codexTurn, next]);
+  });
+
   it("emits cumulative minute totals for late turns with bounded carryover", async () => {
     const paths = await freshHome();
     await writeState(paths, {

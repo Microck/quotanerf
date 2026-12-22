@@ -95,10 +95,17 @@ func scanSources(p Paths, state *State, proxy bool) ([]Turn, []Quota, map[string
 		quotas = slices.DeleteFunc(quotas, func(q Quota) bool { return q.TimestampMs <= state.LocalSinceMs })
 	}
 
-	if err := pollAgyUsageCliForHome(p.AntigravityQuotaFile, p.HomeDir); err != nil {
+	logins, err := pollAgyUsageCli(p.AntigravityQuotaFile, p.HomeDir)
+	if err != nil {
 		return nil, nil, nil, err
 	}
-	agyTurns, agyQuotas, err := scanAntigravityLogs(p, cursors, chunkBuf)
+	// Turns and readings held from a previous account must not join the new one's stream.
+	if state != nil {
+		since := logins.quotaSinceMs()
+		state.PendingTurns = slices.DeleteFunc(state.PendingTurns, func(t Turn) bool { return t.Provider == "antigravity" && t.TimestampMs <= since })
+		state.PendingAnchors = slices.DeleteFunc(state.PendingAnchors, func(q Quota) bool { return q.Provider == "antigravity" && q.TimestampMs < since })
+	}
+	agyTurns, agyQuotas, err := scanAntigravityLogs(p, cursors, chunkBuf, logins)
 	if err != nil {
 		return nil, nil, nil, err
 	}

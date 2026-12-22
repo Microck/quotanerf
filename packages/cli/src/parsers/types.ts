@@ -57,6 +57,8 @@ export interface ProviderScanResult {
   readonly detectedPlanTier?: PlanTier | undefined;
   readonly filesScanned: number;
   readonly bytesRead: number;
+  /** Turns and readings held from before this belong to another account. */
+  readonly since_ms?: number | undefined;
 }
 
 export interface StreamScanResult {
